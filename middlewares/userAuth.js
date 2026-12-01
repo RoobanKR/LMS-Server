@@ -52,7 +52,7 @@ module.exports.userAuth = async (req, res, next) => {
         } else {
           console.log("User not found in database");
           // Remove token for non-existent user
-          await Token.deleteOne({ token: token });
+          await tokenModal.deleteOne({ token: token });
           res.clearCookie("token");
           return res.status(401).json({ 
             message: [{ key: 'error', value: 'User not found' }] 

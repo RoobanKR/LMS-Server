@@ -95,6 +95,11 @@ async function loadForJudge(args) {
     isGraded: !(exercise && exercise.isGraded === false),
     // Per-language Piston version picked in Exercise Settings ({ java: '21.0.12' }).
     languageVersions: (exercise && exercise.programmingSettings && exercise.programmingSettings.languageVersions) || null,
+    // Languages picked for the exercise (Database exercises: SQL / PostgreSQL / MongoDB).
+    languages: [
+      ...((exercise && exercise.programmingSettings && exercise.programmingSettings.selectedLanguages) || []),
+      ...((exercise && exercise.exerciseInformation && exercise.exerciseInformation.selectedLanguages) || []),
+    ],
     raw: q,
   };
 }
