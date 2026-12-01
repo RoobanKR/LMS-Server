@@ -61,6 +61,28 @@ function normalizeCodeSetupValue(v) {
   return undefined;
 }
 
+// Database questions — what every run starts from (services/dbCompiler.js):
+// `setupScript` builds the tables + rows on a fresh database before each run
+// (empty → the sample company database: employees, departments) and
+// `databaseType` is the engine. Students need both to run their script, so
+// neither is stripped for them (only solutionCode is, testCaseVisibility.js).
+const DB_ENGINES = new Set(['mysql', 'postgresql', 'mongodb']);
+const SETUP_SCRIPT_MAX_BYTES = 64 * 1024; // it lives inside the course document
+
+/** 'mysql' | 'postgresql' | 'mongodb', or undefined (= unset) for anything else. */
+function normalizeDatabaseType(v) {
+  const s = typeof v === 'string' ? v.trim().toLowerCase() : '';
+  return DB_ENGINES.has(s) ? s : undefined;
+}
+
+/** Why a setup script can't be saved (not text / over 64 KB), or null when it can. */
+function setupScriptError(v) {
+  if (v === undefined || v === null) return null;
+  if (typeof v !== 'string') return 'Setup script must be text';
+  if (Buffer.byteLength(v, 'utf8') > SETUP_SCRIPT_MAX_BYTES) return 'Setup script must be 64 KB or smaller';
+  return null;
+}
+
 // ─── Approval-workflow gate helpers ─────────────────────────────────────────
 // Two-part rule (mirrors the client's `isAssessmentComplete`):
 //  - If availabilityPeriod.approvalScope === "settings" (default) → approval
@@ -3131,6 +3153,13 @@ exports.addQuestion = async (req, res) => {
             message: [{ key: "error", value: `Question ${questionIndex}: Invalid difficulty. Valid values: ${validDifficulties.join(', ')}` }]
           });
         }
+      } else if (qType === 'database') {
+        const setupErr = setupScriptError(questionData.setupScript);
+        if (setupErr) {
+          return res.status(400).json({
+            message: [{ key: "error", value: `Question ${questionIndex}: ${setupErr}` }]
+          });
+        }
       }
     }
 
@@ -3543,6 +3572,12 @@ exports.addQuestion = async (req, res) => {
           // testCaseVisibility.js on every pedagogy read).
           starterCode: typeof questionData.starterCode === 'string' ? questionData.starterCode : undefined,
           solutionCode: typeof questionData.solutionCode === 'string' ? questionData.solutionCode : undefined,
+          // Run setup (size-checked above). No databaseType → the exercise's
+          // language decides the engine, else MySQL.
+          setupScript: typeof questionData.setupScript === 'string' ? questionData.setupScript : '',
+          ...(normalizeDatabaseType(questionData.databaseType)
+            ? { databaseType: normalizeDatabaseType(questionData.databaseType) }
+            : {}),
         });
       } else if (qType === 'others') {
         // Build othersDescription object with text, html, images, and attachments
@@ -3921,6 +3956,14 @@ exports.updateQuestion = async (req, res) => {
           });
         }
       }
+    }
+
+    // Database run setup — refused before anything is loaded or written.
+    const _setupErr = setupScriptError(updateData.setupScript);
+    if (_setupErr) {
+      return res.status(400).json({
+        message: [{ key: "error", value: _setupErr }]
+      });
     }
 
     // Get the model from modelMap
@@ -4386,6 +4429,16 @@ if (updateData.source) {
       }
       if (updateData.solutionCode !== undefined) {
         updatedQuestion.solutionCode = typeof updateData.solutionCode === 'string' ? updateData.solutionCode : '';
+      }
+
+      // Run setup (size-checked above). Not sent → kept as stored. An
+      // unknown engine unsets databaseType (the "remove undefined" pass
+      // below drops the key), so the exercise's language decides again.
+      if (updateData.setupScript !== undefined) {
+        updatedQuestion.setupScript = typeof updateData.setupScript === 'string' ? updateData.setupScript : '';
+      }
+      if (updateData.databaseType !== undefined) {
+        updatedQuestion.databaseType = normalizeDatabaseType(updateData.databaseType);
       }
 
       // Preserve database flags

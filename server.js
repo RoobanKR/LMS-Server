@@ -122,6 +122,10 @@ app.use('/api/code-files', (req, res, next) => codeFilesJson(req, res, (err) => 
   if (err) { req._body = true; req.codeFilesBodyError = err; }
   next();
 }));
+// Question add / update: a database question carries its setup script (up to
+// 64 KB, checked in exerciseAndQuestion.js) and the update call sends the
+// question twice (nested and top level), which can pass the 100 KB default.
+app.use(['/question-add', '/question-update', '/api/db'], express.json({ limit: '1mb' }));
 app.use(express.json({ extended: false }));
 // Allowed browser origins. The built-in list is the Vercel deployments plus
 // local dev; CORS_ORIGINS adds any others (comma-separated) so a new host does
@@ -333,6 +337,8 @@ app.use("/", require("./routes/aiCodeReviewRoutes"));
 
 // ─── Piston proxy (auth-gated; replaces the direct browser→Piston path) ──────
 app.use("/api", require("./routes/executionRoutes"));
+// Database exercises on real MySQL / PostgreSQL / MongoDB (lms-dbcompiler).
+app.use("/api", require("./routes/dbCompilerRoutes"));
 // Files a student's program creates while running (kept for the current day).
 app.use("/api", require("./routes/codeFileRoutes"));
 

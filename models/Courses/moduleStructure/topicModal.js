@@ -415,6 +415,12 @@ const questionSchema = new mongoose.Schema(
 
     // ── Database Fields ───────────────────────────────────────────────────────
     sampleQuery: { type: String, default: '' },
+    // Run setup: builds the tables + rows on a fresh database before every
+    // student run and before the solution when grading (empty → the sample
+    // company database). Declared (not just strict:false) so hydrated
+    // subdocs expose it as q.setupScript to services/dbCompiler.js. Students
+    // get it too; only solutionCode is stripped for them.
+    setupScript: { type: String, default: '' },
     sampleResult: { type: mongoose.Schema.Types.Mixed, default: [] },
     isDatabase: { type: Boolean, default: false },
     moduleType: { type: String },

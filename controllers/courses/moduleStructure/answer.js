@@ -21,6 +21,7 @@ const { notifyGradersOfSubmission } = require('../../../utils/submissionNotify')
 // authoritative testCases lookup.
 const { judge: judgeCode, versionFor, isRunnableLanguage, runOnce } = require('../../../services/codeJudge');
 const { loadForJudge } = require('../../../services/questionResolver');
+const dbCompiler = require('../../../services/dbCompiler');
 
 // Does the server-side test-case judge run for this exercise?
 //
@@ -42,6 +43,59 @@ const shouldServerJudge = (evaluationMethod, category) => {
   if (method === 'manual' || method === 'ai') return false;
   return String(category) === 'You_Do';
 };
+
+// Database questions (SQL / MongoDB): the submitted script and the trainer's
+// solution each run on a fresh real database (services/dbCompiler.js), and
+// their results are compared. Marks are given only where the test-case judge
+// would give them (shouldServerJudge); Manual exercises keep the trainer's
+// mark. Either way the real output and the check go into runOutput, so
+// Review Submission shows what the script actually returned.
+async function gradeDbSubmission({ q, files, judgeThis, language }) {
+  const raw = (q && q.raw) || {};
+  const engine = dbCompiler.dbEngineOf(raw.databaseType, q.languages, language) || 'mysql';
+  const script = (Array.isArray(files) ? files : [])
+    .map((f) => String((f && f.content) || ''))
+    .filter((t) => t.trim())
+    // ";" between tabs: a tab ending without one must not merge into the next.
+    .join('\n;\n');
+  const sol = raw.solutionCode;
+  const solution = typeof sol === 'string' ? sol : (sol && typeof sol.code === 'string' ? sol.code : '');
+  const setup = dbCompiler.setupFor(raw);
+  if (!solution.trim()) {
+    const run = await dbCompiler.runScript({ engine, script, ...setup });
+    return { graded: false, runOutput: dbCompiler.toRunOutput(run) };
+  }
+  const g = await dbCompiler.gradeScript({ engine, script, solution, ...setup });
+  const check = g.match
+    ? { kind: 'success', text: 'Auto-check: the result matches the expected result.' }
+    : { kind: 'warning', text: `Auto-check: ${g.reason}` };
+  const runOutput = dbCompiler.toRunOutput(g.student, [check]);
+  if (!judgeThis || g.setupBroken || g.solutionBroken) return { graded: false, runOutput };
+  return {
+    graded: true,
+    runOutput,
+    score: g.match ? q.maxMarks : 0,
+    status: g.match ? 'solved' : 'submitted',
+    evaluationBreakdown: {
+      method: 'testcase',
+      testcase: {
+        passed: g.match ? 1 : 0,
+        total: 1,
+        cases: [{
+          index: 0,
+          passed: !!g.match,
+          hidden: false,
+          unlocked: true,
+          input: '',
+          expectedOutput: dbCompiler.lastResultText(g.expected),
+          actualOutput: g.match
+            ? dbCompiler.lastResultText(g.student)
+            : `${dbCompiler.lastResultText(g.student)}\n\n${g.reason}`,
+        }],
+      },
+    },
+  };
+}
 
 // Earliest valid start time among the given values (Date / ISO string), or null.
 // Falsy, unparsable and future values are ignored, so a question's `startedAt`
@@ -2058,6 +2112,7 @@ exports.submitMultipleFiles = async (req, res) => {
     let status = clientStatus;
     let nonGraded = false;
 
+    let dbRunOutput = null; // database questions: the submitted script's real output
     // ─── Server-authoritative judge (Phase 1 P0, multi-file path) ────────
     // Multi-file editor's client-side testcase loop is now gone; we re-run
     // the project here against the trainer's authoritative testCases so
@@ -2070,7 +2125,16 @@ exports.submitMultipleFiles = async (req, res) => {
         });
         nonGraded = !!q && q.isGraded === false;
         const judgeThis = q && shouldServerJudge(q.evaluationMethod, category);
-        if (judgeThis && Array.isArray(q.testCases) && q.testCases.length > 0) {
+        if (q && dbCompiler.isDbQuestion(q.raw)) {
+          // Database question: real engine, compared with the trainer's solution.
+          const db = await gradeDbSubmission({ q, files, judgeThis, language: selectedProgrammingLanguage });
+          dbRunOutput = db.runOutput;
+          if (db.graded) {
+            score = db.score;
+            status = db.status;
+            evaluationBreakdown = db.evaluationBreakdown;
+          }
+        } else if (judgeThis && Array.isArray(q.testCases) && q.testCases.length > 0) {
           const judgeFiles = files.map((f) => ({
             path: f.path || `/${f.filename}`,
             content: f.content || '',
@@ -2148,7 +2212,7 @@ exports.submitMultipleFiles = async (req, res) => {
       : '';
 
     // What the program printed, for the trainer's review (see resolveRunOutput).
-    const runOutput = await resolveRunOutput({
+    const runOutput = dbRunOutput ? sanitizeRunOutput(dbRunOutput) : await resolveRunOutput({
       rawRunOutput,
       realSubmit: true,
       judgedTestcase: !!(evaluationBreakdown && evaluationBreakdown.method === 'testcase'),

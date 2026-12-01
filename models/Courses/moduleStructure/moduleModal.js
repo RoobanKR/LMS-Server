@@ -422,6 +422,8 @@ const questionSchema = new mongoose.Schema(
 
     // ── Database Fields ───────────────────────────────────────────────────────
     sampleQuery: { type: String, default: '' },
+    // Run setup script (see topicModal.js).
+    setupScript: { type: String, default: '' },
     sampleResult: { type: mongoose.Schema.Types.Mixed, default: [] },
     isDatabase: { type: Boolean, default: false },
     moduleType: { type: String },
