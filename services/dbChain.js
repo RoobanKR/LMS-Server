@@ -4,16 +4,17 @@
 // question runs on the database the student's OWN earlier answers leave behind.
 //
 // Every run still gets a fresh, private sandbox from lms-dbcompiler. The
-// student's latest saved answers to the earlier questions are replayed in
-// front of the current script and their output is hidden, so to the student
-// it is one database that remembers. An earlier answer that fails does not
-// stop the run; it is reported in `chain.failed` instead.
+// student's latest work on the earlier questions is replayed in front of the
+// current script and its output hidden, so to the student it is one database
+// that remembers. On Run that is the editor's last run of each earlier
+// question (context.earlier), else its saved answer; grading uses the saved
+// answers only. An earlier answer that fails does not stop the run; it is
+// reported in `chain.failed` instead.
 //
 // Where a chain starts: a question with its own setup script starts fresh
 // from that setup and does not continue. A later question's chain starts at
 // the nearest earlier question that has a setup script (that setup is the
-// base), else at the exercise's first database question on the base it uses
-// (the sample company database).
+// base), else at the exercise's first database question on an empty database.
 
 const dbCompiler = require('./dbCompiler');
 const { resolveQuestionWithExercise } = require('./questionResolver');
@@ -74,11 +75,16 @@ async function chainFor(user, context) {
     let start = idx - 1;
     while (start > 0 && !hasOwnSetup(all[start])) start -= 1;
     const answers = answersByQuestion(user, c);
+    // The editor's last run of an earlier question (sent on Run, never by the
+    // grader) is the student's latest work on it: it wins over the saved answer.
+    const ran = c.earlier && typeof c.earlier === 'object' ? c.earlier : {};
     const steps = [];
     const missing = [];
     for (let i = start; i < idx; i += 1) {
         const label = `Q${i + 1}`;
-        const script = answers.get(String(all[i]._id)) || '';
+        const id = String(all[i]._id);
+        const lastRun = typeof ran[id] === 'string' && ran[id].trim() ? ran[id] : '';
+        const script = lastRun || answers.get(id) || '';
         if (script.trim()) steps.push({ label, script });
         else missing.push(label);
     }
@@ -211,7 +217,7 @@ function chainLines(chain) {
     }
     for (const f of chain.failed || []) lines.push({ kind: 'warning', text: `${f.label} (earlier answer) failed when replayed: ${f.error}` });
     if (chain.missing && chain.missing.length) {
-        lines.push({ kind: 'warning', text: `No saved answer yet for ${chain.missing.join(', ')} — this question builds on it.` });
+        lines.push({ kind: 'warning', text: `No submitted answer yet for ${chain.missing.join(', ')} — this question builds on it.` });
     }
     return lines;
 }

@@ -1,7 +1,7 @@
 // Database exercises: run a student's SQL / MongoDB script on a real engine.
 // Mounted under /api (server.js), next to /api/run/piston.
 //
-//   POST /api/db/run     { engine | language, script, setup?, sample?, context? }
+//   POST /api/db/run     { engine | language, script, setup?, context? }
 //   GET  /api/db/sample?engine=mysql   the sample company database's setup
 //
 // The work happens in lms-dbcompiler (services/dbCompiler.js): each Run gets a
@@ -38,13 +38,15 @@ router.post('/db/run', userAuth, async (req, res) => {
     const blocked = gate(userId);
     if (blocked) return res.status(429).json({ ok: false, error: blocked });
     try {
-        const { engine, language, script, setup, sample, database, context } = req.body || {};
+        const { engine, language, script, setup, database, context } = req.body || {};
         const eng = db.dbEngineOf(engine, language);
         if (!eng) return res.status(400).json({ ok: false, error: 'Unknown database. Use MySQL, PostgreSQL or MongoDB.' });
         if (typeof script !== 'string' || !script.trim()) return res.status(400).json({ ok: false, error: 'Write a query first.' });
-        const ownSetup = typeof setup === 'string' && setup.trim() && sample !== true;
+        // No setup script: an empty database. (A `sample` flag from an older
+        // page is ignored — the sample database is only something a trainer
+        // loads into a question's setup.)
         const plain = {
-            ...(ownSetup ? { setup } : { sample: true }),
+            ...(typeof setup === 'string' && setup.trim() ? { setup } : {}),
             ...(typeof database === 'string' && database ? { database } : {}),
         };
         const out = context && typeof context === 'object'
