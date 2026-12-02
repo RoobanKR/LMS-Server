@@ -16,8 +16,58 @@
 // the nearest earlier question that has a setup script (that setup is the
 // base), else at the exercise's first database question on an empty database.
 
+const mongoose = require('mongoose');
 const dbCompiler = require('./dbCompiler');
 const { resolveQuestionWithExercise } = require('./questionResolver');
+
+// The models a course node is stored in (services/questionResolver.js).
+const NODE_MODELS = ['Module1', 'SubModule1', 'Topic1', 'SubTopic1'];
+
+/** Every exercise list in a (lean) node: each section's activities, shared and per batch. */
+function exerciseLists(node) {
+    const lists = [];
+    const fromSections = (sections) => {
+        for (const activities of Object.values(sections || {})) {
+            if (!activities || typeof activities !== 'object') continue;
+            for (const list of Object.values(activities)) if (Array.isArray(list)) lists.push(list);
+        }
+    };
+    fromSections(node && node.pedagogy);
+    for (const bucket of Object.values((node && node.batchPedagogy) || {})) fromSections(bucket);
+    return lists;
+}
+
+/** The exercise (and its question) by id, wherever it sits in the node. */
+function findInNode(node, exerciseId, questionId) {
+    for (const list of exerciseLists(node)) {
+        const exercise = list.find((e) => e && String(e._id) === String(exerciseId));
+        if (!exercise) continue;
+        const question = (exercise.questions || []).find((q) => q && String(q._id) === String(questionId));
+        return question ? { question, exercise } : null;
+    }
+    return null;
+}
+
+/**
+ * The question and its exercise. Where the page says it sits first; a page
+ * that names the wrong node type or activity (an older page sends "topics"
+ * for every node) must not quietly cut the chain, so then the node is looked
+ * up under every type and the exercise under every section and activity.
+ */
+async function findQuestion(c) {
+    const exact = await resolveQuestionWithExercise({
+        nodeType: c.nodeType, nodeId: c.nodeId, category: c.category, subcategory: c.subcategory,
+        exerciseId: c.exerciseId, questionId: c.questionId,
+    }).catch(() => null);
+    if (exact) return exact;
+    for (const name of NODE_MODELS) {
+        let node = null;
+        try { node = await mongoose.model(name).findById(c.nodeId).lean(); } catch { node = null; }
+        const found = node && findInNode(node, c.exerciseId, c.questionId);
+        if (found) return found;
+    }
+    return null;
+}
 
 // Between replayed scripts: a stray statement without its ";" must not merge
 // into the next one, and an empty statement is skipped by the runner.
@@ -58,11 +108,8 @@ function answersByQuestion(user, { courseId, category, subcategory, exerciseId }
  */
 async function chainFor(user, context) {
     const c = context || {};
-    if (!user || !c.courseId || !c.exerciseId || !c.questionId || !c.nodeId || !c.nodeType || !c.category) return null;
-    const found = await resolveQuestionWithExercise({
-        nodeType: c.nodeType, nodeId: c.nodeId, category: c.category, subcategory: c.subcategory,
-        exerciseId: c.exerciseId, questionId: c.questionId,
-    });
+    if (!user || !c.courseId || !c.exerciseId || !c.questionId || !c.nodeId || !c.category) return null;
+    const found = await findQuestion(c);
     if (!found) return null;
     const engineOf = (q) => dbCompiler.dbEngineOf(q && q.databaseType);
     const current = engineOf(found.question);
@@ -222,4 +269,4 @@ function chainLines(chain) {
     return lines;
 }
 
-module.exports = { chainFor, runChained, gradeChained, chainLines, joinSteps, splitResults };
+module.exports = { chainFor, runChained, gradeChained, chainLines, joinSteps, splitResults, findInNode };
