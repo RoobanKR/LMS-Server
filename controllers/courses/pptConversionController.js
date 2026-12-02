@@ -8,6 +8,35 @@ const crypto = require('crypto')
 const { pathToFileURL } = require('url')
 const PptCache = require('../../models/Courses/PptCacheModel')
 const { storage, publicUrlFor, storagePathFromUrl, readStoredFile, diskPathFor } = require('../../utils/storage')
+const AdmZip = require('adm-zip')
+
+// PowerPoint (and Word, Excel) keeps a PNG copy beside every SVG picture.
+// LibreOffice draws SVG pictures very slowly: decks carrying 11–26 MB of them
+// (the KIOT Placement decks) never finished within the time limits below,
+// neither as slide images nor as a slideshow. Pointed at the PNG copies it
+// takes 30–50 s and the slides look the same (Kalvi does the same:
+// server/src/modules/lms/preview.ts pngPictures). So LibreOffice gets a copy
+// of the file whose SVG pictures point at their PNG copies — the stored file
+// is untouched. A file that isn't a zip (an old .ppt) or has no SVG goes as it is.
+const SVG_PICTURE = '96DAC541-7B7A-43D3-8B79-37D633B846F1'
+const SVG_EXT = new RegExp(`<a:ext uri="\\{${SVG_PICTURE}\\}">[\\s\\S]*?</a:ext>`, 'g')
+function pngPictures(buffer, ext) {
+  if (!['pptx', 'ppsx', 'docx', 'xlsx'].includes(String(ext || '').toLowerCase())) return buffer
+  try {
+    const zip = new AdmZip(buffer)
+    let changed = false
+    for (const entry of zip.getEntries()) {
+      if (!entry.entryName.endsWith('.xml')) continue
+      const xml = entry.getData().toString('utf8')
+      if (!xml.includes(SVG_PICTURE)) continue
+      zip.updateFile(entry.entryName, Buffer.from(xml.replace(SVG_EXT, ''), 'utf8'))
+      changed = true
+    }
+    return changed ? zip.toBuffer() : buffer
+  } catch {
+    return buffer
+  }
+}
 
 const execFileAsync = promisify(execFile)
 
@@ -67,7 +96,7 @@ async function performConversion({ buffer, ext, cacheKey }) {
     await fs.ensureDir(tempDir)
 
     const inputPath = path.join(tempDir, `presentation.${ext}`)
-    await fs.writeFile(inputPath, buffer)
+    await fs.writeFile(inputPath, pngPictures(buffer, ext))
 
     // 2. Document → PDF via LibreOffice (works for pptx, docx, doc, ppt, odp, odt, etc.)
     console.log('📄 Converting to PDF via LibreOffice...')
@@ -298,7 +327,7 @@ async function convertDocumentToShow({ buffer, ext, objectPath }) {
   try {
     await fs.ensureDir(tempDir)
     const inputPath = path.join(tempDir, `presentation.${ext}`)
-    await fs.writeFile(inputPath, buffer)
+    await fs.writeFile(inputPath, pngPictures(buffer, ext))
     // A LibreOffice profile of its own per run: with the shared profile, a
     // LibreOffice that is already running (the upload-time slide-image
     // conversion, or one left behind by a timed-out run) takes the job over
