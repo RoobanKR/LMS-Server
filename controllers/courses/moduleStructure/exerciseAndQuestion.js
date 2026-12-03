@@ -41,6 +41,8 @@ const {
 const { scopeNodePedagogy, resolveViewerBatchId, batchMatesOf } = require("../../../utils/batchResources");
 const { roleNameOf, isTrainerRoleName } = require("../../../utils/courseVisibility");
 const { stripHiddenOnQuestion } = require("../../../services/testCaseVisibility");
+// Database exercises: "Database starts from" (services/dbChain.js startOf).
+const { cleanStartsFrom } = require("../../../services/dbStartsFrom");
 const { cleanLanguageVersions } = require("../../../services/codeJudge");
 const { isStaffUser } = require("../../../utils/staffAccess");
 
@@ -1385,6 +1387,8 @@ exports.addExercise = async (req, res) => {
       // Select Assessment Content step — topics covered + instructions shown to students.
       selectedTopics: Array.isArray(selectedTopics) ? selectedTopics : [],
       instructions: typeof instructions === 'string' ? instructions : '',
+      // Database exercises: the earlier exercise whose end state the questions start on.
+      dbStartsFrom: cleanStartsFrom(req.body && req.body.dbStartsFrom),
 
       questions: quesConfig.questions || [],
       createdAt: new Date(),
@@ -1818,6 +1822,10 @@ exports.updateExercise = async (req, res) => {
       // Select Assessment Content step — preserve when not re-sent.
       selectedTopics: Array.isArray(selectedTopics) ? selectedTopics : (existingExercise.selectedTopics || []),
       instructions: typeof instructions === 'string' ? instructions : (existingExercise.instructions || ''),
+      // Database exercises: "Database starts from" — preserved when not re-sent.
+      dbStartsFrom: req.body && req.body.dbStartsFrom !== undefined
+        ? cleanStartsFrom(req.body.dbStartsFrom)
+        : (existingExercise.dbStartsFrom || null),
       // Phase 2 / 5 / 6 — teacher's source choice + custom matrix + save-to-bank flag.
       // Merge from incoming, else preserve existing.
       questionSource: questionSource !== undefined ? questionSource : (existingExercise.questionSource || null),
@@ -9744,6 +9752,8 @@ exports.addYouDoExercise = async (req, res) => {
       // to students. Persisted so the attend flow can scope/brief the test.
       selectedTopics: Array.isArray(selectedTopics) ? selectedTopics : [],
       instructions: typeof instructions === 'string' ? instructions : '',
+      // Database exercises: the earlier exercise whose end state the questions start on.
+      dbStartsFrom: cleanStartsFrom(req.body && req.body.dbStartsFrom),
 
       questions: questions,
       createdAt: new Date(),
@@ -10232,6 +10242,10 @@ exports.updateYouDoExercise = async (req, res) => {
     }
     if (parsedInstructions !== undefined) {
       updatedExercise.instructions = typeof parsedInstructions === 'string' ? parsedInstructions : '';
+    }
+    // Database exercises: "Database starts from" — only when the client sent it.
+    if (req.body && req.body.dbStartsFrom !== undefined) {
+      updatedExercise.dbStartsFrom = cleanStartsFrom(req.body.dbStartsFrom);
     }
 
     // ── Exercise information ───────────────────────────────────────────────

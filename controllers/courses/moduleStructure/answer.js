@@ -61,7 +61,10 @@ async function gradeDbSubmission({ q, files, judgeThis, language, user, context 
     .join('\n;\n');
   const sol = raw.solutionCode;
   const solution = typeof sol === 'string' ? sol : (sol && typeof sol.code === 'string' ? sol.code : '');
-  const setup = dbCompiler.setupFor(raw);
+  // Its own setup script, else — "Database starts from" — the database an
+  // earlier exercise leaves (the same for every student), else empty.
+  let setup = dbCompiler.setupFor(raw);
+  if (!setup.setup) setup = (await dbChain.startSetupFor(context).catch(() => null)) || setup;
   // A question that builds on the earlier ones (services/dbChain.js) runs on
   // the database the student's own earlier answers leave behind.
   if (!solution.trim()) {

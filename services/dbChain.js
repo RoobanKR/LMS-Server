@@ -14,11 +14,14 @@
 // Where a chain starts: a question with its own setup script starts fresh
 // from that setup and does not continue. A later question's chain starts at
 // the nearest earlier question that has a setup script (that setup is the
-// base), else at the exercise's first database question on an empty database.
+// base), else at the exercise's first database question on the exercise's
+// starting database: empty, or — with "Database starts from" — the database an
+// earlier exercise leaves (startOf below).
 
 const mongoose = require('mongoose');
 const dbCompiler = require('./dbCompiler');
 const { resolveQuestionWithExercise } = require('./questionResolver');
+const { cleanStartsFrom } = require('./dbStartsFrom');
 
 // The models a course node is stored in (services/questionResolver.js).
 const NODE_MODELS = ['Module1', 'SubModule1', 'Topic1', 'SubTopic1'];
@@ -106,10 +109,10 @@ function answersByQuestion(user, { courseId, category, subcategory, exerciseId }
  * missing the earlier questions with no saved answer yet. null when the
  * question does not continue from earlier ones (or can't be found).
  */
-async function chainFor(user, context) {
+async function chainFor(user, context, foundAlready) {
     const c = context || {};
     if (!user || !c.courseId || !c.exerciseId || !c.questionId || !c.nodeId || !c.category) return null;
-    const found = await findQuestion(c);
+    const found = foundAlready !== undefined ? foundAlready : await findQuestion(c);
     if (!found) return null;
     const engineOf = (q) => dbCompiler.dbEngineOf(q && q.databaseType);
     const current = engineOf(found.question);
@@ -136,6 +139,215 @@ async function chainFor(user, context) {
         else missing.push(label);
     }
     return { base: all[start], steps, missing };
+}
+
+// ── "Database starts from": an exercise that continues where another ends ──
+// Exercise Settings can name an earlier database exercise of the course
+// (exercise.dbStartsFrom, services/dbStartsFrom.js). This exercise's questions
+// then start on the database that exercise leaves: ITS start (followed back
+// the same way, so exercise 4 → 3 → 2 → 1 chains on its own), then the
+// TRAINER's solution of each of its questions in order — a question there with
+// its own setup script resets the database, exactly as inside one exercise.
+// Every student gets the same starting data, so the auto-check stays fair, and
+// a Run is still one setup plus the student's script. Built from the stored
+// exercises on demand (cached for a few seconds), so editing exercise 1's
+// solutions carries into every exercise after it.
+
+const START_TTL_MS = 30 * 1000;
+const startCache = new Map(); // `${exerciseId}|${engine}|${source}` → { at, value }
+
+const solutionOf = (q) => {
+    const s = q && q.solutionCode;
+    return typeof s === 'string' ? s : (s && typeof s.code === 'string' ? s.code : '');
+};
+const exerciseName = (e) => (e && e.exerciseInformation && e.exerciseInformation.exerciseName) || 'an earlier exercise';
+const engineOfQ = (q) => dbCompiler.dbEngineOf(q && q.databaseType);
+
+/** An exercise's database questions that run on `engine` (any engine when it is null). */
+const dbQuestionsOf = (exercise, engine) => ((exercise && exercise.questions) || []).filter((q) =>
+    q && q.isActive !== false && dbCompiler.isDbQuestion(q) && (!engine || !engineOfQ(q) || engineOfQ(q) === engine));
+
+/** Every exercise list in a (lean) node with where it sits: { category, subcategory, list }. */
+function labelledLists(node) {
+    const out = [];
+    const fromSections = (sections) => {
+        for (const [category, activities] of Object.entries(sections || {})) {
+            if (!activities || typeof activities !== 'object') continue;
+            for (const [subcategory, list] of Object.entries(activities)) {
+                if (Array.isArray(list)) out.push({ category, subcategory, list });
+            }
+        }
+    };
+    fromSections(node && node.pedagogy);
+    for (const bucket of Object.values((node && node.batchPedagogy) || {})) fromSections(bucket);
+    return out;
+}
+
+/** A course node by id, under whichever model holds it: { node, model } or null. */
+async function nodeById(id) {
+    if (!id) return null;
+    for (const name of NODE_MODELS) {
+        let node = null;
+        try { node = await mongoose.model(name).findById(id).lean(); } catch { node = null; }
+        if (node) return { node, model: name };
+    }
+    return null;
+}
+
+/** An exercise of the course by its _id — its node (`ref.nodeId`) first, else every node of the course. */
+async function findExercise(courseId, ref) {
+    const want = String(ref.exerciseId);
+    const look = (node) => {
+        for (const { list } of labelledLists(node)) {
+            const e = list.find((x) => x && String(x._id) === want);
+            if (e) return e;
+        }
+        return null;
+    };
+    const hit = await nodeById(ref.nodeId);
+    const direct = hit && look(hit.node);
+    if (direct) return { exercise: direct, node: hit.node, model: hit.model };
+    if (!courseId) return null;
+    for (const name of NODE_MODELS) {
+        let nodes = [];
+        try { nodes = await mongoose.model(name).find({ courses: courseId }).lean(); } catch { nodes = []; }
+        for (const node of nodes) {
+            const e = look(node);
+            if (e) return { exercise: e, node, model: name };
+        }
+    }
+    return null;
+}
+
+/**
+ * The database `exercise` leaves behind, built from its trainer solutions:
+ * { script, from: [exercise names, oldest first], missing: ['<name> Q3', …], error }.
+ */
+async function endOf(courseId, exercise, engine, seen) {
+    const qs = dbQuestionsOf(exercise, engine);
+    let k = -1;
+    qs.forEach((q, i) => { if (hasOwnSetup(q)) k = i; });
+    const name = exerciseName(exercise);
+    const parts = [];
+    let from = [];
+    let missing = [];
+    let error = null;
+    if (k >= 0) parts.push(qs[k].setupScript);
+    else {
+        const before = await startOf(courseId, exercise, engine, seen);
+        if (before.script) parts.push(before.script);
+        from = before.from;
+        missing = before.missing;
+        error = before.error || null;
+    }
+    for (let i = Math.max(k, 0); i < qs.length; i += 1) {
+        const s = solutionOf(qs[i]);
+        if (s.trim()) parts.push(s);
+        else missing = [...missing, `${name} Q${i + 1}`];
+    }
+    return { script: parts.join(SEP), from: [...from, name], missing, error };
+}
+
+/**
+ * The database `exercise`'s questions start on: { script ('' = an empty
+ * database), from, missing, error }. `seen` stops choices that loop back.
+ */
+async function startOf(courseId, exercise, engine, seen = new Set()) {
+    const ref = cleanStartsFrom(exercise && exercise.dbStartsFrom);
+    if (!ref) return { script: '', from: [], missing: [], error: null };
+    const self = String(exercise._id);
+    if (seen.has(self)) {
+        return { script: '', from: [], missing: [], error: 'The "Database starts from" choices loop back to this exercise.' };
+    }
+    seen.add(self);
+    const found = await findExercise(courseId, ref);
+    if (!found) {
+        return { script: '', from: [], missing: [], error: `The exercise this one starts from (${ref.exerciseName || ref.exerciseId}) is no longer in the course.` };
+    }
+    return endOf(courseId, found.exercise, engine, seen);
+}
+
+/** startOf, cached for a few seconds (every Run asks); null when the exercise starts empty. */
+async function startFor(courseId, exercise, engine) {
+    const ref = cleanStartsFrom(exercise && exercise.dbStartsFrom);
+    if (!ref) return null;
+    const key = `${exercise._id}|${engine || ''}|${ref.exerciseId}`;
+    const hit = startCache.get(key);
+    if (hit && Date.now() - hit.at < START_TTL_MS) return hit.value;
+    const value = await startOf(courseId, exercise, engine);
+    startCache.set(key, { at: Date.now(), value });
+    if (startCache.size > 500) startCache.delete(startCache.keys().next().value);
+    return value;
+}
+
+/**
+ * For a student's Run or auto-check (`context` as for chainFor): { setup } —
+ * the database the question starts on when its exercise starts from another
+ * one — else null (the question has its own setup, the exercise starts empty,
+ * or it can't be found).
+ */
+async function startSetupFor(context, foundAlready) {
+    const c = context || {};
+    const found = foundAlready !== undefined ? foundAlready : await findQuestion(c).catch(() => null);
+    if (!found || hasOwnSetup(found.question)) return null;
+    const s = await startFor(c.courseId || null, found.exercise, engineOfQ(found.question));
+    return s && s.script.trim() ? { setup: s.script } : null;
+}
+
+/** The trainer's view of an exercise's start (question form): { startsFrom, script, from, missing, error }. Not cached. */
+async function startForExercise({ nodeId, exerciseId, engine }) {
+    const hit = await nodeById(nodeId);
+    if (!hit) throw Object.assign(new Error('That course node was not found.'), { status: 404 });
+    let exercise = null;
+    for (const { list } of labelledLists(hit.node)) {
+        exercise = list.find((x) => x && String(x._id) === String(exerciseId)) || null;
+        if (exercise) break;
+    }
+    if (!exercise) throw Object.assign(new Error('That exercise was not found.'), { status: 404 });
+    const courseId = hit.node.courses ? String(hit.node.courses) : null;
+    const s = await startOf(courseId, exercise, dbCompiler.dbEngineOf(engine) || null);
+    return { startsFrom: cleanStartsFrom(exercise.dbStartsFrom), ...s };
+}
+
+/** The course's database exercises, for the "Database starts from" picker. `nodeId` = any node of the course. */
+async function databaseExercises({ nodeId, courseId }) {
+    let course = courseId && /^[a-f0-9]{24}$/i.test(String(courseId)) ? String(courseId) : null;
+    if (!course) {
+        const hit = await nodeById(nodeId);
+        course = hit && hit.node.courses ? String(hit.node.courses) : null;
+    }
+    if (!course) throw Object.assign(new Error('That course was not found.'), { status: 404 });
+    const out = [];
+    for (const name of NODE_MODELS) {
+        let nodes = [];
+        try { nodes = await mongoose.model(name).find({ courses: course }).lean(); } catch { nodes = []; }
+        for (const node of nodes) {
+            for (const { category, subcategory, list } of labelledLists(node)) {
+                for (const e of list) {
+                    const qs = dbQuestionsOf(e, null);
+                    if (!e || !e._id || !qs.length) continue;
+                    const info = e.exerciseInformation || {};
+                    out.push({
+                        exerciseId: String(e._id),
+                        code: info.exerciseId || '',
+                        name: info.exerciseName || '',
+                        nodeId: String(node._id),
+                        nodeType: name,
+                        nodeTitle: node.title || node.name || '',
+                        category,
+                        subcategory,
+                        engines: [...new Set(qs.map(engineOfQ).filter(Boolean))],
+                        questions: qs.length,
+                        withSolution: qs.filter((q) => solutionOf(q).trim()).length,
+                        startsFrom: cleanStartsFrom(e.dbStartsFrom),
+                    });
+                }
+            }
+        }
+    }
+    const num = (x) => parseInt(String(x.code || '').replace(/\D/g, ''), 10) || 0;
+    out.sort((a, b) => num(a) - num(b) || a.name.localeCompare(b.name));
+    return { courseId: course, exercises: out };
 }
 
 /** The steps' scripts in front of `script`; offset = lines before `script`; ranges = each step's lines. */
@@ -197,11 +409,14 @@ function splitResults(results, offset, ranges) {
  * `chain` = { replayed, failed, missing } for a chained run.
  */
 async function runChained({ user, context, engine, script, plain }) {
-    const chain = await chainFor(user, context).catch(() => null);
+    const found = await findQuestion(context || {}).catch(() => null);
+    const chain = await chainFor(user, context, found).catch(() => null);
+    // The exercise's starting database, where the question has no setup of its own.
+    const start = plain && plain.setup ? null : await startSetupFor(context, found).catch(() => null);
     if (!chain || (!chain.steps.length && !chain.missing.length)) {
-        return dbCompiler.runScript({ engine, script, ...plain });
+        return dbCompiler.runScript({ engine, script, ...plain, ...(start || {}) });
     }
-    const base = dbCompiler.setupFor(chain.base);
+    const base = hasOwnSetup(chain.base) ? dbCompiler.setupFor(chain.base) : (start || {});
     const { run, joined, steps, dropped } = await runSteps(engine, base, chain.steps, script);
     const { own, failed } = splitResults(run.results, joined.offset, joined.ranges);
     return {
@@ -220,9 +435,12 @@ async function runChained({ user, context, engine, script, plain }) {
  * question does not continue (the caller grades as before).
  */
 async function gradeChained({ user, context, engine, script, solution }) {
-    const chain = await chainFor(user, context).catch(() => null);
+    const found = await findQuestion(context || {}).catch(() => null);
+    const chain = await chainFor(user, context, found).catch(() => null);
     if (!chain || !chain.steps.length) return null;
-    const base = dbCompiler.setupFor(chain.base);
+    const base = hasOwnSetup(chain.base)
+        ? dbCompiler.setupFor(chain.base)
+        : ((await startSetupFor(context, found).catch(() => null)) || {});
     const first = await runSteps(engine, base, chain.steps, '');
     if (first.run.setupError) return null;
 
@@ -269,4 +487,7 @@ function chainLines(chain) {
     return lines;
 }
 
-module.exports = { chainFor, runChained, gradeChained, chainLines, joinSteps, splitResults, findInNode };
+module.exports = {
+    chainFor, runChained, gradeChained, chainLines, joinSteps, splitResults, findInNode,
+    startOf, startSetupFor, startForExercise, databaseExercises,
+};

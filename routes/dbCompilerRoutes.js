@@ -3,6 +3,8 @@
 //
 //   POST /api/db/run     { engine | language, script, setup?, context? }
 //   GET  /api/db/sample?engine=mysql   the sample company database's setup
+//   GET  /api/db/exercises?nodeId=…    the course's database exercises ("Database starts from")
+//   POST /api/db/start   { nodeId, exerciseId, engine }  what an exercise's questions start on
 //
 // The work happens in lms-dbcompiler (services/dbCompiler.js): each Run gets a
 // fresh database of its own, so the same names never clash between students.
@@ -57,6 +59,30 @@ router.post('/db/run', userAuth, async (req, res) => {
         return res.status(e.status || 500).json({ ok: false, error: e.message || 'Could not run the query.' });
     } finally {
         inflight.delete(userId);
+    }
+});
+
+// "Database starts from" (Exercise Settings): the course's database
+// exercises to pick from. GET /api/db/exercises?nodeId=<any node of the course>
+router.get('/db/exercises', userAuth, async (req, res) => {
+    try {
+        const out = await dbChain.databaseExercises({ nodeId: String(req.query.nodeId || ''), courseId: String(req.query.courseId || '') });
+        return res.json({ ok: true, ...out });
+    } catch (e) {
+        return res.status(e.status || 500).json({ ok: false, error: e.message || 'Could not list the database exercises.' });
+    }
+});
+
+// What an exercise's questions start on, for the trainer's Run in the
+// question form: POST /api/db/start { nodeId, exerciseId, engine }
+//   → { startsFrom, script, from, missing, error }
+router.post('/db/start', userAuth, async (req, res) => {
+    try {
+        const { nodeId, exerciseId, engine } = req.body || {};
+        const out = await dbChain.startForExercise({ nodeId: String(nodeId || ''), exerciseId: String(exerciseId || ''), engine });
+        return res.json({ ok: true, ...out });
+    } catch (e) {
+        return res.status(e.status || 500).json({ ok: false, error: e.message || 'Could not build the starting database.' });
     }
 });
 
