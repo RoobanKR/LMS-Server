@@ -42,7 +42,10 @@ async function resolveQuestionWithExercise({
   if (!nodeType || !nodeId || !category || !exerciseId || !questionId) return null;
 
   const models = MODEL_MAP_LAZY();
-  const Model = models[String(nodeType).toLowerCase()];
+  // Some exercise pages send the plural ("topics" — their fallback when the
+  // exercise carries no node type); it names the same model.
+  const key = String(nodeType).toLowerCase();
+  const Model = models[key] || models[key.replace(/s$/, '')];
   if (!Model) return null;
 
   let entity;

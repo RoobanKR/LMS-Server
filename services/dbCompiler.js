@@ -2,7 +2,8 @@
 // Client for lms-dbcompiler, the service that runs students' SQL / MongoDB on
 // real MySQL, PostgreSQL and MongoDB servers (/var/www/lms-dbcompiler on the
 // VPS, see its README). Every run gets a fresh database: the question's setup
-// (or the sample company database) and then the student's script.
+// script (none: an empty database) and then the student's script. The sample
+// company database is only a starting point trainers can load into a setup.
 //
 // .env: DB_COMPILER_URL (default http://127.0.0.1:5700) and
 //       DB_COMPILER_TOKEN (the runner's AUTH_TOKEN).
@@ -27,10 +28,10 @@ function dbEngineOf(...candidates) {
 
 const isDbQuestion = (q) => !!q && (q.questionType === 'database' || q.isDatabase === true || q.moduleType === 'Database');
 
-/** What runs before the student's script: the question's own setup, else the sample database. */
+/** What runs before the student's script: the question's own setup, else nothing (an empty database). */
 function setupFor(q) {
     const own = q && typeof q.setupScript === 'string' && q.setupScript.trim() ? q.setupScript : '';
-    return own ? { setup: own } : { sample: true };
+    return own ? { setup: own } : {};
 }
 
 async function call(path, body, timeoutMs = 90000) {

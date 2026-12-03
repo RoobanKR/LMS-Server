@@ -22,6 +22,7 @@ const { notifyGradersOfSubmission } = require('../../../utils/submissionNotify')
 const { judge: judgeCode, versionFor, isRunnableLanguage, runOnce } = require('../../../services/codeJudge');
 const { loadForJudge } = require('../../../services/questionResolver');
 const dbCompiler = require('../../../services/dbCompiler');
+const dbChain = require('../../../services/dbChain');
 
 // Does the server-side test-case judge run for this exercise?
 //
@@ -50,7 +51,7 @@ const shouldServerJudge = (evaluationMethod, category) => {
 // would give them (shouldServerJudge); Manual exercises keep the trainer's
 // mark. Either way the real output and the check go into runOutput, so
 // Review Submission shows what the script actually returned.
-async function gradeDbSubmission({ q, files, judgeThis, language }) {
+async function gradeDbSubmission({ q, files, judgeThis, language, user, context }) {
   const raw = (q && q.raw) || {};
   const engine = dbCompiler.dbEngineOf(raw.databaseType, q.languages, language) || 'mysql';
   const script = (Array.isArray(files) ? files : [])
@@ -60,16 +61,22 @@ async function gradeDbSubmission({ q, files, judgeThis, language }) {
     .join('\n;\n');
   const sol = raw.solutionCode;
   const solution = typeof sol === 'string' ? sol : (sol && typeof sol.code === 'string' ? sol.code : '');
-  const setup = dbCompiler.setupFor(raw);
+  // Its own setup script, else — "Database starts from" — the database an
+  // earlier exercise leaves (the same for every student), else empty.
+  let setup = dbCompiler.setupFor(raw);
+  if (!setup.setup) setup = (await dbChain.startSetupFor(context).catch(() => null)) || setup;
+  // A question that builds on the earlier ones (services/dbChain.js) runs on
+  // the database the student's own earlier answers leave behind.
   if (!solution.trim()) {
-    const run = await dbCompiler.runScript({ engine, script, ...setup });
-    return { graded: false, runOutput: dbCompiler.toRunOutput(run) };
+    const run = await dbChain.runChained({ user, context, engine, script, plain: setup });
+    return { graded: false, runOutput: dbCompiler.toRunOutput(run, dbChain.chainLines(run.chain)) };
   }
-  const g = await dbCompiler.gradeScript({ engine, script, solution, ...setup });
+  const g = (await dbChain.gradeChained({ user, context, engine, script, solution }))
+    || await dbCompiler.gradeScript({ engine, script, solution, ...setup });
   const check = g.match
     ? { kind: 'success', text: 'Auto-check: the result matches the expected result.' }
     : { kind: 'warning', text: `Auto-check: ${g.reason}` };
-  const runOutput = dbCompiler.toRunOutput(g.student, [check]);
+  const runOutput = dbCompiler.toRunOutput(g.student, [...dbChain.chainLines(g.chain), check]);
   if (!judgeThis || g.setupBroken || g.solutionBroken) return { graded: false, runOutput };
   return {
     graded: true,
@@ -2127,7 +2134,11 @@ exports.submitMultipleFiles = async (req, res) => {
         const judgeThis = q && shouldServerJudge(q.evaluationMethod, category);
         if (q && dbCompiler.isDbQuestion(q.raw)) {
           // Database question: real engine, compared with the trainer's solution.
-          const db = await gradeDbSubmission({ q, files, judgeThis, language: selectedProgrammingLanguage });
+          const db = await gradeDbSubmission({
+            q, files, judgeThis, language: selectedProgrammingLanguage,
+            user: req.user,
+            context: { courseId, exerciseId, questionId, nodeId, nodeType, category, subcategory },
+          });
           dbRunOutput = db.runOutput;
           if (db.graded) {
             score = db.score;
