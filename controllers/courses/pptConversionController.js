@@ -7,7 +7,7 @@ const os = require('os')
 const crypto = require('crypto')
 const { pathToFileURL } = require('url')
 const PptCache = require('../../models/Courses/PptCacheModel')
-const { storage, publicUrlFor, storagePathFromUrl, readStoredFile, diskPathFor } = require('../../utils/storage')
+const { storage, publicUrlFor, storagePathFromUrl, readStoredFile, diskPathFor, isManagedUrl, isLocalStorageUrl } = require('../../utils/storage')
 const AdmZip = require('adm-zip')
 
 // PowerPoint (and Word, Excel) keeps a PNG copy beside every SVG picture.
@@ -265,7 +265,7 @@ async function rememberShowFailure(pptUrl, err) {
 // is only a launcher, and killing just that (as execFile's timeout does)
 // leaves the real LibreOffice running — and using CPU — after the run was
 // given up. Resolves with LibreOffice's console output.
-function runSoffice(args) {
+function runSoffice(args, timeoutMs = SHOW_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     const child = spawn(resolveSoffice(), args, {
       detached: process.platform !== 'win32', // own process group, killed as one
@@ -282,7 +282,7 @@ function runSoffice(args) {
         if (process.platform === 'win32') spawn('taskkill', ['/pid', String(child.pid), '/T', '/F']).on('error', () => {})
         else process.kill(-child.pid, 'SIGKILL')
       } catch {}
-    }, SHOW_TIMEOUT_MS)
+    }, timeoutMs)
     const settle = (fn, value) => {
       if (settled) return
       settled = true
@@ -291,7 +291,7 @@ function runSoffice(args) {
     }
     child.on('error', err => settle(reject, err.code === 'ENOENT' ? new Error(LIBREOFFICE_MISSING) : err))
     child.on('close', () => timedOut
-      ? settle(reject, showError('timeout', `LibreOffice stopped after ${SHOW_TIMEOUT_MS / 1000} s`))
+      ? settle(reject, showError('timeout', `LibreOffice stopped after ${timeoutMs / 1000} s`))
       : settle(resolve, output))
   })
 }
@@ -309,7 +309,7 @@ async function loadDeck(pptUrl) {
     const response = await axios.get(pptUrl, { responseType: 'arraybuffer', timeout: 30000 })
     return Buffer.from(response.data)
   } catch (err) {
-    throw new Error(`The presentation file could not be downloaded${err.response ? ` (HTTP ${err.response.status})` : ''}. Re-upload it and try again.`)
+    throw new Error(`The file could not be downloaded${err.response ? ` (HTTP ${err.response.status})` : ''}. Re-upload it and try again.`)
   }
 }
 
@@ -409,11 +409,192 @@ async function convertPptToShow(req, res) {
   }
 }
 
+// ─── Word documents as one PDF (as Kalvi: server/src/modules/lms/preview.ts) ──
+// A Word file (doc / docx / odt / rtf) is made into a PDF once, by LibreOffice,
+// and kept in storage; the viewer draws its pages with pdf.js (word-viewer.tsx).
+// No page images are made, so the first opening waits only for LibreOffice — a
+// few seconds — and the pages stay sharp at any zoom. Uploading a file starts
+// this straight away (pedagogyView.js); a file put in storage another way is
+// done when it is first opened. Bump DOC_PDF_VERSION to have every PDF made again.
+const DOC_PDF_VERSION = 1
+const DOC_EXTS = ['doc', 'docx', 'odt', 'rtf']
+const DOC_MIMES = [
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.oasis.opendocument.text',
+  'application/rtf',
+  'text/rtf',
+]
+const DOC_PDF_TIMEOUT_MS = 180000
+const DOC_PDF_WAIT_MS = 20000
+const DOC_PROFILE_TEMPLATE = path.join(os.tmpdir(), 'lms-libreoffice-pdf-profile')
+const DOC_FAILURE_MESSAGES = {
+  unreadable: 'This file could not be opened as a Word document. Re-upload it, or download it instead.',
+  timeout: 'This document took too long to prepare for viewing. Download it instead, or re-upload a smaller copy.',
+  failed: 'This document could not be prepared for viewing. Download it instead, or re-upload it.',
+}
+
+/** True for a Word document, by MIME type or by the name's extension (".ocx" is a stored ".docx"). */
+function isDocFile(mime, nameOrExt) {
+  const ext = String(nameOrExt || '').split('?')[0].split('.').pop().toLowerCase()
+  return DOC_MIMES.includes(String(mime || '').toLowerCase()) || DOC_EXTS.includes(ext) || ext === 'ocx'
+}
+
+function docPdfPathFor(url) {
+  const hash = crypto.createHash('sha1').update(`${DOC_PDF_VERSION}:${url}`).digest('hex')
+  return `doc-pdfs/doc_${hash}.pdf`
+}
+const docPdfFailurePathFor = (url) => docPdfPathFor(url).replace(/\.pdf$/, '.failed.json')
+
+async function readDocFailure(url) {
+  try { return await fs.readJson(diskPathFor(docPdfFailurePathFor(url))) } catch { return null }
+}
+
+async function rememberDocFailure(url, err) {
+  console.error(`❌ Document PDF failed (${err.showReason}), remembered for ${url}:`, err.detail)
+  await storage.from('smartlms').upload(
+    docPdfFailurePathFor(url),
+    JSON.stringify({ reason: err.showReason, failedAt: new Date().toISOString() })
+  )
+}
+
+// At most two LibreOffice PDF runs at once — a bulk upload queues up instead of
+// starting a LibreOffice per file. Time spent waiting here is not counted
+// against the run's own time limit.
+const DOC_PDF_SLOTS = 2
+let docPdfRunning = 0
+const docPdfWaiting = []
+function inDocPdfSlot(job) {
+  return new Promise((resolve, reject) => {
+    const run = () => {
+      docPdfRunning++
+      Promise.resolve().then(job).then(resolve, reject).finally(() => {
+        docPdfRunning--
+        const next = docPdfWaiting.shift()
+        if (next) next()
+      })
+    }
+    if (docPdfRunning < DOC_PDF_SLOTS) run()
+    else docPdfWaiting.push(run)
+  })
+}
+
+// Word bytes → a PDF in storage (and the glossary word map from its text).
+async function convertDocumentToPdf({ buffer, ext, objectPath, url }) {
+  // .docx / .odt are ZIPs ("PK\3\4"), .doc is an OLE file, .rtf starts "{\rtf".
+  // Anything else (an error page from a dead link, say) would only reach
+  // LibreOffice as "source file could not be loaded".
+  const signature = buffer.subarray(0, 4).toString('hex')
+  const isRtf = buffer.subarray(0, 5).toString('latin1') === '{\\rtf'
+  if (signature !== '504b0304' && signature !== 'd0cf11e0' && !isRtf) {
+    throw showError('unreadable', `${buffer.length} bytes that are not a Word document`)
+  }
+  // LibreOffice goes by the name's extension first, so give it a true one.
+  let inputExt = String(ext || '').replace(/^\./, '').toLowerCase()
+  if (!DOC_EXTS.includes(inputExt)) inputExt = isRtf ? 'rtf' : signature === 'd0cf11e0' ? 'doc' : 'docx'
+
+  const tempDir = path.join(os.tmpdir(), `docpdf_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`)
+  try {
+    await fs.ensureDir(tempDir)
+    const inputPath = path.join(tempDir, `document.${inputExt}`)
+    await fs.writeFile(inputPath, pngPictures(buffer, inputExt))
+    // A profile of its own per run (copied from a kept template, as the
+    // slideshow does), so two runs — or a LibreOffice left running — never
+    // take each other's job.
+    const profileDir = path.join(tempDir, 'lo-profile')
+    if (await fs.pathExists(DOC_PROFILE_TEMPLATE)) await fs.copy(DOC_PROFILE_TEMPLATE, profileDir).catch(() => {})
+    const output = await runSoffice(
+      [`-env:UserInstallation=${pathToFileURL(profileDir).href}`, '--headless', '--norestore', '--convert-to', 'pdf', '--outdir', tempDir, inputPath],
+      DOC_PDF_TIMEOUT_MS
+    )
+    if (!await fs.pathExists(DOC_PROFILE_TEMPLATE)) await fs.copy(profileDir, DOC_PROFILE_TEMPLATE).catch(() => {})
+
+    const pdf = await fs.readFile(path.join(tempDir, 'document.pdf')).catch(() => null)
+    if (!pdf || pdf.subarray(0, 5).toString('latin1') !== '%PDF-') {
+      throw showError(/source file could not be loaded/i.test(output) ? 'unreadable' : 'failed', output.trim() || 'LibreOffice made no PDF')
+    }
+    const { error } = await storage.from('smartlms').upload(objectPath, pdf, { contentType: 'application/pdf' })
+    if (error) throw error
+
+    // The glossary word map comes from the text, keyed by the file's own URL,
+    // as the slide-image pipeline keys it.
+    const { extractLessonTextFromPdf } = require('../../utils/lessonTextExtract')
+    extractLessonTextFromPdf(pdf, url).catch(err => console.warn('Lesson text extraction failed:', err.message))
+
+    return { pdfUrl: publicUrlFor(objectPath) }
+  } finally {
+    await fs.remove(tempDir).catch(() => {})
+  }
+}
+
+// One run per file at a time; a request for a file already converting joins
+// that run. `known` = the bytes and extension when the caller has them (upload).
+function startDocPdfConversion(url, known = null) {
+  const objectPath = docPdfPathFor(url)
+  const flightKey = `docpdf:${objectPath}`
+  if (inFlightConversions.has(flightKey)) return inFlightConversions.get(flightKey)
+
+  const promise = inDocPdfSlot(async () => {
+    if (await fs.pathExists(diskPathFor(objectPath))) return { pdfUrl: publicUrlFor(objectPath) }
+    const buffer = known && known.buffer ? known.buffer : await loadDeck(url)
+    const ext = (known && known.ext) || String(url).split('?')[0].split('.').pop()
+    try {
+      return await convertDocumentToPdf({ buffer, ext, objectPath, url })
+    } catch (err) {
+      if (err.showReason) await rememberDocFailure(url, err).catch(() => {})
+      throw err
+    }
+  })
+
+  inFlightConversions.set(flightKey, promise)
+  promise.catch(() => {}).finally(() => inFlightConversions.delete(flightKey))
+  return promise
+}
+
+// POST /api/doc/pdf { url }   — url: a Word file stored in this LMS
+//   200 { success: true, pdfUrl }   the PDF is ready (fromCache: made before)
+//   202 { pending: true }           still being made — ask again
+//   422 { failed: true, error }     this file can't be shown (remembered)
+async function convertDocToPdf(req, res) {
+  const url = typeof req.body?.url === 'string' ? req.body.url.trim() : ''
+  if (!url) return res.status(400).json({ success: false, error: 'url is required' })
+  // Only our own stored files: the server never fetches a link it was handed.
+  if (!isLocalStorageUrl(url) && !isManagedUrl(url)) {
+    return res.status(400).json({ success: false, error: 'Only files stored in this LMS can be shown here.' })
+  }
+
+  try {
+    const objectPath = docPdfPathFor(url)
+    if (await fs.pathExists(diskPathFor(objectPath))) {
+      return res.json({ success: true, pdfUrl: publicUrlFor(objectPath), fromCache: true })
+    }
+    const failure = await readDocFailure(url)
+    if (failure) {
+      return res.status(422).json({ success: false, failed: true, error: DOC_FAILURE_MESSAGES[failure.reason] || DOC_FAILURE_MESSAGES.failed })
+    }
+
+    let timer
+    const result = await Promise.race([
+      startDocPdfConversion(url),
+      new Promise(resolve => { timer = setTimeout(resolve, DOC_PDF_WAIT_MS) }),
+    ]).finally(() => clearTimeout(timer))
+    if (!result) return res.status(202).json({ success: false, pending: true })
+    res.json({ success: true, pdfUrl: result.pdfUrl })
+  } catch (err) {
+    if (!err.showReason) console.error('❌ Document PDF error:', err.message)
+    res.status(err.showReason ? 422 : 500).json({
+      success: false,
+      failed: !!err.showReason,
+      error: err.showReason ? (DOC_FAILURE_MESSAGES[err.showReason] || DOC_FAILURE_MESSAGES.failed) : err.message,
+    })
+  }
+}
+
 // Delete the cached conversion and its locally stored slide images. Used when a file is replaced/removed so orphaned slides don't
 // pile up. Safe to fire-and-forget.
 async function cleanupConvertedSlides(pptUrl) {
   if (!pptUrl) return
-  storage.from('smartlms').remove([showPathFor(pptUrl), showFailurePathFor(pptUrl)]).catch(() => {})
+  storage.from('smartlms').remove([showPathFor(pptUrl), showFailurePathFor(pptUrl), docPdfPathFor(pptUrl), docPdfFailurePathFor(pptUrl)]).catch(() => {})
   const cached = await PptCache.findOneAndDelete({ pptUrl })
   if (!cached || !Array.isArray(cached.slideImages)) return
   await Promise.all(
@@ -481,4 +662,4 @@ async function convertPptToImages(req, res) {
   }
 }
 
-module.exports = { convertPptToImages, convertDocumentToSlides, cleanupConvertedSlides, convertPptToShow }
+module.exports = { convertPptToImages, convertDocumentToSlides, cleanupConvertedSlides, convertPptToShow, convertDocToPdf, startDocPdfConversion, isDocFile }

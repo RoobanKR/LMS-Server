@@ -35,7 +35,7 @@ ffmpeg.setFfprobePath(ffprobePath);
 
 // Background slide conversion for office docs — result lands in PptCache keyed
 // by the public URL so the first student view is a cache hit.
-const { convertDocumentToSlides, cleanupConvertedSlides } = require('../pptConversionController');
+const { convertDocumentToSlides, cleanupConvertedSlides, startDocPdfConversion, isDocFile } = require('../pptConversionController');
 const { extractLessonTextFromPdf } = require('../../../utils/lessonTextExtract');
 
 // The name a resource is listed under: the uploaded name as the user gave it
@@ -4138,9 +4138,13 @@ if (isUpdate === 'true' && updateFileId) {
         const fileUrlMap = new Map();
         fileUrlMap.set('base', fileUrl);
 
-        // Fire-and-forget: pre-convert the replacement file to slide images in
-        // the background. Never delays or fails the update response.
-        if (SLIDE_CONVERTIBLE_MIMES.includes(fileToUpdate.mimetype)) {
+        // Fire-and-forget: a Word file is made into its PDF (what the Word
+        // viewer draws), a deck into slide images — in the background. Never
+        // delays or fails the update response.
+        if (isDocFile(fileToUpdate.mimetype, correctUpdExt)) {
+          startDocPdfConversion(fileUrl, { buffer: fileToUpdate.data, ext: correctUpdExt })
+            .catch(err => console.warn('Background document PDF failed:', err.message));
+        } else if (SLIDE_CONVERTIBLE_MIMES.includes(fileToUpdate.mimetype)) {
           convertDocumentToSlides({
             buffer: fileToUpdate.data,
             ext: correctUpdExt.replace(/^\./, ''),
@@ -4734,10 +4738,13 @@ if (action === 'updateFolder' && folderName) {
           const fileUrlMap = new Map();
           fileUrlMap.set('base', fileUrl);
 
-          // Fire-and-forget: pre-convert office docs to slide images in the
-          // background so the first student view is a cache hit. Never delays
-          // or fails the upload response.
-          if (SLIDE_CONVERTIBLE_MIMES.includes(file.mimetype)) {
+          // Fire-and-forget, so the first view is ready: a Word file is made
+          // into its PDF (what the Word viewer draws), a deck into slide
+          // images. Never delays or fails the upload response.
+          if (isDocFile(file.mimetype, correctExt)) {
+            startDocPdfConversion(fileUrl, { buffer: file.data, ext: correctExt })
+              .catch(err => console.warn('Background document PDF failed:', err.message));
+          } else if (SLIDE_CONVERTIBLE_MIMES.includes(file.mimetype)) {
             convertDocumentToSlides({
               buffer: file.data,
               ext: correctExt.replace(/^\./, ''),

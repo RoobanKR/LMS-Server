@@ -176,6 +176,9 @@ const resourceConfigSchema = new mongoose.Schema({
   video: fileResourceSchema,
   ppt: fileResourceSchema,
   pdf: fileResourceSchema,
+  // Word documents (.doc / .docx / .odt / .rtf) — shown as a PDF made once on
+  // the server (pptConversionController.js convertDocToPdf).
+  word: fileResourceSchema,
   image: fileResourceSchema,
   zip: fileResourceSchema,
   url: { enabled: { type: Boolean, default: false } },
