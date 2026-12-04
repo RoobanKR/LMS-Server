@@ -37,6 +37,7 @@ const StudentQuestionActivity = require('../../../models/Courses/moduleStructure
 const User = require('../../../models/UserModel');
 const QuestionDraft = require('../../../models/QuestionDraftModel');
 const socketIO = require('../../../utils/socket');
+const { enforceYouDoStartTime } = require('../../../utils/youDoStartGate');
 
 const Module1 = mongoose.model('Module1');
 const SubModule1 = mongoose.model('SubModule1');
@@ -237,6 +238,11 @@ exports.startAttempt = async (req, res) => {
     if (!userId) return res.status(401).json({ success: false, message: 'Unauthenticated' });
     if (!exerciseId) return res.status(400).json({ success: false, message: 'exerciseId is required' });
     if (!courseId) return res.status(400).json({ success: false, message: 'courseId is required' });
+
+    // A student can't start a You Do test before its start time by the
+    // server's clock (staff can). See utils/youDoStartGate.js.
+    const early = await enforceYouDoStartTime({ user: req.user, category, nodeId, nodeType, exerciseId });
+    if (early) return res.status(early.status).json(early.body);
 
     const now = new Date();
     let existing = await ExamSession.findOne({ assessmentId: String(exerciseId), studentId: userId });

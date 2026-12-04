@@ -70,6 +70,7 @@ const { startCodeFilesCleanupCron } = require("./cron/codeFilesCleanup");
 const { startAttendanceMissingCron } = require("./cron/attendanceMissingNotify");
 
 const programCalendarRoutes = require("./routes/courses/programCalendarRoutes");
+const moduleAssessmentRoutes = require("./routes/courses/moduleAssessmentRoutes");
 const instituteHolidayCalendarRoutes = require("./routes/instituteHolidayCalendarRoutes");
 const degreeAndDepartmentRoutes = require("./routes/dynamicContent/degreeAndDepartmentRoutes");
 const attendanceRoutes = require("./routes/courses/attendanceRoutes");
@@ -325,6 +326,7 @@ app.use('/you-do', testYourSkillsRoutes);
 app.use('/', feedbackRoutes);
 app.use('/', peopleChatRoutes);
 app.use("/", programCalendarRoutes);
+app.use("/", moduleAssessmentRoutes);
 app.use("/", instituteHolidayCalendarRoutes);
 app.use("/", degreeAndDepartmentRoutes);
 app.use("/", attendanceRoutes);

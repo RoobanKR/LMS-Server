@@ -11,6 +11,7 @@ const ExamSession = require('../../../models/Courses/moduleStructure/ExamSession
 // exercise is visible at all. `mergeSectionAcrossBatches` walks the shared
 // container AND every batch's, which a plain `doc.pedagogy[category]` cannot.
 const { mergeSectionAcrossBatches, locateExerciseContainer } = require('../../../utils/pedagogyScope');
+const { enforceYouDoStartTime } = require('../../../utils/youDoStartGate');
 const { notifyGradersOfSubmission } = require('../../../utils/submissionNotify');
 // Server-authoritative code judge. When a programming submission arrives, the
 // server re-runs the student's code against the trainer's stored testCases
@@ -622,6 +623,11 @@ exports.submitAnswer = async (req, res) => {
         message: "Category must be one of: I_Do, We_Do, You_Do"
       });
     }
+
+    // Nothing is saved to a You Do test before its start time by the server's
+    // clock (staff excepted). See utils/youDoStartGate.js.
+    const early = await enforceYouDoStartTime({ user: req.user, category, nodeId, nodeType, exerciseId, messageAsList: true });
+    if (early) return res.status(early.status).json(early.body);
 
     // Server-authoritative timer check for You_Do assessments — rejects
     // writes past `serverExpiresAt` and finalises the attempt as
@@ -2057,6 +2063,12 @@ exports.submitMultipleFiles = async (req, res) => {
       questionStartedAt, // ISO time the student first opened this question (editor-stamped)
       runOutput: rawRunOutput, // the editor's last Run output for this code
     } = req.body;
+
+    // Nothing is saved to a You Do test before its start time by the server's
+    // clock (staff excepted), and its code isn't judged or run either.
+    // See utils/youDoStartGate.js.
+    const early = await enforceYouDoStartTime({ user: req.user, category, nodeId, nodeType, exerciseId, messageAsList: true });
+    if (early) return res.status(early.status).json(early.body);
 
     // Sanitise breakdown the same way submitAnswer does, so the multi-file
     // submit path never persists an invalid method / criterion key.
