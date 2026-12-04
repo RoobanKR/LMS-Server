@@ -30,7 +30,7 @@ const Role = require("../models/RoleModel");
 const { calendarKeysFor, pickCalendar } = require("../utils/calendarGroups");
 const { _windowHelpers } = require("../controllers/courses/attendance");
 
-const { computeWindow, holidayMapOf, pedagogyDurationsOf } = _windowHelpers;
+const { computeWindow, holidayMapOf, pedagogyDurationsOf, calendarYouDoHours } = _windowHelpers;
 
 const TIMEZONE = process.env.ATTENDANCE_TZ || "Asia/Kolkata";
 const SCHEDULE = process.env.ATTENDANCE_CHECK_CRON || "0 18 * * *";
@@ -89,7 +89,7 @@ const findMissingBatches = async (institution, dayKey) => {
     { $project: { courses: 1, t: { $add: [
       pedagogyDurationsOf("$pedagogies.iDo"),
       pedagogyDurationsOf("$pedagogies.weDo"),
-      pedagogyDurationsOf("$pedagogies.youDo"),
+      calendarYouDoHours,
     ] } } },
     { $group: { _id: "$courses", total: { $sum: "$t" } } },
   ]);
