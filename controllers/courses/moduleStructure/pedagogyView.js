@@ -3782,6 +3782,98 @@ const deleteFromResolutionFolder = async (fileUrl, type, section, name, pathPart
   }
 };
 
+// ── Video renditions in the background ─────────────────────────────────────
+// Encoding every resolution inside the upload request took ~8 minutes for a
+// 54 MB video. nginx cut the request at 60 s, so the trainer saw a failure
+// and uploaded again (two copies of the same video in one folder), and the
+// entity loaded at the start of the request was saved minutes later over
+// anything changed in the meantime. Now the request stores the original as
+// `base` and replies at once; this queue builds the renditions one video at
+// a time and writes them onto that file record by its _id.
+const VIDEO_RESOLUTIONS = ['2160p', '1440p', '1080p', '720p', '480p', '360p', '240p'];
+const RESOLUTION_ORDER = { '2160p': 7, '1440p': 6, '1080p': 5, '720p': 4, '480p': 3, '360p': 2, '240p': 1, 'base': 0 };
+const sortResolutions = (list) => [...list].sort((a, b) => (RESOLUTION_ORDER[b] || 0) - (RESOLUTION_ORDER[a] || 0));
+
+/** Store the uploaded video as it is under resolutions/base; returns its URL. */
+const uploadVideoOriginal = async (file, type, section, name, pathParts) => {
+  const storageFolderPath = pathParts.length > 0 ? pathParts.join('/') : "root";
+  const storagePath = `courses/${type}s/${section}/${name}/${storageFolderPath}/resolutions/base/${Date.now()}_${file.name}`;
+  const { error } = await storage.from("smartlms").upload(storagePath, file.data, { contentType: file.mimetype || 'video/mp4' });
+  if (error) throw new Error(`Failed to store video: ${error.message}`);
+  return publicUrlFor(storagePath);
+};
+
+const videoJobs = [];
+let videoJobRunning = false;
+
+const queueVideoRenditions = (job) => {
+  videoJobs.push(job);
+  console.log(`🎬 Queued renditions for ${job.fileName} (${videoJobs.length} waiting)`);
+  runVideoJobs();
+};
+
+const runVideoJobs = async () => {
+  if (videoJobRunning) return;
+  videoJobRunning = true;
+  try {
+    while (videoJobs.length) {
+      const job = videoJobs.shift();
+      try {
+        await buildVideoRenditions(job);
+      } catch (err) {
+        console.error(`❌ Background renditions failed for ${job.fileName} (the original stays playable):`, err.message);
+      }
+    }
+  } finally {
+    videoJobRunning = false;
+  }
+};
+
+const buildVideoRenditions = async (job) => {
+  const { buffer, fileName, type, entityId, pedagogyPath, batchId, section, name, storageSection, pathParts, fileId, originalUrl } = job;
+  const processed = await VideoProcessor.processVideo(buffer, fileName, VIDEO_RESOLUTIONS);
+
+  const urls = new Map();
+  for (const [resolution, out] of Object.entries(processed)) {
+    if (!out || !out.buffer) continue;
+    try {
+      urls.set(resolution, await uploadToResolutionFolder(out.buffer, out.fileName, resolution, type, storageSection, name, pathParts));
+    } catch (err) {
+      console.error(`❌ Upload error for ${resolution}:`, err.message);
+    }
+  }
+  if (!urls.size) return; // nothing built: the original keeps serving as base
+
+  const dropBuilt = async () => {
+    for (const url of urls.values()) await deleteFromResolutionFolder(url, type, storageSection, name, pathParts);
+  };
+
+  // Write onto a fresh copy of the entity, never the one the request loaded.
+  const entity = await modelMap[type].model.findById(entityId);
+  const root = !entity ? null : pedagogyPath === "pedagogy" ? entity.pedagogy : entity.batchPedagogy?.get?.(batchId);
+  const element = root?.[section]?.get?.(name);
+  const hit = element ? findFileById(element, String(fileId)) : null;
+  const current = hit?.file?.fileUrl;
+  const currentBase = current instanceof Map ? current.get('base') : current?.base;
+  if (!hit || currentBase !== originalUrl) {
+    // Deleted or replaced while encoding: these renditions belong to nothing.
+    console.log(`🗑️ ${fileName} changed while encoding; dropping its renditions`);
+    await dropBuilt();
+    return;
+  }
+
+  if (!urls.has('base')) urls.set('base', originalUrl);
+  hit.file.fileUrl = urls;
+  hit.file.availableResolutions = sortResolutions([...urls.keys()]);
+  entity.markModified(`${pedagogyPath}.${section}.${name}.files`);
+  entity.markModified(`${pedagogyPath}.${section}.${name}.folders`);
+  await entity.save();
+
+  // The web-optimised base replaces the raw upload.
+  if (urls.get('base') !== originalUrl) await deleteFromResolutionFolder(originalUrl, type, storageSection, name, pathParts);
+  console.log(`✅ ${fileName}: renditions ready (${hit.file.availableResolutions.join(', ')})`);
+};
+
 // Debug Folder Structure
 const debugFolderStructure = (folders, depth = 0) => {
   const indent = '  '.repeat(depth);
@@ -4024,17 +4116,12 @@ if (isUpdate === 'true' && updateFileId) {
     console.log(`🔄 Updating file content: ${fileToUpdate.name}`);
 
     const isVideo = fileToUpdate.mimetype && fileToUpdate.mimetype.startsWith('video/');
+    let videoJobAfterSave = null;
 
     try {
       if (isVideo) {
-        const targetResolutions = ['2160p', '1440p', '1080p', '720p', '480p', '360p', '240p'];
-
-        const processedVersions = await VideoProcessor.processVideo(
-          fileToUpdate.data,
-          fileToUpdate.name,
-          targetResolutions
-        );
-
+        // Same as a new upload: store the original now, build the
+        // resolutions in the background (queued after the save below).
         // Delete old files
         if (file.fileUrl instanceof Map) {
           for (const [resolution, oldFileUrl] of file.fileUrl) {
@@ -4046,44 +4133,20 @@ if (isUpdate === 'true' && updateFileId) {
           }
         }
 
-        const fileUrlMap = new Map();
-        const availableResolutions = [];
-
-        for (const [resolution, processedFile] of Object.entries(processedVersions)) {
-          if (processedFile && processedFile.buffer) {
-            try {
-              const uploadPath = parsedFolderPath.length > 0 ? parsedFolderPath : fileFolderPath;
-              const fileUrl = await uploadToResolutionFolder(
-                processedFile.buffer,
-                processedFile.fileName,
-                resolution,
-                type,
-                storageSection,
-                name,
-                uploadPath
-              );
-
-              fileUrlMap.set(resolution, fileUrl);
-              availableResolutions.push(resolution);
-            } catch (uploadError) {
-              console.error(`Failed to upload ${resolution}:`, uploadError.message);
-            }
-          }
-        }
+        const uploadPath = parsedFolderPath.length > 0 ? parsedFolderPath : fileFolderPath;
+        const originalUrl = await uploadVideoOriginal(fileToUpdate, type, storageSection, name, uploadPath);
+        videoJobAfterSave = { buffer: fileToUpdate.data, fileName: fileToUpdate.name, fileId: file._id, originalUrl, pathParts: uploadPath };
 
         const updatedFile = {
           _id: file._id,
           fileName: fileToUpdate.name,
           fileType: fileToUpdate.mimetype,
-          fileUrl: fileUrlMap,
+          fileUrl: new Map([['base', originalUrl]]),
           size: fileToUpdate.size.toString(),
           uploadedAt: new Date(),
           updatedAt: new Date(),
           isVideo: true,
-          availableResolutions: availableResolutions.sort((a, b) => {
-            const order = { '2160p': 7, '1440p': 6, '1080p': 5, '720p': 4, '480p': 3, '360p': 2, '240p': 1, 'base': 0 };
-            return (order[b] || 0) - (order[a] || 0);
-          }),
+          availableResolutions: ['base'],
           fileDescription: fileDescriptionValue,
           tags: parsedTags.length > 0 ? parsedTags : (file.tags || []),
           fileSettings: {
@@ -4210,6 +4273,7 @@ if (isUpdate === 'true' && updateFileId) {
       entity.updatedAt = new Date();
 
       const savedEntity = await entity.save();
+      if (videoJobAfterSave) queueVideoRenditions({ ...videoJobAfterSave, type, entityId: entity._id, pedagogyPath, batchId: scopeBatchId, section, name, storageSection });
 
       console.log('✅ File content and metadata updated successfully:', updateFileId);
 
@@ -4592,103 +4656,39 @@ if (action === 'updateFolder' && folderName) {
         targetFolder.files = [];
       }
 
+      const videoJobsAfterSave = [];
       for (let file of files) {
         const isVideo = file.mimetype && file.mimetype.startsWith('video/');
 
         if (isVideo) {
-          console.log(`🎬 Processing video: ${file.name} (${file.size} bytes)`);
-
-          try {
-            const targetResolutions = ['2160p', '1440p', '1080p', '720p', '480p', '360p', '240p'];
-
-            const processedVersions = await VideoProcessor.processVideo(
-              file.data,
-              file.name,
-              targetResolutions
-            );
-
-            const fileUrlMap = new Map();
-            const availableResolutions = [];
-
-            for (const [resolution, processedFile] of Object.entries(processedVersions)) {
-              if (processedFile && processedFile.buffer) {
-                try {
-                  // ── FIX 1: use uploadToResolutionFolder helper ──────────────
-                  const fileUrl = await uploadToResolutionFolder(
-                    processedFile.buffer,
-                    processedFile.fileName,
-                    resolution,
-                    type,
-                    storageSection,
-                    name,
-                    pathParts
-                  );
-                  fileUrlMap.set(resolution, fileUrl);
-                  availableResolutions.push(resolution);
-                  console.log(`✅ Uploaded ${resolution}: ${fileUrl}`);
-                } catch (uploadErr) {
-                  console.error(`❌ Upload error for ${resolution}:`, uploadErr.message);
-                }
-              }
-            }
-
-            // ── FIX 2: use uploadOriginalVideo fallback ─────────────────────
-            if (fileUrlMap.size === 0) {
-              console.warn('⚠️ No processed versions succeeded, falling back to original');
-              try {
-                await uploadOriginalVideo(
-                  file,
-                  type,
-                  storageSection,
-                  name,
-                  pathParts,
-                  targetFolder,
-                  false,
-                  null,
-                  pedagogyElement
-                );
-                console.log('✅ Fallback original video uploaded');
-                continue; // uploadOriginalVideo already pushed to targetFolder.files
-              } catch (fallbackErr) {
-                console.error('❌ Fallback upload also failed:', fallbackErr.message);
-                throw fallbackErr;
-              }
-            }
-
-            const newFile = {
-              _id: new mongoose.Types.ObjectId(),
-              fileName: file.name,
-              fileType: file.mimetype,
-              fileUrl: fileUrlMap,
-              size: file.size.toString(),
-              uploadedAt: new Date(),
-              isVideo: true,
-                isReference: selectedFileType === "reference" ? true : false,
-
-              // ── FIX 3: sort resolutions best-first ─────────────────────────
-              availableResolutions: availableResolutions.sort((a, b) => {
-                const order = { '2160p': 7, '1440p': 6, '1080p': 5, '720p': 4, '480p': 3, '360p': 2, '240p': 1, 'base': 0 };
-                return (order[b] || 0) - (order[a] || 0);
-              }),
-              fileDescription: fileDescription || "",
-              tags: parsedTags,
-              groupId: groupId || "",
-              groupName: groupName || "",
-              parentGroupId: parentGroupId || "",
-              fileSettings: {
-                showToStudents: showToStudentsValue,
-                allowDownload: allowDownloadValue,
-                lastModified: new Date(),
-              },
-            };
-
-            targetFolder.files.push(newFile);
-            console.log(`✅ Video saved with ${availableResolutions.length} resolution(s):`, availableResolutions);
-
-          } catch (videoErr) {
-            console.error('❌ Video processing failed entirely:', videoErr.message);
-            throw videoErr;
-          }
+          // Store the original and reply now; the resolutions are built in
+          // the background (see queueVideoRenditions) and added to this
+          // record by _id when ready.
+          console.log(`🎬 Storing video: ${file.name} (${file.size} bytes); renditions follow in the background`);
+          const originalUrl = await uploadVideoOriginal(file, type, storageSection, name, pathParts);
+          const newFile = {
+            _id: new mongoose.Types.ObjectId(),
+            fileName: file.name,
+            fileType: file.mimetype,
+            fileUrl: new Map([['base', originalUrl]]),
+            size: file.size.toString(),
+            uploadedAt: new Date(),
+            isVideo: true,
+            isReference: selectedFileType === "reference" ? true : false,
+            availableResolutions: ['base'],
+            fileDescription: fileDescription || "",
+            tags: parsedTags,
+            groupId: groupId || "",
+            groupName: groupName || "",
+            parentGroupId: parentGroupId || "",
+            fileSettings: {
+              showToStudents: showToStudentsValue,
+              allowDownload: allowDownloadValue,
+              lastModified: new Date(),
+            },
+          };
+          targetFolder.files.push(newFile);
+          videoJobsAfterSave.push({ buffer: file.data, fileName: file.name, fileId: newFile._id, originalUrl, pathParts });
 
         } else {
           // Non-video upload
@@ -4796,6 +4796,9 @@ if (action === 'updateFolder' && folderName) {
       entity.updatedAt = new Date();
 
       const savedEntity = await entity.save();
+
+      // Renditions are built after the record exists; the reply does not wait.
+      videoJobsAfterSave.forEach(j => queueVideoRenditions({ ...j, type, entityId: entity._id, pedagogyPath, batchId: scopeBatchId, section, name, storageSection }));
 
       // Read back through the SAME container the write went to. Reaching for
       // `savedEntity.pedagogy` unconditionally would throw on a batch-wise
