@@ -4989,6 +4989,13 @@ exports.updateFileSettings = async (req, res) => {
       folderPath = ''
     } = req.body;
 
+    // Multipart sends "true" / "false" strings. A typed file casts them, but a
+    // batch container (Mixed) or a nested subfolder keeps the string, and the
+    // student page only hides a file whose showToStudents is a real `false`.
+    const asBool = (v) => (v === undefined ? undefined : v === true || v === "true");
+    const showFlag = asBool(showToStudents);
+    const downloadFlag = asBool(allowDownload);
+
     if (!modelMap[type]) {
       return res.status(400).json({ message: [{ key: "error", value: "Invalid entity type" }] });
     }
@@ -5068,8 +5075,8 @@ exports.updateFileSettings = async (req, res) => {
       }
 
       pedagogyElement.files[rootFileIndex].fileSettings = {
-        showToStudents: showToStudents !== undefined ? showToStudents : (pedagogyElement.files[rootFileIndex].fileSettings?.showToStudents),
-        allowDownload: allowDownload !== undefined ? allowDownload : (pedagogyElement.files[rootFileIndex].fileSettings?.allowDownload),
+        showToStudents: showFlag !== undefined ? showFlag : (pedagogyElement.files[rootFileIndex].fileSettings?.showToStudents),
+        allowDownload: downloadFlag !== undefined ? downloadFlag : (pedagogyElement.files[rootFileIndex].fileSettings?.allowDownload),
         lastModified: new Date()
       };
     } else {
@@ -5079,8 +5086,8 @@ exports.updateFileSettings = async (req, res) => {
       }
 
       targetFolder.files[fileIndex].fileSettings = {
-        showToStudents: showToStudents !== undefined ? showToStudents : (targetFolder.files[fileIndex].fileSettings?.showToStudents ?? true),
-        allowDownload: allowDownload !== undefined ? allowDownload : (targetFolder.files[fileIndex].fileSettings?.allowDownload ?? true),
+        showToStudents: showFlag !== undefined ? showFlag : (targetFolder.files[fileIndex].fileSettings?.showToStudents ?? true),
+        allowDownload: downloadFlag !== undefined ? downloadFlag : (targetFolder.files[fileIndex].fileSettings?.allowDownload ?? true),
         lastModified: new Date()
       };
     }
@@ -5098,6 +5105,102 @@ exports.updateFileSettings = async (req, res) => {
   } catch (err) {
     console.error("Update file settings error:", err);
     res.status(500).json({ message: [{ key: "error", value: "Internal server error" }] });
+  }
+};
+
+// ─── Hide / Show a resource to students ───────────────────────────────────────
+// PUT /uploadResourses/:type/:id/visibility
+// Body: { tabType, subcategory, itemId, show }
+//
+// The Resources page menu's "Hide from students" / "Show to students". The
+// item may be a file, a page or a folder anywhere in the subcategory (its root,
+// a folder, a nested subfolder), so it is found by its id rather than by a
+// folder path. Stored as `fileSettings.showToStudents`, the field the student
+// course page already reads for files; pages and folders use the same field,
+// and a hidden folder hides everything inside it. Writes go to the container
+// the trainer is looking at (shared or this batch's), like every other
+// Resources-page write.
+const visibilityIdOf = (x) => {
+  const raw = x && (x._id ?? x.id);
+  if (raw && typeof raw === "object" && raw.$oid) return String(raw.$oid);
+  return raw ? String(raw) : "";
+};
+
+const findResourceById = (node, itemId) => {
+  if (!node || typeof node !== "object") return null;
+  for (const f of Array.isArray(node.files) ? node.files : []) {
+    if (visibilityIdOf(f) === itemId) return { item: f, kind: "file" };
+  }
+  for (const p of Array.isArray(node.pages) ? node.pages : []) {
+    if (visibilityIdOf(p) === itemId) return { item: p, kind: "page" };
+  }
+  const children = [
+    ...(Array.isArray(node.folders) ? node.folders : []),
+    ...(Array.isArray(node.subfolders) ? node.subfolders : []),
+  ];
+  for (const folder of children) {
+    if (visibilityIdOf(folder) === itemId) return { item: folder, kind: "folder" };
+    const inner = findResourceById(folder, itemId);
+    if (inner) return inner;
+  }
+  return null;
+};
+
+exports.setResourceVisibility = async (req, res) => {
+  try {
+    const { type, id } = req.params;
+    const { tabType, subcategory } = req.body || {};
+    const itemId = String(req.body?.itemId || "").trim();
+    const rawShow = req.body?.show;
+
+    if (!modelMap[type]) {
+      return res.status(400).json({ message: [{ key: "error", value: "Invalid entity type" }] });
+    }
+    if (
+      !["I_Do", "We_Do", "You_Do"].includes(tabType) || !subcategory || !itemId ||
+      ![true, false, "true", "false"].includes(rawShow)
+    ) {
+      return res.status(400).json({ message: [{ key: "error", value: "tabType, subcategory, itemId and show are required" }] });
+    }
+    const show = rawShow === true || rawShow === "true";
+
+    const entity = await modelMap[type].model.findById(id);
+    if (!entity) {
+      return res.status(404).json({ message: [{ key: "error", value: `${type} not found` }] });
+    }
+
+    const { container, basePath } = await resolvePedagogyScope(entity, tabType, req);
+    const section = container?.[tabType];
+    const isMap = !!section && typeof section.get === "function" && typeof section.keys === "function";
+    const keys = !section ? [] : isMap ? Array.from(section.keys()) : Object.keys(section);
+    // The page sends the key it shows ("learning_resources"); match the
+    // stored one exactly first, then loosely.
+    const norm = (k) => String(k || "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+    const key = keys.includes(subcategory) ? subcategory : keys.find((k) => norm(k) === norm(subcategory));
+    const element = key === undefined ? null : isMap ? section.get(key) : section[key];
+
+    const hit = findResourceById(element, itemId);
+    if (!hit) {
+      return res.status(404).json({ message: [{ key: "error", value: "Resource not found" }] });
+    }
+
+    const prev = hit.item.fileSettings || {};
+    const next = { showToStudents: show, lastModified: new Date() };
+    if (prev.allowDownload !== undefined) next.allowDownload = prev.allowDownload;
+    hit.item.fileSettings = next;
+
+    entity.markModified(`${basePath}.${tabType}.${key}`);
+    entity.updatedBy = req.user?.email || entity.updatedBy;
+    entity.updatedAt = new Date();
+    await entity.save();
+
+    return res.status(200).json({
+      message: [{ key: "success", value: show ? "Shown to students" : "Hidden from students" }],
+      data: { itemId, kind: hit.kind, showToStudents: show },
+    });
+  } catch (err) {
+    console.error("Set resource visibility error:", err);
+    return res.status(500).json({ message: [{ key: "error", value: "Internal server error" }] });
   }
 };
 

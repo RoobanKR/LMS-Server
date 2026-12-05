@@ -27,6 +27,7 @@ const {
   duplicateCourseHierarchy,
   updateEntity,          // ← must be here
   updateFileSettings,    // ← keep this too
+  setResourceVisibility, // Resources page "Hide from students" / "Show to students"
   getAllCoursesDataWithoutAINotes,
   studentDashboardAnalyticsOptimized,
   getStudentCourseProgress,
@@ -108,6 +109,7 @@ router.post("/dupicate-date", userAuth, duplicateCourseHierarchy);
 // ✅ ONLY these two lines for uploadResourses — no duplicates
 router.put("/uploadResourses/:type/:id",          userAuth, updateEntity);
 router.put("/uploadResourses/:type/:id/settings", userAuth, updateFileSettings);
+router.put("/uploadResourses/:type/:id/visibility", userAuth, setResourceVisibility);
 
 // Pages routes
 router.post(  "/pages/:type/:id/pages",         userAuth, createPage);
