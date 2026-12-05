@@ -1579,12 +1579,9 @@ exports.getCourseStructure = async (req, res) => {
         },
         { $group: { _id: "$courses", total: { $sum: "$t" } } },
       ]),
-      Promise.all([
-        Module1.find({ courses: { $in: courseIds } }).select("courses pedagogy batchPedagogy").lean(),
-        SubModule1.find({ courses: { $in: courseIds } }).select("courses pedagogy batchPedagogy").lean(),
-        Topic1.find({ courses: { $in: courseIds } }).select("courses pedagogy batchPedagogy").lean(),
-        SubTopic1.find({ courses: { $in: courseIds } }).select("courses pedagogy batchPedagogy").lean(),
-      ]).then((sets) => sets.flat()),
+      // Only what the exercise counts read, trimmed in the database — the
+      // whole pedagogies were megabytes of questions (utils/pedagogyCountNodes).
+      require("../../utils/pedagogyCountNodes").fetchCountNodes({ Module1, SubModule1, Topic1, SubTopic1 }, courseIds),
       ProgramCalendar.find({ courseId: { $in: courseIds } }).select("courseId").lean(),
       findDefaultApproverRole(req.user.institution).catch(() => null),
       // Who has SUBMITTED an assignment (We Do) or assessment (You Do) in
