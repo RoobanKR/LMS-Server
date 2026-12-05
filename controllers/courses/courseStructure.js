@@ -372,6 +372,14 @@ exports.createCourseStructure = async (req, res) => {
       if (req.body[`${prefix}[pdf][notes]`] !== undefined) {
         result.pdf.notes = req.body[`${prefix}[pdf][notes]`] === 'true';
       }
+      // PPT / PDF › MCQ (slide quiz, on unless turned off) and Exercise
+      // (programming questions on a slide / page, off unless turned on)
+      for (const kind of ['ppt', 'pdf']) {
+        for (const flag of ['mcq', 'exercise']) {
+          const raw = req.body[`${prefix}[${kind}][${flag}]`];
+          if (raw !== undefined) result[kind][flag] = raw === 'true' || raw === true;
+        }
+      }
 
       // Parse image fields
       if (req.body[`${prefix}[image][enabled]`] !== undefined) {
@@ -924,6 +932,14 @@ exports.updateCourseStructure = async (req, res) => {
       }
       if (req.body[`${prefix}[pdf][notes]`] !== undefined) {
         result.pdf.notes = req.body[`${prefix}[pdf][notes]`] === 'true';
+      }
+
+      // PPT / PDF › MCQ and Exercise (see the create path)
+      for (const kind of ['ppt', 'pdf']) {
+        for (const flag of ['mcq', 'exercise']) {
+          const raw = req.body[`${prefix}[${kind}][${flag}]`];
+          if (raw !== undefined) result[kind][flag] = raw === 'true' || raw === true;
+        }
       }
 
       // Parse image fields

@@ -1,0 +1,322 @@
+const mongoose = require("mongoose");
+const { SlideExercise, SlideExerciseAttempt } = require("../../models/Courses/SlideExerciseModel");
+const { roleNamesOf } = require("../../utils/pocScope");
+
+// Slide exercises (see models/Courses/SlideExerciseModel.js). Trainers attach
+// N programming questions to a slide of a PPT / page of a PDF; students open
+// them in a code-editor pop-up on that slide, run them against the test cases
+// and submit as often as they like — every submit is stored as an attempt.
+
+const msg = (value, key = "error") => ({ message: [{ key, value }] });
+
+const isStudent = async (user) => {
+  try {
+    const names = await roleNamesOf(user);
+    return names.some((n) => String(n).toLowerCase().includes("student"));
+  } catch {
+    return false;
+  }
+};
+
+const str = (v) => (v == null ? "" : String(v));
+const newId = () => new mongoose.Types.ObjectId().toString();
+
+const parseFolderPath = (raw) => {
+  if (Array.isArray(raw)) return raw.map(String);
+  if (typeof raw === "string" && raw.trim()) {
+    try {
+      const v = JSON.parse(raw);
+      return Array.isArray(v) ? v.map(String) : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+};
+
+// Test cases a question carries, whatever the form named them.
+const testCasesOf = (q) => {
+  for (const key of ["testCases", "testcases", "test_cases"]) {
+    if (Array.isArray(q?.[key])) return { key, list: q[key] };
+  }
+  return { key: "testCases", list: [] };
+};
+const isHidden = (tc) => !!(tc?.isHidden ?? tc?.hidden ?? tc?.is_hidden ?? (tc?.isSample === false && tc?.visible === false));
+
+// A question as a student may see it: hidden test cases keep their place but
+// not their data, and the trainer's solution is left out.
+const isDatabaseQ = (q) => /database|sql|mongo/i.test(str(q?.questionType)) || !!q?.setupScript;
+const forStudent = (q) => {
+  const out = { ...q };
+  // A database question is checked in the browser against its answer query
+  // (the same check as the trainer's Mock Preview), so it keeps it.
+  if (isDatabaseQ(q)) return out;
+  const { key, list } = testCasesOf(q);
+  out[key] = list.map((tc, i) => (isHidden(tc) ? { _id: tc?._id, id: tc?.id, isHidden: true, hidden: true, index: i } : tc));
+  for (const k of ["solution", "solutions", "solutionCode", "referenceSolution", "answer", "answers", "correctCode"]) delete out[k];
+  return out;
+};
+
+// Give every question a stable string _id (attempts point at it).
+const withIds = (questions) =>
+  (Array.isArray(questions) ? questions : [])
+    .filter((q) => q && typeof q === "object")
+    .map((q) => ({ ...q, _id: str(q._id || q.id) || newId() }));
+
+// GET /slide-exercises/:entityType/:entityId?fileId=&tabType=&subcategory=&folderPath=
+exports.listSlideExercises = async (req, res) => {
+  try {
+    const { entityType, entityId } = req.params;
+    const fileId = str(req.query.fileId);
+    if (!fileId) return res.status(400).json(msg("fileId is required"));
+    // entityId + fileId pin the file (the trainer and student pages spell the
+    // node type differently: "topics" / "topic"), so the type is not matched.
+    const filter = { entityId, fileId, isActive: { $ne: false } };
+    const docs = await SlideExercise.find(filter).sort({ position: 1 }).lean();
+    const student = await isStudent(req.user);
+    const exercises = docs.map((d) => ({
+      _id: d._id,
+      position: d.position,
+      title: d.title,
+      fileType: d.fileType,
+      module: d.module || "Core Programming",
+      languages: d.languages || [],
+      updatedAt: d.updatedAt,
+      questions: student ? (d.questions || []).map(forStudent) : d.questions || [],
+    }));
+
+    // The student's own attempts, so the pop-up can show "Solved" / tries.
+    if (student && exercises.length) {
+      const mine = await SlideExerciseAttempt.find({ userId: req.user._id, exerciseId: { $in: exercises.map((e) => e._id) } })
+        .select("exerciseId questionId attemptNo status passed total language code submittedAt")
+        .sort({ submittedAt: -1 })
+        .lean();
+      const byEx = new Map();
+      for (const a of mine) {
+        const k = String(a.exerciseId);
+        if (!byEx.has(k)) byEx.set(k, {});
+        const per = byEx.get(k);
+        if (!per[a.questionId]) per[a.questionId] = { attempts: 0, best: null, last: a };
+        const p = per[a.questionId];
+        p.attempts += 1;
+        if (!p.best || (a.passed || 0) > (p.best.passed || 0)) p.best = a;
+      }
+      for (const e of exercises) e.myAttempts = byEx.get(String(e._id)) || {};
+    }
+    return res.json({ data: { exercises } });
+  } catch (err) {
+    console.error("listSlideExercises:", err);
+    return res.status(500).json(msg("Could not load the slide exercises"));
+  }
+};
+
+// PUT /slide-exercises/:entityType/:entityId — create or replace the exercise
+// of one slide: { fileId, position, title, questions, tabType, subcategory,
+// folderPath, fileName, fileType, courseId }. An empty question list removes it.
+exports.saveSlideExercise = async (req, res) => {
+  try {
+    if (await isStudent(req.user)) return res.status(403).json(msg("Only trainers can change slide exercises"));
+    const { entityType, entityId } = req.params;
+    const b = req.body || {};
+    const fileId = str(b.fileId);
+    const position = Number(b.position);
+    if (!fileId || !Number.isInteger(position) || position < 1) {
+      return res.status(400).json(msg("fileId and a slide number are required"));
+    }
+    const questions = withIds(b.questions);
+    const key = { entityId, fileId, position };
+    if (!questions.length) {
+      await SlideExercise.deleteOne(key);
+      return res.json({ data: { exercise: null }, ...msg("Exercise removed", "success") });
+    }
+    const exercise = await SlideExercise.findOneAndUpdate(
+      key,
+      {
+        $set: {
+          entityType,
+          tabType: str(b.tabType),
+          subcategory: str(b.subcategory),
+          folderPath: parseFolderPath(b.folderPath),
+          fileName: str(b.fileName),
+          fileType: b.fileType === "pdf" ? "pdf" : "ppt",
+          courseId: str(b.courseId),
+          title: str(b.title).trim() || `Exercise · ${b.fileType === "pdf" ? "Page" : "Slide"} ${position}`,
+          module: ["Frontend", "Database"].includes(b.module) ? b.module : "Core Programming",
+          languages: Array.isArray(b.languages) ? b.languages.map(str).filter(Boolean).slice(0, 20) : [],
+          questions,
+          isActive: true,
+          updatedBy: req.user._id,
+        },
+        $setOnInsert: { createdBy: req.user._id },
+      },
+      { upsert: true, new: true, setDefaultsOnInsert: true }
+    ).lean();
+    return res.json({ data: { exercise }, ...msg("Exercise saved", "success") });
+  } catch (err) {
+    console.error("saveSlideExercise:", err);
+    return res.status(500).json(msg("Could not save the exercise"));
+  }
+};
+
+// DELETE /slide-exercises/item/:id
+exports.deleteSlideExercise = async (req, res) => {
+  try {
+    if (await isStudent(req.user)) return res.status(403).json(msg("Only trainers can change slide exercises"));
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) return res.status(400).json(msg("Bad exercise id"));
+    await SlideExercise.deleteOne({ _id: req.params.id });
+    return res.json(msg("Exercise removed", "success"));
+  } catch (err) {
+    console.error("deleteSlideExercise:", err);
+    return res.status(500).json(msg("Could not remove the exercise"));
+  }
+};
+
+// GET /slide-exercises/item/:id/attempts — trainers: every student's attempts;
+// students: their own.
+exports.listAttempts = async (req, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) return res.status(400).json(msg("Bad exercise id"));
+    const filter = { exerciseId: req.params.id };
+    if (await isStudent(req.user)) filter.userId = req.user._id;
+    if (req.query.questionId) filter.questionId = str(req.query.questionId);
+    const attempts = await SlideExerciseAttempt.find(filter)
+      .sort({ submittedAt: -1 })
+      .limit(500)
+      .populate("userId", "firstName lastName email")
+      .lean();
+    return res.json({ data: { attempts } });
+  } catch (err) {
+    console.error("listAttempts:", err);
+    return res.status(500).json(msg("Could not load the attempts"));
+  }
+};
+
+// ── Running a question ──────────────────────────────────────────────────────
+// The stored test cases are judged here (services/codeJudge, as /api/run/judge
+// does), so hidden cases stay on the server: a student gets pass / fail only.
+const inflight = new Set();
+
+const findQuestion = async (exerciseId, questionId) => {
+  if (!mongoose.Types.ObjectId.isValid(exerciseId)) return { error: [400, "Bad exercise id"] };
+  const exercise = await SlideExercise.findById(exerciseId).lean();
+  if (!exercise || exercise.isActive === false) return { error: [404, "This exercise is no longer on the slide"] };
+  const question = (exercise.questions || []).find((q) => str(q._id) === str(questionId));
+  if (!question) return { error: [404, "This question is no longer in the exercise"] };
+  return { exercise, question };
+};
+
+const nextAttemptNo = async (exerciseId, userId, questionId) =>
+  (await SlideExerciseAttempt.countDocuments({ exerciseId, userId, questionId })) + 1;
+
+const statusOf = (passed, total) => (total > 0 && passed === total ? "passed" : passed > 0 ? "partial" : "failed");
+
+// POST /slide-exercises/item/:id/judge
+//   { questionId, language, files:[{path,content,isEntryPoint}], version?, queue_token?, submit? }
+// Runs the code against the question's test cases. submit=true stores the
+// attempt (every submit is kept — retakes add attempts).
+exports.judgeSlideQuestion = async (req, res) => {
+  const userId = str(req.user?._id);
+  if (inflight.has(userId)) return res.status(429).json({ error: "A previous run is still in progress." });
+  inflight.add(userId);
+  try {
+    const { questionId, language, files = [], version, queue_token, submit } = req.body || {};
+    if (!language || !Array.isArray(files) || !files.length) return res.status(400).json({ error: "language and files[] are required." });
+    const totalBytes = files.reduce((n, f) => n + (f?.content?.length || 0), 0);
+    if (totalBytes > 200_000) return res.status(413).json({ error: "Total code exceeds 200KB limit." });
+    const found = await findQuestion(req.params.id, questionId);
+    if (found.error) return res.status(found.error[0]).json({ error: found.error[1] });
+    const { exercise, question } = found;
+    const testCases = testCasesOf(question).list.filter((tc) => tc && (tc.input != null || tc.expectedOutput != null));
+    if (!testCases.length) return res.status(400).json({ error: "This question has no test cases to run." });
+
+    const { judge } = require("../../services/codeJudge");
+    const maxMarks = Number(question.score ?? question.points ?? 10) || 10;
+    const result = await judge({
+      language,
+      files,
+      testCases,
+      maxMarks,
+      functionName: question?.solutions?.functionName || null,
+      runTimeoutMs: 8000,
+      version: version || null,
+      queueToken: typeof queue_token === "string" ? queue_token : null,
+    });
+
+    const student = await isStudent(req.user);
+    const perCase = (result.perCase || []).map((c) =>
+      student && c.hidden ? { index: c.index, passed: c.passed, hidden: true, verdict: c.verdict, timeMs: c.timeMs } : c
+    );
+    const out = { ...result, perCase };
+    if (student) out.log = (result.log || []).filter((l) => l.type !== "debug");
+
+    if (submit) {
+      const attemptNo = await nextAttemptNo(exercise._id, req.user._id, str(questionId));
+      const attempt = await SlideExerciseAttempt.create({
+        exerciseId: exercise._id,
+        questionId: str(questionId),
+        userId: req.user._id,
+        courseId: exercise.courseId,
+        fileId: exercise.fileId,
+        position: exercise.position,
+        attemptNo,
+        language: str(language),
+        code: files.map((f) => (files.length > 1 ? `// ${f.path}\n${f.content || ""}` : f.content || "")).join("\n\n"),
+        passed: result.passed || 0,
+        total: result.total || testCases.length,
+        status: result.perCase?.some((c) => c.verdict === "JE") ? "error" : statusOf(result.passed || 0, result.total || 0),
+        results: perCase.map((c) => ({ index: c.index, passed: !!c.passed, hidden: !!c.hidden, verdict: c.verdict })),
+      });
+      out.attempt = { _id: attempt._id, attemptNo, status: attempt.status };
+    }
+    return res.json(out);
+  } catch (err) {
+    console.error("judgeSlideQuestion:", err);
+    return res.status(500).json({ error: err?.message || "Judge error." });
+  } finally {
+    inflight.delete(userId);
+  }
+};
+
+// POST /slide-exercises/item/:id/attempt
+//   { questionId, language, code | files, passed?, total?, status? }
+// For questions the browser checks itself (SQL against the answer query,
+// web pages): store the submit as an attempt.
+exports.recordAttempt = async (req, res) => {
+  try {
+    const b = req.body || {};
+    const found = await findQuestion(req.params.id, b.questionId);
+    if (found.error) return res.status(found.error[0]).json(msg(found.error[1]));
+    const { exercise } = found;
+    const code = typeof b.code === "string"
+      ? b.code
+      : Array.isArray(b.files)
+        ? b.files.map((f) => `/* ${str(f?.path || f?.name)} */\n${str(f?.content)}`).join("\n\n")
+        : "";
+    if (code.length > 300_000) return res.status(413).json(msg("The answer is too large"));
+    const passed = Math.max(0, Number(b.passed) || 0);
+    const total = Math.max(0, Number(b.total) || 0);
+    const status = ["passed", "partial", "failed", "error", "submitted"].includes(b.status) ? b.status : statusOf(passed, total);
+    const attemptNo = await nextAttemptNo(exercise._id, req.user._id, str(b.questionId));
+    const attempt = await SlideExerciseAttempt.create({
+      exerciseId: exercise._id,
+      questionId: str(b.questionId),
+      userId: req.user._id,
+      courseId: exercise.courseId,
+      fileId: exercise.fileId,
+      position: exercise.position,
+      attemptNo,
+      language: str(b.language),
+      code,
+      passed,
+      total,
+      status,
+      results: Array.isArray(b.results) ? b.results.slice(0, 200) : [],
+    });
+    return res.json({ data: { attempt: { _id: attempt._id, attemptNo, status } } });
+  } catch (err) {
+    console.error("recordAttempt:", err);
+    return res.status(500).json(msg("Could not save the attempt"));
+  }
+};
+
+module.exports.helpers = { forStudent, testCasesOf, isHidden, isStudent, msg, str };
