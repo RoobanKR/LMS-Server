@@ -287,6 +287,15 @@ exports.createCourseStructure = async (req, res) => {
           aiSummary: false,
           notes: false
         },
+        // Word documents (.doc / .docx / .odt / .rtf)
+        word: {
+          enabled: false,
+          maxSize: 20,
+          allowedFormats: ['doc', 'docx', 'odt', 'rtf'],
+          aiChat: false,
+          aiSummary: false,
+          notes: false
+        },
         image: {
           enabled: false,
           maxSize: 20,
@@ -372,9 +381,21 @@ exports.createCourseStructure = async (req, res) => {
       if (req.body[`${prefix}[pdf][notes]`] !== undefined) {
         result.pdf.notes = req.body[`${prefix}[pdf][notes]`] === 'true';
       }
-      // PPT / PDF › MCQ (slide quiz, on unless turned off) and Exercise
-      // (programming questions on a slide / page, off unless turned on)
-      for (const kind of ['ppt', 'pdf']) {
+      // Parse word fields. The Course Setup row has sent these since Word
+      // became a resource type, but nothing read them, so no course had Word
+      // saved (and its upload option never showed).
+      for (const flag of ['enabled', 'aiChat', 'aiSummary', 'notes']) {
+        const raw = req.body[`${prefix}[word][${flag}]`];
+        if (raw !== undefined) result.word[flag] = raw === 'true' || raw === true;
+      }
+      if (req.body[`${prefix}[word][maxSize]`] !== undefined) {
+        result.word.maxSize = parseFloat(req.body[`${prefix}[word][maxSize]`]);
+      }
+
+      // PPT / PDF / Video / Word › MCQ (quiz on a slide, page or moment of the
+      // video; on unless turned off) and Exercise (programming questions there;
+      // off unless turned on)
+      for (const kind of ['ppt', 'pdf', 'video', 'word']) {
         for (const flag of ['mcq', 'exercise']) {
           const raw = req.body[`${prefix}[${kind}][${flag}]`];
           if (raw !== undefined) result[kind][flag] = raw === 'true' || raw === true;
@@ -857,6 +878,15 @@ exports.updateCourseStructure = async (req, res) => {
           aiSummary: false,
           notes: false
         },
+        // Word documents (.doc / .docx / .odt / .rtf)
+        word: {
+          enabled: false,
+          maxSize: 20,
+          allowedFormats: ['doc', 'docx', 'odt', 'rtf'],
+          aiChat: false,
+          aiSummary: false,
+          notes: false
+        },
         image: {
           enabled: false,
           maxSize: 20,
@@ -934,8 +964,19 @@ exports.updateCourseStructure = async (req, res) => {
         result.pdf.notes = req.body[`${prefix}[pdf][notes]`] === 'true';
       }
 
-      // PPT / PDF › MCQ and Exercise (see the create path)
-      for (const kind of ['ppt', 'pdf']) {
+      // Parse word fields. The Course Setup row has sent these since Word
+      // became a resource type, but nothing read them, so no course had Word
+      // saved (and its upload option never showed).
+      for (const flag of ['enabled', 'aiChat', 'aiSummary', 'notes']) {
+        const raw = req.body[`${prefix}[word][${flag}]`];
+        if (raw !== undefined) result.word[flag] = raw === 'true' || raw === true;
+      }
+      if (req.body[`${prefix}[word][maxSize]`] !== undefined) {
+        result.word.maxSize = parseFloat(req.body[`${prefix}[word][maxSize]`]);
+      }
+
+      // PPT / PDF / Video / Word › MCQ and Exercise (see the create path)
+      for (const kind of ['ppt', 'pdf', 'video', 'word']) {
         for (const flag of ['mcq', 'exercise']) {
           const raw = req.body[`${prefix}[${kind}][${flag}]`];
           if (raw !== undefined) result[kind][flag] = raw === 'true' || raw === true;

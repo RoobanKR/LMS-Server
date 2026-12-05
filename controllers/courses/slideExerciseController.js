@@ -3,8 +3,8 @@ const { SlideExercise, SlideExerciseAttempt } = require("../../models/Courses/Sl
 const { roleNamesOf } = require("../../utils/pocScope");
 
 // Slide exercises (see models/Courses/SlideExerciseModel.js). Trainers attach
-// N programming questions to a slide of a PPT / page of a PDF; students open
-// them in a code-editor pop-up on that slide, run them against the test cases
+// N programming questions to a slide of a PPT / page of a PDF or Word document
+// / moment of a video; students open them in a code-editor pop-up there, run them against the test cases
 // and submit as often as they like — every submit is stored as an attempt.
 
 const msg = (value, key = "error") => ({ message: [{ key, value }] });
@@ -19,6 +19,18 @@ const isStudent = async (user) => {
 };
 
 const str = (v) => (v == null ? "" : String(v));
+
+// Where an exercise sits: slide n (PPT), page n (PDF / Word) or m:ss (video).
+const FILE_TYPES = ["ppt", "pdf", "video", "word"];
+const clock = (sec) => {
+  const s = Math.max(0, Math.floor(sec));
+  const h = Math.floor(s / 3600);
+  const mm = Math.floor((s % 3600) / 60);
+  const ss = String(s % 60).padStart(2, "0");
+  return h ? `${h}:${String(mm).padStart(2, "0")}:${ss}` : `${mm}:${ss}`;
+};
+const placeOf = (fileType, position) =>
+  fileType === "video" ? clock(position) : `${fileType === "ppt" ? "Slide" : "Page"} ${position}`;
 const newId = () => new mongoose.Types.ObjectId().toString();
 
 const parseFolderPath = (raw) => {
@@ -119,9 +131,12 @@ exports.saveSlideExercise = async (req, res) => {
     const { entityType, entityId } = req.params;
     const b = req.body || {};
     const fileId = str(b.fileId);
-    const position = Number(b.position);
-    if (!fileId || !Number.isInteger(position) || position < 1) {
-      return res.status(400).json(msg("fileId and a slide number are required"));
+    const fileType = FILE_TYPES.includes(b.fileType) ? b.fileType : "ppt";
+    // A video's exercise sits at a whole second (0 is the start); a slide or
+    // page number starts at 1.
+    const position = fileType === "video" ? Math.floor(Number(b.position)) : Number(b.position);
+    if (!fileId || !Number.isInteger(position) || position < (fileType === "video" ? 0 : 1)) {
+      return res.status(400).json(msg(fileType === "video" ? "fileId and a time in the video are required" : "fileId and a slide number are required"));
     }
     const questions = withIds(b.questions);
     const key = { entityId, fileId, position };
@@ -138,9 +153,9 @@ exports.saveSlideExercise = async (req, res) => {
           subcategory: str(b.subcategory),
           folderPath: parseFolderPath(b.folderPath),
           fileName: str(b.fileName),
-          fileType: b.fileType === "pdf" ? "pdf" : "ppt",
+          fileType,
           courseId: str(b.courseId),
-          title: str(b.title).trim() || `Exercise · ${b.fileType === "pdf" ? "Page" : "Slide"} ${position}`,
+          title: str(b.title).trim() || `Exercise · ${placeOf(fileType, position)}`,
           module: ["Frontend", "Database"].includes(b.module) ? b.module : "Core Programming",
           languages: Array.isArray(b.languages) ? b.languages.map(str).filter(Boolean).slice(0, 20) : [],
           questions,

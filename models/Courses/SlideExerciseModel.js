@@ -1,7 +1,8 @@
 const mongoose = require("mongoose");
 
 // A slide exercise: programming questions a trainer attaches to one slide of a
-// PPT (or one page of a PDF) in Course Resources. Students meet it in a code
+// PPT, one page of a PDF / Word document, or one moment of a video in Course
+// Resources. Students meet it in a code
 // editor pop-up when they reach that slide; it is practice, not graded, and
 // every attempt is kept (SlideExerciseAttempt).
 //
@@ -18,9 +19,10 @@ const SlideExerciseSchema = new mongoose.Schema(
     folderPath: { type: [String], default: [] },
     fileId: { type: String, required: true },
     fileName: { type: String, default: "" },
-    fileType: { type: String, enum: ["ppt", "pdf"], default: "ppt" },
-    // Slide (PPT) or page (PDF) number, 1-based
-    position: { type: Number, required: true, min: 1 },
+    fileType: { type: String, enum: ["ppt", "pdf", "video", "word"], default: "ppt" },
+    // Slide (PPT) or page (PDF / Word) number, 1-based; for a video, the
+    // second it opens at (whole seconds, from 0)
+    position: { type: Number, required: true, min: 0 },
     title: { type: String, default: "" },
     // Which question form / student editor: "Core Programming" (multi-file
     // code editor), "Frontend" (web workspace) or "Database" (SQL editor),
