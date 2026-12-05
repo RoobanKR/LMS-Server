@@ -8,7 +8,9 @@ const { userAuth } = require('../middlewares/userAuth');
 // from a student-facing page.
 router.get('/activity-logs/me/learning-time', userAuth, getMyLearningTime);
 
-router.get('/activity-logs/logins', getLoginLogs);
+// Signed in: the caller decides whose logins come back (trainers see only
+// their batches' students). Both Logs pages already send the token.
+router.get('/activity-logs/logins', userAuth, getLoginLogs);
 router.get('/activity-logs/courses/:courseId/report', getCourseReport);
 router.get('/activity-logs/courses/:courseId', getCourseActivityLogs);
 router.post('/activity-logs/login-session', postLoginSession);
