@@ -12,7 +12,7 @@ const { buildAssessmentGroups } = require('../../utils/moduleAssessmentGroups');
 /** A course's modules and topics (a topic under a sub-module counts for that sub-module's module). */
 async function loadCourseOutline(courseId) {
   const [modules, subModules, topics] = await Promise.all([
-    Module1.find({ courses: courseId }).select('_id title index phase').lean(),
+    Module1.find({ courses: courseId }).select('_id title index phase isAssessment').lean(),
     SubModule1.find({ courses: courseId }).select('_id moduleId index').lean(),
     Topic1.find({ courses: courseId }).select('_id title index moduleId subModuleId').lean(),
   ]);

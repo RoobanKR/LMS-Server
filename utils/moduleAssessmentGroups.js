@@ -12,6 +12,11 @@
 // covers it), and an entry naming only modules — the grid draws no merged cell
 // for it on a module that has topics, so the trainer never sees it as merged.
 //
+// An assessment module (Course Structure's "Assessment" box, `isAssessment`) is
+// one slot of its own, whatever its hours: key "asmt-<module id>", no topics,
+// `assessmentModule: true`. The sidebar shows the module itself as that item
+// (no dropdown); merged cells inside such a module make no other slots.
+//
 // Pure: no database access, so it is shared by the trainer and student
 // endpoints and testable on its own.
 
@@ -25,10 +30,11 @@ const idOf = (v) => String(v && v._id ? v._id : v);
 
 /**
  * @param {Array} pedagogies  pedagogy-view `pedagogies` entries
- * @param {Array} modules     [{ _id, index, phase?, title? }]
+ * @param {Array} modules     [{ _id, index, phase?, title?, isAssessment? }]
  * @param {Array} topics      [{ _id, moduleId, index, title? }]
- * @returns {Array<{ key, moduleId, topicIds, anchorTopicId, hours, wholeModule }>}
- *   in course order (module order, then the anchor topic's place).
+ * @returns {Array<{ key, moduleId, topicIds, anchorTopicId, hours, wholeModule, assessmentModule? }>}
+ *   in course order (module order, then the anchor topic's place; an
+ *   assessment module's slot by its module's place).
  */
 function buildAssessmentGroups(pedagogies, modules, topics) {
   const moduleOrder = new Map();
@@ -85,7 +91,29 @@ function buildAssessmentGroups(pedagogies, modules, topics) {
     const moduleTopics = byModule.get(g.moduleId) || [];
     g.wholeModule = moduleTopics.length > 0 && moduleTopics.every((id) => g.topicIds.includes(id));
   }
-  return groups.sort((a, b) => topicInfo.get(a.anchorTopicId).rank - topicInfo.get(b.anchorTopicId).rank);
+
+  // Assessment modules: one slot each (their hours: the You Do assessment
+  // hours of the grid rows naming the module), and no merged-cell slots.
+  const assessmentModules = (modules || []).filter((m) => m && m.isAssessment === true && moduleOrder.has(idOf(m)));
+  const asmtModuleIds = new Set(assessmentModules.map(idOf));
+  const all = groups.filter((g) => !asmtModuleIds.has(g.moduleId));
+  for (const m of assessmentModules) {
+    const moduleId = idOf(m);
+    const hours = (pedagogies || [])
+      .filter((p) => (p.module || []).some((x) => idOf(x) === moduleId))
+      .reduce((sum, p) => sum + (p.youDo || [])
+        .filter((a) => isAssessmentActivity(a.type))
+        .reduce((s, a) => s + (Number(a.duration) || 0), 0), 0);
+    all.push({
+      key: `asmt-${moduleId}`, moduleId, topicIds: [], anchorTopicId: '',
+      hours, wholeModule: true, assessmentModule: true,
+    });
+  }
+  // Course order: the module's place, then the anchor topic's (an assessment
+  // module has no topics, so its slot is the module's only one).
+  const rankOf = (g) => (g.assessmentModule ? -1 : topicInfo.get(g.anchorTopicId).rank);
+  return all.sort((a, b) =>
+    (moduleOrder.get(a.moduleId) - moduleOrder.get(b.moduleId)) || (rankOf(a) - rankOf(b)));
 }
 
 module.exports = { buildAssessmentGroups, isAssessmentActivity };

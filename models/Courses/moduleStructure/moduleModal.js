@@ -1179,6 +1179,11 @@ const moduleStructureSchema = new mongoose.Schema(
     duration: { type: Number, default: 30 },
     index: Number,
     level: String,
+    // Course Structure's "Assessment" box: an assessment module has no topics.
+    // The course sidebar shows it as one item with no dropdown; it opens the
+    // module's You Do assessments (Create Assessment for trainers, the cards
+    // for students), like a merged-hours "Assessment" item.
+    isAssessment: { type: Boolean, default: false },
     pedagogy: pedagogySchema, // ✅ dynamic pedagogy — course-level / shared
     batchPedagogy: batchPedagogySchema, // Resources by Batch — see below
   testConfiguration: {
