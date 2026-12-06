@@ -681,6 +681,9 @@ async function getUserAccessPaginated(req, res, baseFilter) {
     clients, services, serviceModels, statuses,
     // 'yes' = has signed in at least once, 'no' = never; absent = both.
     firstLogin,
+    // Service Providing Year (comma list) and Course (JSON array of
+    // lower-cased names, since a course name may contain a comma).
+    providingYears, courses,
   } = req.query;
 
   // Export mode. The page's "Export all" writes a CSV of every row matching the
@@ -784,6 +787,41 @@ async function getUserAccessPaginated(req, res, baseFilter) {
       .select('_id').lean()).map((m) => m._id);
     // No mapping carries that name → no user can match. An empty $in would
     // match nothing anyway, but being explicit keeps the intent readable.
+    andClauses.push({
+      $or: [{ serviceMappingId: { $in: mappingIds } }, { 'services.serviceMappingId': { $in: mappingIds } }],
+    });
+  }
+
+  // Service Providing Year + Course come off the user's SERVICE MAPPING, the
+  // same rule the Reports tab applies (UserReportPage): a user matches when
+  // one of their mappings (the legacy serviceMappingId or any
+  // services[].serviceMappingId) has a wanted year AND teaches a wanted
+  // course. Names compare trimmed and case-blind, as the filter's options are
+  // built (mapping.year, mapping.courses[].courseName lower-cased). The
+  // institution's mappings are a handful of small documents, so they are
+  // matched here rather than with a regex per name.
+  const yearList = csv(providingYears);
+  let courseList = [];
+  if (courses) {
+    try {
+      const parsed = JSON.parse(String(courses));
+      courseList = Array.isArray(parsed) ? parsed : [String(parsed)];
+    } catch {
+      courseList = csv(courses);
+    }
+    courseList = courseList.map((c) => String(c ?? '').trim().toLowerCase()).filter(Boolean);
+  }
+  if (yearList.length || courseList.length) {
+    const ServiceMapping = mongoose.model('LMS-ServiceMapping');
+    const years = new Set(yearList);
+    const names = new Set(courseList);
+    const mappingIds = (await ServiceMapping
+      .find(baseFilter.institution ? { institution: baseFilter.institution } : {})
+      .select('year courses.courseName')
+      .lean())
+      .filter((m) => (!years.size || years.has(String(m.year ?? '').trim()))
+        && (!names.size || (m.courses || []).some((c) => names.has(String(c?.courseName ?? '').trim().toLowerCase()))))
+      .map((m) => m._id);
     andClauses.push({
       $or: [{ serviceMappingId: { $in: mappingIds } }, { 'services.serviceMappingId': { $in: mappingIds } }],
     });
@@ -2251,6 +2289,203 @@ exports.bulkToggleUserStatus = async (req, res) => {
 };
 
 
+
+// ── Send Credentials (User Management bulk bar) ────────────────────────────
+// Passwords are stored as bcrypt hashes, so the one a user was first sent can
+// never be read back. Sending credentials therefore gives each selected user a
+// NEW temporary password and mails it with their login email. The account is
+// marked mustSetPassword, so their next sign-in goes through /set-password
+// (SetFirstPassword) and they choose their own.
+//
+// Per user, in order: write the new hash (only if the stored hash is still the
+// one read here, so a change made meanwhile wins), send the mail, and if the
+// mail fails put the old hash back. Nobody is left holding a password they
+// were never told.
+//
+// The page calls this in small chunks: Resend takes two mails a second
+// (sendEmail spaces them ~0.55 s apart) and bcrypt costs ~0.3 s a user, so a
+// chunk of 15 takes ~15 s, well inside nginx's 60 s proxy timeout.
+const CREDENTIALS_MAX_PER_REQUEST = 25;
+
+const TEMP_PASSWORD_SETS = [
+  "ABCDEFGHJKLMNPQRSTUVWXYZ",
+  "abcdefghijkmnpqrstuvwxyz",
+  "23456789",
+];
+
+// 10 characters, at least one capital, one small letter and one digit, with
+// look-alikes (0/O, 1/l/I) left out so it can be typed from the mail.
+const makeTempPassword = (length = 10) => {
+  const crypto = require("crypto");
+  const all = TEMP_PASSWORD_SETS.join("");
+  const pick = (set) => set[crypto.randomInt(set.length)];
+  const chars = TEMP_PASSWORD_SETS.map(pick);
+  while (chars.length < length) chars.push(pick(all));
+  for (let i = chars.length - 1; i > 0; i -= 1) {
+    const j = crypto.randomInt(i + 1);
+    [chars[i], chars[j]] = [chars[j], chars[i]];
+  }
+  return chars.join("");
+};
+
+const escapeMailHtml = (s) =>
+  String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+const credentialsMailBody = ({ name, email, password, roleName, institutionName }) => {
+  const loginUrl = `${String(BASE_URL || "http://localhost:3000").replace(/\/+$/, "")}/login`;
+  return `
+      <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; color: #333;">
+        <h2 style="color: #333;">Your login details</h2>
+        <p>Hello ${escapeMailHtml(name)},</p>
+        <p>Here are your login details for ${escapeMailHtml(institutionName || "the LMS")}.</p>
+
+        <div style="background-color: #f8f9fa; padding: 20px; border-radius: 5px; margin: 20px 0;">
+          <p style="margin: 0 0 8px;"><strong>Login email:</strong> ${escapeMailHtml(email)}</p>
+          <p style="margin: 0 0 8px;"><strong>Temporary password:</strong>
+            <span style="font-family: Consolas, monospace; font-size: 16px; letter-spacing: 1px;">${escapeMailHtml(password)}</span></p>
+          ${roleName ? `<p style="margin: 0;"><strong>Role:</strong> ${escapeMailHtml(roleName)}</p>` : ""}
+        </div>
+
+        <p>After you sign in you will be asked to set your own password.
+           Any password you used before no longer works.</p>
+
+        <div style="text-align: center; margin: 30px 0;">
+          <a href="${loginUrl}"
+             style="background-color: #007bff; color: white; padding: 12px 30px; text-decoration: none; border-radius: 5px; display: inline-block;">
+             Login to Your Account
+          </a>
+        </div>
+
+        <p style="color: #6c757d; font-size: 14px;">
+          If you did not expect this email, please contact your administrator.
+        </p>
+      </div>
+    `;
+};
+
+// Same gate as the page: hasPermission(perms, "usermanagement", "Add User").
+// Whoever may create accounts (and so set a password and send the welcome
+// mail) may send login details again.
+const canSendCredentials = (user) => {
+  const entry = (user?.permissions || []).find(
+    (p) => p && p.permissionKey === "usermanagement" && p.isActive
+  );
+  return !!entry && (entry.permissionFunctionality || []).some(
+    (f) => String(f).trim().toLowerCase() === "add user"
+  );
+};
+
+exports.bulkSendCredentials = async (req, res) => {
+  try {
+    if (!canSendCredentials(req.user)) {
+      return res.status(403).json({
+        message: [{ key: "error", value: "You do not have permission to send login details" }],
+      });
+    }
+
+    const ids = [...new Set((Array.isArray(req.body?.userIds) ? req.body.userIds : []).map(String))]
+      .filter((id) => mongoose.Types.ObjectId.isValid(id));
+    if (!ids.length) {
+      return res.status(400).json({
+        message: [{ key: "error", value: "Select at least one user" }],
+      });
+    }
+    if (ids.length > CREDENTIALS_MAX_PER_REQUEST) {
+      return res.status(400).json({
+        message: [{ key: "error", value: `Send to at most ${CREDENTIALS_MAX_PER_REQUEST} users per request` }],
+      });
+    }
+    // true: leave out users who have signed in before (they know a password).
+    const skipSignedIn = req.body?.skipSignedIn === true;
+
+    // Only the sender's own institution, whatever ids were posted.
+    const users = await User.find({ _id: { $in: ids }, institution: req.user.institution })
+      .select("email firstName lastName status password mustSetPassword firstLoginAt role institution")
+      .populate("role", "originalRole renameRole")
+      .populate("institution", "inst_name")
+      .lean();
+    const byId = new Map(users.map((u) => [String(u._id), u]));
+    const selfId = String(req.user._id);
+    const subject = "Your LMS login details";
+
+    const results = [];
+    for (const id of ids) {
+      const u = byId.get(id);
+      const row = {
+        _id: id,
+        email: u?.email || "",
+        name: u ? `${u.firstName || ""} ${u.lastName || ""}`.trim() : "",
+      };
+      const skip = (reason) => results.push({ ...row, status: "skipped", reason });
+      if (!u) { skip("Not found in your institution"); continue; }
+      if (id === selfId) { skip("Your own account"); continue; }
+      const roleName = u.role?.renameRole || u.role?.originalRole || "";
+      if (isSuperAdminRoleName(String(u.role?.originalRole || "").toLowerCase())
+        || isSuperAdminRoleName(String(u.role?.renameRole || "").toLowerCase())) {
+        skip("Super admin account"); continue;
+      }
+      // Sign-in admits status "active" only (UserSignIn), so a password sent
+      // to anyone else could not be used. The list shows a missing status as
+      // Active; the bulk bar's Activate writes it.
+      if (u.status === "inactive") { skip("Inactive account. Activate it first"); continue; }
+      if (u.status !== "active") { skip("Status not set. Use Activate first"); continue; }
+      if (!u.email || !emailUtil.isValidEmail(String(u.email))) { skip("No valid email"); continue; }
+      if (skipSignedIn && u.firstLoginAt) { skip("Already signed in"); continue; }
+      if (!u.password) { skip("Account has no password set"); continue; }
+
+      const password = makeTempPassword();
+      const hash = await bcrypt.hash(password, 12);
+      // updateOne skips the schema's hash-on-save hook, which is why the hash
+      // is made above (same cost as SetFirstPassword).
+      const write = await User.updateOne(
+        { _id: u._id, password: u.password },
+        { $set: { password: hash, mustSetPassword: true } }
+      );
+      if (!write.modifiedCount) {
+        results.push({ ...row, status: "failed", reason: "The account changed meanwhile. Try again." });
+        continue;
+      }
+
+      const mail = await emailUtil.sendEmail({
+        receiverEmails: u.email,
+        subject,
+        body: credentialsMailBody({
+          name: row.name || u.email,
+          email: u.email,
+          password,
+          roleName,
+          institutionName: u.institution?.inst_name,
+        }),
+      });
+      if (!mail?.success) {
+        // Not told the new password, so give the old one back.
+        const restore = u.mustSetPassword === undefined
+          ? { $set: { password: u.password }, $unset: { mustSetPassword: "" } }
+          : { $set: { password: u.password, mustSetPassword: u.mustSetPassword } };
+        await User.updateOne({ _id: u._id, password: hash }, restore)
+          .catch((e) => console.error(`Send credentials: could not restore ${u.email}:`, e.message));
+        results.push({ ...row, status: "failed", reason: mail?.error || "Email could not be sent" });
+        continue;
+      }
+      results.push({ ...row, status: "sent" });
+    }
+
+    const count = (s) => results.filter((r) => r.status === s).length;
+    const sent = count("sent");
+    const failed = count("failed");
+    const skipped = count("skipped");
+    console.log(`Send credentials by ${req.user.email}: ${sent} sent, ${failed} failed, ${skipped} skipped`);
+    return res.status(200).json({
+      message: [{ key: sent ? "success" : "warning", value: `${sent} sent, ${failed} failed, ${skipped} skipped` }],
+      sent, failed, skipped, results,
+    });
+  } catch (error) {
+    console.error("Error sending credentials:", error);
+    return res.status(500).json({
+      message: [{ key: "error", value: "Internal server error while sending login details" }],
+    });
+  }
+};
 
 exports.bulkUploadUsers = async (req, res) => {
   let filePath = null;
