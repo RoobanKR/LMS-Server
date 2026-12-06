@@ -282,37 +282,25 @@ exports.startAttempt = async (req, res) => {
       }
 
       // ── Resume ──────────────────────────────────────────────────────────
-      // Closing and reopening the test resumes it straight away (2026-12-06):
-      // a running attempt, an approved one (the approval is consumed), and
-      // one whose gate a disconnect armed before then all go back in, with
-      // the time they had left when they were closed. Only a trainer's Reject
-      // keeps the student out until Approve.
-      if (existing.resumeState !== 'rejected') {
-        const wasGated = existing.resumeState !== 'active';
-        existing.resumeState = 'active';
-        existing.isOnline = true;
-        existing.lastActivityAt = now;
-        existing.inProgress = true;
-        // The previous page is gone: bank its stretch, start this one.
-        attemptClock.openStretch(existing, now);
-        await existing.save();
-        if (wasGated) broadcastResumeStateChange(existing);
-        return res.json({
-          success: true,
-          attempt: serialiseAttempt(existing),
-          canResume: true,
-          requiresApproval: false,
-          serverNow: now,
-        });
-      }
-
-      // resumeState is 'rejected' → the student cannot enter until they
-      // request again and the trainer approves.
+      // Closing and reopening the test resumes it straight away (2026-12-06),
+      // with the time left when it was closed. No approval state keeps a
+      // student out: not a gate a disconnect armed under the old flow
+      // (sessions left in awaiting_approval), not a trainer's Reject — when
+      // the list offers Start, Start works.
+      const wasGated = existing.resumeState !== 'active';
+      existing.resumeState = 'active';
+      existing.isOnline = true;
+      existing.lastActivityAt = now;
+      existing.inProgress = true;
+      // The previous page is gone: bank its stretch, start this one.
+      attemptClock.openStretch(existing, now);
+      await existing.save();
+      if (wasGated) broadcastResumeStateChange(existing);
       return res.json({
         success: true,
         attempt: serialiseAttempt(existing),
-        canResume: false,
-        requiresApproval: true,
+        canResume: true,
+        requiresApproval: false,
         serverNow: now,
       });
     }
@@ -364,8 +352,8 @@ exports.startAttempt = async (req, res) => {
           return res.json({
             success: true,
             attempt: serialiseAttempt(winner),
-            canResume: winner.status === 'active' && winner.resumeState !== 'rejected',
-            requiresApproval: winner.status === 'active' && winner.resumeState === 'rejected',
+            canResume: winner.status === 'active',
+            requiresApproval: false,
             serverNow: new Date(),
           });
         }
@@ -411,9 +399,9 @@ exports.getAttemptState = async (req, res) => {
       attempt: serialiseAttempt(session),
       savedAnswers,
       questionStatuses,
-      canResume: session.status === 'active' && session.resumeState !== 'rejected',
-      // Only a trainer's Reject keeps a student out (closing/reopening resumes).
-      requiresApproval: session.status === 'active' && session.resumeState === 'rejected',
+      canResume: session.status === 'active',
+      // No approval gate: attempt/start always lets an active attempt back in.
+      requiresApproval: false,
       serverNow: new Date(),
     });
   } catch (err) {
