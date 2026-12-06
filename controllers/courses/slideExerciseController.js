@@ -334,4 +334,80 @@ exports.recordAttempt = async (req, res) => {
   }
 };
 
+// GET /slide-exercises/course/:courseId/report
+// The Daily Report's "I Do Exercises": every live slide exercise of a course
+// (questions cut to id + title) and every stored attempt on them (no code, no
+// test output). Read-only; trainers and admins only.
+const asText = (v) => {
+  if (v == null) return "";
+  if (typeof v === "string") return v.trim();
+  if (Array.isArray(v)) return v.map(asText).filter(Boolean).join(" ");
+  if (typeof v === "object") return asText(v.value ?? v.text ?? "");
+  return String(v);
+};
+exports.courseReport = async (req, res) => {
+  try {
+    const courseId = str(req.params.courseId);
+    if (!mongoose.Types.ObjectId.isValid(courseId)) return res.status(400).json(msg("Bad course id"));
+    if (await isStudent(req.user)) return res.status(403).json(msg("Only trainers and admins can see this report"));
+    const cid = new mongoose.Types.ObjectId(courseId);
+    // The course's nodes: an exercise saved without a course id still counts
+    // when its slide sits in this course.
+    const nodeModels = [
+      require("../../models/Courses/moduleStructure/moduleModal"),
+      require("../../models/Courses/moduleStructure/subModuleModal"),
+      require("../../models/Courses/moduleStructure/topicModal"),
+      require("../../models/Courses/moduleStructure/subTopicModal"),
+    ];
+    const nodeIds = (await Promise.all(nodeModels.map((M) => M.find({ courses: cid }, { _id: 1 }).lean())))
+      .flat()
+      .map((d) => str(d._id));
+    const exercises = await SlideExercise.find({
+      isActive: { $ne: false },
+      $or: [{ courseId }, { entityId: { $in: nodeIds } }],
+    }).lean();
+    const attempts = exercises.length
+      ? await SlideExerciseAttempt.find(
+          { exerciseId: { $in: exercises.map((e) => e._id) } },
+          { exerciseId: 1, questionId: 1, userId: 1, status: 1, passed: 1, total: 1, attemptNo: 1, submittedAt: 1 },
+        ).lean()
+      : [];
+    return res.json({
+      data: {
+        exercises: exercises.map((e) => ({
+          _id: str(e._id),
+          entityType: e.entityType,
+          entityId: str(e.entityId),
+          tabType: e.tabType || "",
+          subcategory: e.subcategory || "",
+          fileId: str(e.fileId),
+          fileName: e.fileName || "",
+          fileType: e.fileType || "ppt",
+          position: Number(e.position) || 0,
+          place: placeOf(e.fileType, Number(e.position) || 0),
+          title: e.title || "",
+          module: e.module || "",
+          questions: (e.questions || [])
+            .filter((q) => q && typeof q === "object")
+            .map((q, i) => ({ _id: str(q._id || q.id), title: asText(q.title ?? q.questionTitle ?? q.name) || `Question ${i + 1}` })),
+          createdAt: e.createdAt || null,
+        })),
+        attempts: attempts.map((a) => ({
+          exerciseId: str(a.exerciseId),
+          questionId: str(a.questionId),
+          userId: str(a.userId),
+          status: a.status || "",
+          passed: Number(a.passed) || 0,
+          total: Number(a.total) || 0,
+          attemptNo: Number(a.attemptNo) || 1,
+          submittedAt: a.submittedAt || null,
+        })),
+      },
+    });
+  } catch (err) {
+    console.error("slide exercise courseReport:", err);
+    return res.status(500).json(msg("Could not load the slide exercises"));
+  }
+};
+
 module.exports.helpers = { forStudent, testCasesOf, isHidden, isStudent, msg, str };
