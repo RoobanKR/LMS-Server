@@ -44,6 +44,8 @@ const { stripHiddenOnQuestion } = require("../../../services/testCaseVisibility"
 // Database exercises: "Database starts from" (services/dbChain.js startOf).
 const { cleanStartsFrom } = require("../../../services/dbStartsFrom");
 const { cleanLanguageVersions } = require("../../../services/codeJudge");
+// Tests read out with their node's current skills (Python → Java follows the module).
+const { applySkillsToExercise, skillsForNode } = require("../../../utils/nodeSkills");
 const { isStaffUser } = require("../../../utils/staffAccess");
 
 // Code Setup (Starter/Solution) — Programming and Database questions store a
@@ -668,6 +670,10 @@ exports.getExerciseById = async (req, res) => {
         message: [{ key: "error", value: "This exercise is awaiting approval and is not yet available." }]
       });
     }
+
+    // Languages = the node's skills now, not the ones copied onto the test
+    // when it was made (utils/nodeSkills.js). foundExercise is a plain copy.
+    if (foundEntity) applySkillsToExercise(foundExercise, await skillsForNode(foundEntity.type, foundEntity.id));
 
     // Return the COMPLETE exercise object as it exists in database
     // This includes ALL fields: questions, options, correctAnswer, etc.
@@ -10640,6 +10646,12 @@ exports.getYouDoExercises = async (req, res) => {
         const step = wf.steps[idx];
         return step && step.roleId?.toString() === callerRoleId;
       });
+    }
+
+    // Languages = the node's skills now (utils/nodeSkills.js); these are copies.
+    {
+      const nodeSkills = await skillsForNode(type, id);
+      exercisesArray.forEach((ex) => applySkillsToExercise(ex, nodeSkills));
     }
 
     // Sort exercises (descending order by default - latest first)

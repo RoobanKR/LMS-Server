@@ -12,6 +12,8 @@ const ExamSession = require('../../../models/Courses/moduleStructure/ExamSession
 // container AND every batch's, which a plain `doc.pedagogy[category]` cannot.
 const { mergeSectionAcrossBatches, locateExerciseContainer } = require('../../../utils/pedagogyScope');
 const { enforceYouDoStartTime } = require('../../../utils/youDoStartGate');
+const attemptClock = require('../../../utils/attemptClock');
+const { attemptsAllowedOf } = require('../../../utils/attemptLimit');
 const { notifyGradersOfSubmission } = require('../../../utils/submissionNotify');
 // Server-authoritative code judge. When a programming submission arrives, the
 // server re-runs the student's code against the trainer's stored testCases
@@ -195,16 +197,16 @@ async function trackAssignmentDuration({ user, courseId, exerciseId, exerciseNam
 }
 
 // ── Assessment expiry guard (Recovery & Resume, You_Do only) ──────────────
-// ELAPSED-TIME model (freeze at last submit). A write is rejected when:
-//   remaining = totalDurationSeconds - max(0, (lastSubmittedAt || now) - startedAt)
-// has run out. Time WHILE the student was away doesn't count — matching the
-// product spec ("remaining = 30min − (lastSubmittedAt − startedAt)").
+// The clock counts the time the test is open (utils/attemptClock.js): time
+// while the student had it closed doesn't count. A write is rejected once the
+// time used passes the duration by more than WRITE_GRACE_SECONDS — the grace
+// lets the auto-submit sent at 0:00 still save the answers.
 //
 // If the attempt is still `active` we flip it to `terminated`/`timer` on the
 // same request so the dashboard sees the terminal state immediately.
 //
-// Also stamps `lastSubmittedAt` when the write is allowed — the frozen-clock
-// anchor moves forward on every real submission.
+// Also stamps `lastSubmittedAt` when the write is allowed (old rows' clock),
+// and a saved answer counts as a heartbeat (the page is open).
 async function enforceAttemptExpiry({ userId, exerciseId, category, isTestSubmit }) {
   if (category !== 'You_Do' || !userId || !exerciseId) return null;
   try {
@@ -224,19 +226,10 @@ async function enforceAttemptExpiry({ userId, exerciseId, category, isTestSubmit
         },
       };
     }
-    // Elapsed-time expiry check. `serverExpiresAt` is legacy; only fall back
-    // to it when the row was created before this feature (no
-    // `totalDurationSeconds`).
-    const total = Number(session.totalDurationSeconds);
-    let expired = false;
-    if (Number.isFinite(total) && total > 0 && session.startedAt) {
-      const anchor = session.lastSubmittedAt || session.startedAt;
-      const elapsedSec = Math.max(0, Math.floor((new Date(anchor).getTime() - new Date(session.startedAt).getTime()) / 1000));
-      expired = elapsedSec >= total;
-    } else if (session.serverExpiresAt && session.serverExpiresAt.getTime() < Date.now()) {
-      expired = true;
-    }
-    if (expired) {
+    // Expiry by the time used while open (`serverExpiresAt` only for rows
+    // from before `totalDurationSeconds`).
+    if (attemptClock.isExpired(session, Date.now())) {
+      attemptClock.closeStretch(session, Date.now());
       session.status = 'terminated';
       session.terminationReason = 'timer';
       session.submittedAt = new Date();
@@ -256,6 +249,7 @@ async function enforceAttemptExpiry({ userId, exerciseId, category, isTestSubmit
     // Done here so the timer-anchor is coherent with every real save.
     session.lastSubmittedAt = new Date();
     session.lastActivityAt = session.lastSubmittedAt;
+    attemptClock.beat(session, session.lastSubmittedAt);
     // If the write is a full test submission the finaliseAttempt endpoint
     // will also flip status → 'submitted' when the client calls it; the
     // stamp here is safe either way (submittedAt gets set there too).
@@ -517,19 +511,18 @@ async function resolveRunOutput({ rawRunOutput, realSubmit, judgedTestcase, lang
 }
 
 // Final submissions (Finish) an exercise allows: Attempt limit ON → its
-// "Attempts allowed"; OFF → once, as Exercise Settings says. You Do Mock
-// tests are retaken fresh, so they have no cap - but You Do > Practice is an
-// assignment in all but name and keeps its limit. Fails open (no cap) when
-// the exercise can't be read — a lookup miss must never block a student.
+// "Attempts allowed"; OFF → once, as Exercise Settings says (utils/attemptLimit,
+// the same rule the student's cards show). A You Do Mock test's attempts are
+// counted by Retest instead (attemptController.restartMockAttempt caps them,
+// and each Retest starts a fresh entry), so one attempt's Finish has no cap
+// here - but You Do > Practice is an assignment in all but name and keeps its
+// limit. Fails open (no cap) when the exercise can't be read — a lookup miss
+// must never block a student.
 function attemptsAllowedFor(exercise, category, subcategory) {
   if (!exercise) return Infinity;
   const testType = (exercise.exerciseInformation && exercise.exerciseInformation.testType) || 'mock';
   if (category === 'You_Do' && testType === 'mock' && !isPractice(category, subcategory)) return Infinity;
-  const qc = exercise.questionConfiguration || {};
-  const cfg = qc.programmingQuestionConfiguration || qc.mcqQuestionConfiguration || qc.othersQuestionConfiguration || {};
-  if (!cfg.attemptLimitEnabled) return 1;
-  const n = Math.floor(Number(cfg.submissionAttempts));
-  return Number.isFinite(n) && n >= 1 ? n : 1;
+  return attemptsAllowedOf(exercise);
 }
 
 // { used, allowed } when this Finish would go past the allowed attempts, else

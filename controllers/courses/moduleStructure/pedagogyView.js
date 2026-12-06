@@ -70,6 +70,8 @@ const { isStudentRequester, isExerciseStudentVisible } = require('../../../utils
 // match exactly what the client renders.
 const { computeCourseTopicProgress, findStudentAnswers } = require('../../../utils/topicCompletion');
 const { coursePhaseInfo } = require('../../../utils/coursePhases');
+// Tests read out with their node's current skills (Python → Java follows the module).
+const { applySkillsToTree, applySkillsToNodePedagogy, skillsForNode } = require('../../../utils/nodeSkills');
 
 const SLIDE_CONVERTIBLE_MIMES = [
   'application/vnd.ms-powerpoint',
@@ -913,6 +915,10 @@ exports.getAllCoursesData = async (req, res) => {
     structuredCourse.resourceBatchContext =
       buildResourceBatchContext(course, req.user, requestedBatch);
 
+    // Each test's languages = its node's skills now, not the ones copied onto
+    // it when it was made (utils/nodeSkills.js).
+    applySkillsToTree(structuredCourse.modules);
+
     // Blank hidden testCases before returning the full course tree.
     // Author-like roles see the real inputs; students get blanks.
     stripHiddenForStudentDeep(structuredCourse, req.user);
@@ -1094,14 +1100,14 @@ exports.getCoursesDataForReview = async (req, res) => {
     // 3. Fetch hierarchy nodes with minimal fields. We need the parent IDs
     //    for the nesting step below.
     const modules = await Module1.find({ courses: courseId })
-      .select("_id title pedagogy batchPedagogy courses")
+      .select("_id title pedagogy batchPedagogy courses testConfiguration")
       .lean();
     modules.forEach(stripPedagogy);
 
     const subModules = await SubModule1.find({
       moduleId: { $in: modules.map(m => m._id) }
     })
-      .select("_id title moduleId pedagogy batchPedagogy")
+      .select("_id title moduleId pedagogy batchPedagogy testConfiguration")
       .lean();
     subModules.forEach(stripPedagogy);
 
@@ -1111,14 +1117,14 @@ exports.getCoursesDataForReview = async (req, res) => {
         { subModuleId: { $in: subModules.map(sm => sm._id) } }
       ]
     })
-      .select("_id title moduleId subModuleId pedagogy batchPedagogy")
+      .select("_id title moduleId subModuleId pedagogy batchPedagogy testConfiguration")
       .lean();
     topics.forEach(stripPedagogy);
 
     const subTopics = await SubTopic1.find({
       topicId: { $in: topics.map(t => t._id) }
     })
-      .select("_id title topicId pedagogy batchPedagogy")
+      .select("_id title topicId pedagogy batchPedagogy testConfiguration")
       .lean();
     subTopics.forEach(stripPedagogy);
 
@@ -1164,6 +1170,9 @@ exports.getCoursesDataForReview = async (req, res) => {
         };
       })
     };
+
+    // Languages follow each node's skills now (utils/nodeSkills.js).
+    applySkillsToTree(structuredCourse.modules);
 
     return res.status(200).json({
       success: true,
@@ -1502,6 +1511,10 @@ exports.getNodePedagogy = async (req, res) => {
     // while the row (index + isHidden flag) stays so the UI can still say
     // "Hidden test #3 failed" without leaking what the input was.
     stripHiddenForStudent(node, req.user);
+
+    // The node's tests with its skills now (own, else the nearest parent's),
+    // not the ones copied onto them when they were made (utils/nodeSkills.js).
+    applySkillsToNodePedagogy(node, await skillsForNode(type, id));
 
     return res.status(200).json({
       success: true,
