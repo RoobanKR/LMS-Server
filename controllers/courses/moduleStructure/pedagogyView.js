@@ -64,7 +64,7 @@ const {
   resolveViewerBatchId,
 } = require('../../../utils/batchResources');
 const { resolvePedagogyScope } = require('../../../utils/pedagogyScope');
-const { isStudentRequester, isExerciseStudentVisible } = require('../../../utils/approvalWorkflow');
+const { isStudentRequester, isExerciseStudentVisible, isExerciseHiddenFromStudents } = require('../../../utils/approvalWorkflow');
 // Topic-completion aggregator — server is authoritative for the sidebar tick.
 // Called after pedagogy filtering (approval + batch scoping) so its counts
 // match exactly what the client renders.
@@ -875,9 +875,14 @@ exports.getAllCoursesData = async (req, res) => {
       `[courses-data] user=${req.user?._id || "anon"} batch=${viewerBatchId || "shared"} course=${courseId}`
     );
 
+    // Assessment card ⋮ "Hide from students": students (and anonymous
+    // callers) never receive a hidden exercise; staff keep it, flagged, so
+    // the trainer's card can say "Hidden" and offer "Show to students".
+    const dropHiddenForCaller = !req.user || await isStudentRequester(req.user);
     const filterExerciseList = (exercises) => {
       if (!Array.isArray(exercises)) return exercises;
       return exercises.filter((ex) => {
+        if (dropHiddenForCaller && isExerciseHiddenFromStudents(ex)) return false;
         const wf = ex?.approvalWorkflow;
         if (!wf || !wf.steps || wf.steps.length === 0) return true;
         if (wf.studentVisible) return true;
@@ -895,7 +900,11 @@ exports.getAllCoursesData = async (req, res) => {
         if (!map) { result[tab] = {}; continue; }
         const entries = map instanceof Map ? Array.from(map.entries()) : Object.entries(map || {});
         const out = {};
-        for (const [sub, arr] of entries) out[sub] = filterExerciseList(arr);
+        for (const [sub, arr] of entries) {
+          // Legacy You_Do shape: one exercise object instead of an array.
+          if (dropHiddenForCaller && arr && !Array.isArray(arr) && typeof arr === 'object' && arr._id && isExerciseHiddenFromStudents(arr)) continue;
+          out[sub] = filterExerciseList(arr);
+        }
         result[tab] = out;
       }
       return result;
@@ -2055,9 +2064,10 @@ exports.studentDashboardAnalyticsOptimized = async (req, res) => {
           const v = section[key];
           if (Array.isArray(v)) {
             section[key] = v.filter(isExerciseStudentVisible);
-          } else if (v && typeof v === 'object' && v._id && v.approvalWorkflow && !isExerciseStudentVisible(v)) {
+          } else if (v && typeof v === 'object' && v._id && (v.approvalWorkflow || v.hiddenFromStudents) && !isExerciseStudentVisible(v)) {
             // You_Do is Map-of-Mixed — a legacy subcategory can hold a single
-            // exercise object instead of an array.
+            // exercise object instead of an array. Also drops one the trainer
+            // hid from students (card ⋮ Hide).
             delete section[key];
           }
         }

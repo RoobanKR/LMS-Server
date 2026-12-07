@@ -20,6 +20,7 @@ const {
   canUserActOnStep,
   isStudentRequester,
   isExerciseStudentVisible,
+  isExerciseHiddenFromStudents,
   notifyApproversForStep,
   notifySingleUser,
 } = require("../../../utils/approvalWorkflow");
@@ -667,7 +668,12 @@ exports.getExerciseById = async (req, res) => {
     const requesterIsStudent = await isStudentRequester(req.user);
     if (!isExerciseStudentVisible(foundExercise) && requesterIsStudent) {
       return res.status(403).json({
-        message: [{ key: "error", value: "This exercise is awaiting approval and is not yet available." }]
+        message: [{
+          key: "error",
+          value: isExerciseHiddenFromStudents(foundExercise)
+            ? "This assessment is not available right now."
+            : "This exercise is awaiting approval and is not yet available.",
+        }]
       });
     }
 
@@ -12045,5 +12051,74 @@ exports.resolveQuestionQuery = async (req, res) => {
     const status = err.statusCode || 500;
     console.error('resolveQuestionQuery error:', err);
     res.status(status).json({ message: [{ key: 'error', value: err.message }] });
+  }
+};
+
+
+// ─── Hide from students / Show to students (assessment card ⋮) ──────────────
+// PUT /you-do/exercise/visibility/:type/:id/:exerciseId   body { subcategory, show }
+// Sets `hiddenFromStudents` on that one You Do exercise wherever it lives: the
+// shared `pedagogy` or a batch's `batchPedagogy.<batchId>` (found by id, as
+// the approval actions do). Students then never receive it:
+// isExerciseStudentVisible drops it from getAllCoursesData's student scrub,
+// getExerciseById answers 403, no "assessment available" notification goes
+// out and topic completion stops requiring it. Nothing else on it changes;
+// "Show" clears the flag again.
+exports.setYouDoExerciseVisibility = async (req, res) => {
+  try {
+    const { type, id, exerciseId } = req.params;
+    const subcategory = req.body?.subcategory || req.query?.subcategory;
+    const rawShow = req.body?.show;
+    if (!modelMap[type]) {
+      return res.status(400).json({ message: [{ key: 'error', value: `Invalid entity type: ${type}` }] });
+    }
+    if (!subcategory || !exerciseId) {
+      return res.status(400).json({ message: [{ key: 'error', value: 'subcategory and exerciseId are required' }] });
+    }
+    if (rawShow === undefined || rawShow === null) {
+      return res.status(400).json({ message: [{ key: 'error', value: 'show (true / false) is required' }] });
+    }
+    if (await isStudentRequester(req.user)) {
+      return res.status(403).json({ message: [{ key: 'error', value: 'Students cannot change this.' }] });
+    }
+    const show = rawShow === true || rawShow === 'true';
+
+    const { model } = modelMap[type];
+    const entity = await model.findById(id);
+    if (!entity) {
+      return res.status(404).json({ message: [{ key: 'error', value: `${type} with ID ${id} not found` }] });
+    }
+    const located = locateExerciseContainer(entity, 'You_Do', subcategory, exerciseId);
+    if (!located) {
+      return res.status(404).json({ message: [{ key: 'error', value: 'Assessment not found' }] });
+    }
+    const { container, basePath, exercises, index, exercise } = located;
+
+    if (show) {
+      exercise.hiddenFromStudents = false;
+      exercise.hiddenFromStudentsAt = null;
+      exercise.hiddenFromStudentsBy = null;
+    } else {
+      exercise.hiddenFromStudents = true;
+      exercise.hiddenFromStudentsAt = new Date();
+      exercise.hiddenFromStudentsBy = req.user?.email || null;
+    }
+    exercises[index] = exercise;
+    const map = container.You_Do;
+    if (typeof map.set === 'function') map.set(subcategory, exercises);
+    else map[subcategory] = exercises;
+    entity.markModified(`${basePath}.You_Do`);
+    entity.markModified(`${basePath}.You_Do.${subcategory}`);
+    entity.updatedBy = req.user?.email || 'system';
+    entity.updatedAt = new Date();
+    await entity.save();
+
+    return res.status(200).json({
+      message: [{ key: 'success', value: show ? 'Students can see this assessment again' : 'Assessment hidden from students' }],
+      data: { exerciseId: String(exerciseId), hiddenFromStudents: !show },
+    });
+  } catch (err) {
+    console.error('setYouDoExerciseVisibility error:', err);
+    return res.status(500).json({ message: [{ key: 'error', value: err.message || 'Internal server error' }] });
   }
 };

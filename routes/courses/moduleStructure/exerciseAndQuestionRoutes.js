@@ -28,6 +28,7 @@ const {
   addYouDoExercise,
   updateYouDoExercise,
   getYouDoExercises,
+  setYouDoExerciseVisibility,
   saveAssessmentRecording,
   listPendingApprovals,
   approveExerciseStep,
@@ -167,6 +168,9 @@ router.put("/you-do/exercise/add/:type/:id", userAuth, addYouDoExercise);
 router.put("/you-do/exercise/update/:type/:id/:exerciseId", userAuth, updateYouDoExercise);
 
 router.get("/you-do/exercise/getAll/:type/:id", userAuth, getYouDoExercises);
+
+// Assessment card ⋮ Hide from students / Show to students — body { subcategory, show }
+router.put("/you-do/exercise/visibility/:type/:id/:exerciseId", userAuth, setYouDoExerciseVisibility);
 
 // Approval workflow
 router.get("/approvals/pending", userAuth, listPendingApprovals);
