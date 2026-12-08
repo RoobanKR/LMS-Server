@@ -71,8 +71,9 @@ const activeQuestions = (ex) =>
  * The reason string is for logs; nothing user-facing reads it.
  */
 const assignmentNotifyBlocker = (ex, now = Date.now()) => {
-  const { isExerciseStudentVisible } = require("./approvalWorkflow");
+  const { isExerciseStudentVisible, isExerciseHiddenFromStudents } = require("./approvalWorkflow");
   if (!ex) return "no exercise";
+  if (isExerciseHiddenFromStudents(ex)) return "hidden from students";
   if (ex.notificationSettings?.notifyStudent !== true) return "notify student is off";
   if (!studentChannels(ex)) return "no notification channel selected";
   const start = ex.availabilityPeriod?.startDate;

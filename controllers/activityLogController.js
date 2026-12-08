@@ -137,6 +137,66 @@ const buildLoginFilter = (query) => {
   return filter;
 };
 
+// ── Who may see whose login events ──────────────────────────────────────────
+// Admin-side roles see every login. Everyone else (trainers, instructors,
+// faculty…) sees only the STUDENTS of the batches they are on — the course
+// roster, `batchAndParticipants[].users[]`, which is also how the Course Logs
+// tab picks a trainer's courses. A trainer on Batch I of a course sees Batch I's
+// students, not Batch II's, and never other staff. Students see nothing.
+//
+// Same admin list as the Logs page's course picker (LogsPage.tsx) so both tabs
+// agree on who is "admin". Fails closed: no role, an unknown role or a lookup
+// error scopes the caller to nobody.
+const LOGS_ADMIN_ROLES = new Set(['admin', 'ldhead', 'subhead', 'programcoordinator', 'poc']);
+const flatRole = (n) => String(n || '').toLowerCase().replace(/\s+/g, '');
+const isLogsAdmin = (names) => names.map(flatRole).some((n) =>
+  LOGS_ADMIN_ROLES.has(n) || n.includes('superadmin') || n.includes('superadministrator'));
+
+/** null = no restriction; otherwise the user ids whose logins the caller may see. */
+const loginLogUserScope = async (user) => {
+  const { roleNamesOf } = require('../utils/pocScope');
+  let names = [];
+  try { names = await roleNamesOf(user); } catch (e) { names = []; }
+  if (!names.length) return [];
+  if (isLogsAdmin(names)) return null;
+  if (names.some((n) => String(n).toLowerCase().includes('student'))) return [];
+
+  const CourseStructure = require('../models/Courses/courseStructureModal');
+  const me = String(user._id);
+  const courses = await CourseStructure.find({ 'batchAndParticipants.users.user': user._id })
+    .select('batchAndParticipants.users.user batchAndParticipants.users.status')
+    .lean();
+
+  // Everyone else on the caller's batches (where the caller is active).
+  const candidates = new Set();
+  for (const c of courses) {
+    for (const b of c.batchAndParticipants || []) {
+      const users = b.users || [];
+      const mine = users.some((p) => String(p.user) === me && (!p.status || p.status === 'active'));
+      if (!mine) continue;
+      for (const p of users) if (p.user && String(p.user) !== me) candidates.add(String(p.user));
+    }
+  }
+  if (!candidates.size) return [];
+
+  // Keep only students — the other trainers on a batch are staff.
+  const Role = require('../models/RoleModel');
+  const people = await User.find({ _id: { $in: [...candidates] } }).select('role').lean();
+  const roleIds = [...new Set(people.map((p) => String(p.role || '')).filter((r) => mongoose.Types.ObjectId.isValid(r)))];
+  const roles = roleIds.length
+    ? await Role.find({ _id: { $in: roleIds } }).select('originalRole renameRole roleValue').lean()
+    : [];
+  const studentRoleIds = new Set(roles
+    .filter((r) => [r.roleValue, r.renameRole, r.originalRole].some((n) => String(n || '').toLowerCase().includes('student')))
+    .map((r) => String(r._id)));
+  return people
+    .filter((p) => {
+      const r = String(p.role || '');
+      return studentRoleIds.has(r) || (!mongoose.Types.ObjectId.isValid(r) && r.toLowerCase().includes('student'));
+    })
+    .map((p) => p._id);
+};
+
 /**
  * GET /activity-logs/logins
  * Login events, most recent first.
@@ -153,8 +213,12 @@ const buildLoginFilter = (query) => {
  */
 exports.getLoginLogs = async (req, res) => {
   try {
+    // Trainers: only their batches' students (see loginLogUserScope).
+    const scope = await loginLogUserScope(req.user);
+    const scoped = (filter) => (scope ? { ...filter, userId: { $in: scope } } : filter);
+
     if (req.query.page === undefined) {
-      const logs = await ActivityLog.find({ action: 'login' })
+      const logs = await ActivityLog.find(scoped({ action: 'login' }))
         .select(LOGIN_FIELDS)
         .sort({ createdAt: -1 })
         .limit(500)
@@ -168,7 +232,7 @@ exports.getLoginLogs = async (req, res) => {
     const isExport = req.query.export === '1' || req.query.export === 'true';
     const page = Math.max(1, parseInt(req.query.page, 10) || 1);
     const limit = Math.min(isExport ? 5000 : 200, Math.max(1, parseInt(req.query.limit, 10) || 50));
-    const filter = buildLoginFilter(req.query);
+    const filter = scoped(buildLoginFilter(req.query));
 
     // `_id` breaks ties so paging is stable when two events share a timestamp
     // (bulk-seeded rows do). The compound index in the model covers the whole

@@ -268,6 +268,44 @@ const pedagogyDurationsOf = (field) => ({
   },
 });
 
+// The You Do hours the Program Calendar schedules: only assessments. A You Do
+// merged over several rows is the module's assessment, and a single-row one
+// counts only when its name says so (Assessment / Test / Exam / Quiz / Mock).
+// Any other You Do (e.g. Practice) is the student's own time, so it is not in
+// the calendar's hours or dates. Same rule as the client's ASSESSMENT_ACTIVITY
+// in ProgramCalendarContent.tsx; the window must end where the calendar does.
+const ASSESSMENT_ACTIVITY_RE = "asses|test|exam|quiz|mock";
+const pedagogyArrLen = (k) => ({
+  $cond: [{ $isArray: `$pedagogies.${k}` }, { $size: `$pedagogies.${k}` }, 0],
+});
+const calendarYouDoHours = {
+  $cond: [
+    { $or: ["module", "subModule", "topic", "subTopic"].map((k) => ({ $gt: [pedagogyArrLen(k), 1] })) },
+    pedagogyDurationsOf("$pedagogies.youDo"),
+    {
+      $sum: {
+        $map: {
+          input: {
+            $filter: {
+              input: { $ifNull: ["$pedagogies.youDo", []] },
+              as: "a",
+              cond: {
+                $regexMatch: {
+                  input: { $convert: { input: "$$a.type", to: "string", onError: "", onNull: "" } },
+                  regex: ASSESSMENT_ACTIVITY_RE,
+                  options: "i",
+                },
+              },
+            },
+          },
+          as: "a",
+          in: { $ifNull: ["$$a.duration", 0] },
+        },
+      },
+    },
+  ],
+};
+
 // Resolve one course's training window. Returns { exists:false } when no
 // calendar (or no start date) is saved — the caller decides what that means.
 // endFor(batchId) is null when hours/sessions aren't set yet (no computable
@@ -292,7 +330,7 @@ const resolveTrainingWindow = async (courseId, course, batchId) => {
           $add: [
             pedagogyDurationsOf("$pedagogies.iDo"),
             pedagogyDurationsOf("$pedagogies.weDo"),
-            pedagogyDurationsOf("$pedagogies.youDo"),
+            calendarYouDoHours,
           ],
         },
       },
@@ -1009,7 +1047,7 @@ exports.getAttendanceOverview = async (req, res) => {
             $add: [
               pedagogyDurationsOf("$pedagogies.iDo"),
               pedagogyDurationsOf("$pedagogies.weDo"),
-              pedagogyDurationsOf("$pedagogies.youDo"),
+              calendarYouDoHours,
             ],
           },
         },
@@ -1142,4 +1180,4 @@ exports.getAttendanceOverview = async (req, res) => {
 // The window helpers, shared with the daily missing-attendance check
 // (cron/attendanceMissingNotify.js) so "a training day" means the same thing
 // there as it does to the marking gate and this overview.
-exports._windowHelpers = { computeWindow, holidayMapOf, pedagogyDurationsOf, isoDay, dayUtc, calendarsForKeys, combineWindows };
+exports._windowHelpers = { computeWindow, holidayMapOf, pedagogyDurationsOf, calendarYouDoHours, isoDay, dayUtc, calendarsForKeys, combineWindows };

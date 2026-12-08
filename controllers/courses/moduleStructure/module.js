@@ -3,7 +3,7 @@ const Module1 = require('../../../models/Courses/moduleStructure/moduleModal');
 // Create a new Module
 exports.createModule = async (req, res) => {
   try {
-    const {  courses, title, description, duration, level,index,testConfiguration, phase } = req.body;
+    const {  courses, title, description, duration, level,index,testConfiguration, phase, isAssessment } = req.body;
 
     // Basic validation
     if (  !courses || !title) {
@@ -21,6 +21,8 @@ exports.createModule = async (req, res) => {
       description,
       duration,
       level,
+      // Course Structure's "Assessment" box (an assessment module: no topics).
+      isAssessment: isAssessment === true || isAssessment === "true",
       testConfiguration: testConfiguration || { coreProgram: [], frontend: [], database: [] },
       createdBy:req.user.email,
     });

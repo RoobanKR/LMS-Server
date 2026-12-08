@@ -2,27 +2,25 @@
 // Endpoints that own the "one attempt per (student, exercise)" contract for
 // the Recovery & Resume feature.
 //
-// TIMER MODEL — ELAPSED-TIME (freeze at last submit)
-//   `remainingSeconds = totalDurationSeconds - max(0, (lastSubmittedAt || startedAt) - startedAt)`
-//   The clock freezes at the moment of the last question submission. Time the
-//   student was away doesn't count against them. Matches product spec:
-//     Start 10:00 · last submit 10:08 · resume anytime → 22 min remaining.
+// TIMER MODEL — TIME USED WHILE THE TEST IS OPEN (utils/attemptClock.js)
+//   The clock runs while the test page is open (it sends a heartbeat every
+//   15 s) and stops when the student closes it. Reopening resumes with the
+//   time it had left at that moment, on the question it was on:
+//     Start 10:00 · close 10:08 · reopen 11:30 → 22 of 30 min left.
+//   Rows from before this clock keep the old freeze-at-last-answer rule until
+//   their next start moves them over.
 //
-// PERMISSION GATE
-//   Any /start on an existing attempt whose `resumeState !== 'approved_for_resume'`
-//   returns `{ requiresApproval: true }` INSTEAD of resuming. The student clicks
-//   Request Resume → trainer clicks Approve on the dashboard → state flips to
-//   `approved_for_resume`. The next /start returns the resumable attempt and
-//   flips state back to `active`. Auto-resume is gone.
-//
-//   The gate arms itself:
-//   - the moment the socket flips isOnline=false after the 30s grace, OR
-//   - immediately when the student pauses / navigates away.
+// RESUME (2026-12-06)
+//   Closing and reopening resumes straight away — no trainer approval — as
+//   long as the attempt is still active. A violation, time-up or submit makes
+//   it terminal, and a terminal attempt never reopens. The trainer's Reject
+//   (`rejected`) still keeps a student out until Approve.
 //
 // Endpoints:
-//   POST  /courses/attempt/start              — idempotent; may return requiresApproval
+//   POST  /courses/attempt/start              — idempotent; resumes an active attempt
 //   GET   /courses/attempt/state              — full resume payload (answers, timer, position)
 //   PATCH /courses/attempt/current-question   — debounced position tracking
+//   PATCH /courses/attempt/heartbeat          — the open page's 15 s heartbeat (drives the clock)
 //   POST  /courses/attempt/submit             — terminal, idempotent
 //   POST  /courses/attempt/request-resume     — student asks for permission
 //   POST  /courses/attempt/approve-resume     — trainer approves (from dashboard)
@@ -37,6 +35,9 @@ const StudentQuestionActivity = require('../../../models/Courses/moduleStructure
 const User = require('../../../models/UserModel');
 const QuestionDraft = require('../../../models/QuestionDraftModel');
 const socketIO = require('../../../utils/socket');
+const { enforceYouDoStartTime } = require('../../../utils/youDoStartGate');
+const attemptClock = require('../../../utils/attemptClock');
+const { attemptsAllowedOf } = require('../../../utils/attemptLimit');
 
 const Module1 = mongoose.model('Module1');
 const SubModule1 = mongoose.model('SubModule1');
@@ -109,26 +110,14 @@ async function resolveExerciseDuration(args) {
   return null;
 }
 
-// Elapsed-time remaining computation (product spec, freeze-at-last-submit).
-//   Session with no timer → returns null.
-//   Session with timer but never submitted a question → remaining = full duration.
-//   Otherwise → duration - (lastSubmittedAt - startedAt), floored at 0.
-function computeRemainingSeconds(session) {
-  const total = Number(session?.totalDurationSeconds);
-  if (!Number.isFinite(total) || total <= 0) return null;
-  if (!session.startedAt) return total;
-  const anchor = session.lastSubmittedAt || session.startedAt;
-  const elapsedMs = Math.max(0, new Date(anchor).getTime() - new Date(session.startedAt).getTime());
-  const elapsedSec = Math.floor(elapsedMs / 1000);
-  return Math.max(0, total - elapsedSec);
-}
-
-// Shape returned to the client on /start and /state. Includes the elapsed
-// timer values so the client never has to compute them itself.
+// Shape returned to the client on /start and /state. Includes the timer
+// values so the client never has to compute them itself: remainingSeconds
+// against the server's duration, and elapsedSeconds (time used so far) for
+// test pages that time themselves by another duration setting.
 function serialiseAttempt(session) {
   if (!session) return null;
   const now = new Date();
-  const remaining = computeRemainingSeconds(session);
+  const remaining = attemptClock.remainingSeconds(session, now.getTime());
   const total = Number.isFinite(Number(session.totalDurationSeconds))
     ? Number(session.totalDurationSeconds) : null;
   return {
@@ -139,6 +128,7 @@ function serialiseAttempt(session) {
     lastSubmittedAt: session.lastSubmittedAt || null,
     totalDurationSeconds: total,
     remainingSeconds: remaining,
+    elapsedSeconds: attemptClock.elapsedSeconds(session, now.getTime()),
     // Legacy wall-clock fallback for old rows / clients that still read it.
     // Computed from remainingSeconds so it always agrees with the new model.
     serverExpiresAt: remaining != null ? new Date(now.getTime() + remaining * 1000) : null,
@@ -238,6 +228,11 @@ exports.startAttempt = async (req, res) => {
     if (!exerciseId) return res.status(400).json({ success: false, message: 'exerciseId is required' });
     if (!courseId) return res.status(400).json({ success: false, message: 'courseId is required' });
 
+    // A student can't start a You Do test before its start time by the
+    // server's clock (staff can). See utils/youDoStartGate.js.
+    const early = await enforceYouDoStartTime({ user: req.user, category, nodeId, nodeType, exerciseId });
+    if (early) return res.status(early.status).json(early.body);
+
     const now = new Date();
     let existing = await ExamSession.findOne({ assessmentId: String(exerciseId), studentId: userId });
 
@@ -286,48 +281,26 @@ exports.startAttempt = async (req, res) => {
         });
       }
 
-      // ── Permission gate ─────────────────────────────────────────────────
-      // Fresh-in-flight attempt (resumeState='active') → auto-resume.
-      // Any other resumeState → the gate blocks entry until approval.
-      if (existing.resumeState === 'active') {
-        existing.isOnline = true;
-        existing.lastActivityAt = now;
-        existing.inProgress = true;
-        await existing.save();
-        return res.json({
-          success: true,
-          attempt: serialiseAttempt(existing),
-          canResume: true,
-          requiresApproval: false,
-          serverNow: now,
-        });
-      }
-
-      if (existing.resumeState === 'approved_for_resume') {
-        // Consume the approval — one approval = one re-entry. Flip back to
-        // 'active' so the next disconnect starts a fresh gate cycle.
-        existing.resumeState = 'active';
-        existing.isOnline = true;
-        existing.lastActivityAt = now;
-        existing.inProgress = true;
-        await existing.save();
-        broadcastResumeStateChange(existing);
-        return res.json({
-          success: true,
-          attempt: serialiseAttempt(existing),
-          canResume: true,
-          requiresApproval: false,
-          serverNow: now,
-        });
-      }
-
-      // resumeState is 'awaiting_approval' or 'rejected' → student cannot
-      // enter until they request + trainer approves.
+      // ── Resume ──────────────────────────────────────────────────────────
+      // Closing and reopening the test resumes it straight away (2026-12-06),
+      // with the time left when it was closed. No approval state keeps a
+      // student out: not a gate a disconnect armed under the old flow
+      // (sessions left in awaiting_approval), not a trainer's Reject — when
+      // the list offers Start, Start works.
+      const wasGated = existing.resumeState !== 'active';
+      existing.resumeState = 'active';
+      existing.isOnline = true;
+      existing.lastActivityAt = now;
+      existing.inProgress = true;
+      // The previous page is gone: bank its stretch, start this one.
+      attemptClock.openStretch(existing, now);
+      await existing.save();
+      if (wasGated) broadcastResumeStateChange(existing);
       return res.json({
         success: true,
         attempt: serialiseAttempt(existing),
-        canResume: false,
-        requiresApproval: true,
+        canResume: true,
+        requiresApproval: false,
         serverNow: now,
       });
     }
@@ -355,6 +328,10 @@ exports.startAttempt = async (req, res) => {
       lastActivityAt: now,
       totalQuestions: Number(totalQuestions) || 0,
       inProgress: true,
+      // Clock: nothing used yet, the first stretch opens now.
+      usedSeconds: 0,
+      activeSince: now,
+      lastBeatAt: now,
     });
 
     return res.json({
@@ -375,8 +352,8 @@ exports.startAttempt = async (req, res) => {
           return res.json({
             success: true,
             attempt: serialiseAttempt(winner),
-            canResume: winner.status === 'active' && winner.resumeState === 'active',
-            requiresApproval: winner.status === 'active' && winner.resumeState !== 'active' && winner.resumeState !== 'approved_for_resume',
+            canResume: winner.status === 'active',
+            requiresApproval: false,
             serverNow: new Date(),
           });
         }
@@ -422,10 +399,9 @@ exports.getAttemptState = async (req, res) => {
       attempt: serialiseAttempt(session),
       savedAnswers,
       questionStatuses,
-      canResume: session.status === 'active' && session.resumeState === 'active',
-      requiresApproval: session.status === 'active'
-        && session.resumeState !== 'active'
-        && session.resumeState !== 'approved_for_resume',
+      canResume: session.status === 'active',
+      // No approval gate: attempt/start always lets an active attempt back in.
+      requiresApproval: false,
       serverNow: new Date(),
     });
   } catch (err) {
@@ -448,11 +424,43 @@ exports.setCurrentQuestion = async (req, res) => {
     if (session.status !== 'active') return res.json({ success: true, ignored: 'terminal' });
     session.currentQuestionId = String(questionId);
     session.lastActivityAt = new Date();
+    // Moving between questions means the page is open: it counts as a beat.
+    attemptClock.beat(session, session.lastActivityAt);
     await session.save();
     return res.json({ success: true });
   } catch (err) {
     console.error('[attempt.setCurrentQuestion] error:', err);
     return res.status(500).json({ success: false, message: 'Failed to save current question' });
+  }
+};
+
+// ─── PATCH /courses/attempt/heartbeat ──────────────────────────────────────
+// Body: { exerciseId, closing? }. Sent by the open test page every 15 s and
+// once more when it closes (keepalive). Keeps the clock running while the
+// test is open; when the beats stop, the clock stops at the last one, so a
+// reopened test resumes with the time it had left (utils/attemptClock.js).
+exports.heartbeatAttempt = async (req, res) => {
+  try {
+    const userId = String(req.user?._id || '');
+    const { exerciseId } = req.body || {};
+    if (!userId) return res.status(401).json({ success: false, message: 'Unauthenticated' });
+    if (!exerciseId) return res.status(400).json({ success: false, message: 'exerciseId is required' });
+    const session = await ExamSession.findOne({ assessmentId: String(exerciseId), studentId: userId });
+    if (!session) return res.json({ success: true, ignored: 'no attempt' });
+    if (session.status !== 'active') return res.json({ success: true, ignored: 'terminal', attemptStatus: session.status });
+    const now = new Date();
+    attemptClock.beat(session, now);
+    session.lastActivityAt = now;
+    await session.save();
+    return res.json({
+      success: true,
+      remainingSeconds: attemptClock.remainingSeconds(session, now.getTime()),
+      elapsedSeconds: attemptClock.elapsedSeconds(session, now.getTime()),
+      serverNow: now,
+    });
+  } catch (err) {
+    console.error('[attempt.heartbeat] error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to record heartbeat' });
   }
 };
 
@@ -472,6 +480,8 @@ exports.finaliseAttempt = async (req, res) => {
     }
 
     const now = new Date();
+    // Bank the open stretch: usedSeconds = the time the attempt took.
+    attemptClock.closeStretch(session, now.getTime());
     session.status = 'submitted';
     session.terminationReason = terminationReason === 'timer' ? 'timer'
       : terminationReason === 'security' ? 'security'
@@ -493,8 +503,10 @@ exports.finaliseAttempt = async (req, res) => {
 };
 
 // ─── POST /courses/attempt/restart-mock ────────────────────────────────────
-// Mock (and practice) tests never lock: after an attempt the student can take
-// a fresh one whenever they like ("Retest"). This clears the CALLER's own
+// Mock (and practice) tests don't lock: after an attempt the student can take
+// a fresh one ("Retest") while attempts remain — the Attempt limit's count,
+// or one attempt when the limit is off (2026-12-06; it used to be unlimited).
+// Refused with 403 `attempts_used` after that. This clears the CALLER's own
 // previous attempt — answers, counters, lock, saved drafts and the exam
 // session — the way a coordinator unlock does (retest.js), except that the
 // retake starts blank and a Final test is refused. The test type is read from
@@ -562,6 +574,21 @@ exports.restartMockAttempt = async (req, res) => {
         const idx = list.findIndex((e) => e?.exerciseId && e.exerciseId.toString() === String(exerciseId));
         if (idx > -1) {
           const entry = list[idx];
+          // Attempts used = the ones Retest already cleared + this finished one.
+          const allowed = attemptsAllowedOf(exercise);
+          const used = Math.max(0, Number(entry.retakesTaken) || 0) + 1;
+          if (used >= allowed) {
+            return res.status(403).json({
+              success: false,
+              code: 'attempts_used',
+              allowed,
+              used,
+              message: allowed === 1
+                ? 'This test allows one attempt, and you have taken it.'
+                : `You have used all ${allowed} attempts of this test.`,
+            });
+          }
+          entry.retakesTaken = used;
           entry.questions = [];
           entry.testSubmissions = 0;
           entry.userAttempts = 0;
@@ -696,6 +723,7 @@ exports.rejectResume = async (req, res) => {
     session.resumeApprovedBy = approverId;
     if (terminate) {
       const now = new Date();
+      attemptClock.closeStretch(session, now.getTime());
       session.status = 'terminated';
       session.terminationReason = 'security';
       session.submittedAt = now;
@@ -713,8 +741,10 @@ exports.rejectResume = async (req, res) => {
   }
 };
 
-// Exported for the socket layer to call directly when the offline-grace timer
-// flips a student to isOnline=false — arms the permission gate immediately.
+// Arms the permission gate for a student who went offline. No longer called
+// (2026-12-06): closing and reopening a test resumes it without approval, so
+// liveDashboardSocket.js stopped arming the gate on disconnect. Kept for any
+// caller that still wants the old behaviour.
 exports.armResumeGateOnDisconnect = async (assessmentId, studentId) => {
   try {
     const session = await ExamSession.findOne({ assessmentId: String(assessmentId), studentId: String(studentId) });

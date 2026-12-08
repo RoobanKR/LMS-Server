@@ -349,6 +349,14 @@ const exerciseProgressSchema = new mongoose.Schema({
     default: null,
     description: "Timestamp of last full Submit Exercise — used for double-click guard"
   },
+  // Finished attempts of a Mock test that Retest cleared (the record above
+  // then holds the newest attempt). Attempts used = this + the current one;
+  // Retest is refused once that reaches the test's Attempt limit (1 when off).
+  retakesTaken: {
+    type: Number,
+    default: 0,
+    description: "Mock test attempts already retaken (cleared by Retest)"
+  },
   lateSubmission: {
     type: Boolean,
     default: false,

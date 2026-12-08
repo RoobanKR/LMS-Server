@@ -14,6 +14,7 @@ const {
   startAttempt,
   getAttemptState,
   setCurrentQuestion,
+  heartbeatAttempt,
   finaliseAttempt,
   restartMockAttempt,
   requestResume,
@@ -33,6 +34,8 @@ router.post("/courses/answers/submit", userAuth, submitAnswer);
 router.post("/courses/attempt/start", userAuth, startAttempt);
 router.get("/courses/attempt/state", userAuth, getAttemptState);
 router.patch("/courses/attempt/current-question", userAuth, setCurrentQuestion);
+// The open test page's heartbeat: the clock runs while the test is open.
+router.patch("/courses/attempt/heartbeat", userAuth, heartbeatAttempt);
 router.post("/courses/attempt/submit", userAuth, finaliseAttempt);
 // Mock / practice "Retest" - clears the caller's own finished attempt.
 router.post("/courses/attempt/restart-mock", userAuth, restartMockAttempt);

@@ -138,6 +138,9 @@ function exerciseIsComplete(exerciseId, stageAnswers) {
 // stays hidden from students, so the aggregator must not require it either.
 function isStudentRequired(exercise) {
   if (!exercise || typeof exercise !== 'object') return false;
+  // Hidden from students by the trainer (card ⋮ Hide) — students can't see
+  // it, so it can't hold their topic back either.
+  if (exercise.hiddenFromStudents === true || exercise.hiddenFromStudents === 'true') return false;
   const wf = exercise.approvalWorkflow;
   if (!wf || !Array.isArray(wf.steps) || wf.steps.length === 0) return true;
   return !!wf.studentVisible;

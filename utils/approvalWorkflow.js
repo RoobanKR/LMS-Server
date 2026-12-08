@@ -138,11 +138,21 @@ const isStudentRequester = async (reqUser) => {
 };
 
 /**
+ * A trainer hid this exercise from students (assessment card ⋮ "Hide from
+ * students"). Unlike the approval gate it is the trainer's own switch and
+ * "Show to students" clears it.
+ */
+const isExerciseHiddenFromStudents = (ex) =>
+  ex?.hiddenFromStudents === true || ex?.hiddenFromStudents === "true";
+
+/**
  * Server-side mirror of the student visibility rule: an exercise carrying an
  * unfinished approval workflow is hidden from students until the final step
  * flips `studentVisible`.
  */
 const isExerciseStudentVisible = (ex) => {
+  // Trainer's card ⋮ "Hide from students" (setYouDoExerciseVisibility).
+  if (isExerciseHiddenFromStudents(ex)) return false;
   const wf = ex?.approvalWorkflow;
   if (!wf || !Array.isArray(wf.steps) || wf.steps.length === 0) return true;
   return wf.overallStatus === "approved" || wf.studentVisible === true;
@@ -436,6 +446,7 @@ module.exports = {
   canUserActOnStep,
   isStudentRequester,
   isExerciseStudentVisible,
+  isExerciseHiddenFromStudents,
   notifyApproversForStep,
   notifySingleUser,
 };

@@ -25,6 +25,7 @@ const {
   GetMyPermission,
   GetUserPermission,
   bulkUpdatePermissions,
+  bulkSendCredentials,
 
 
 } = require('../controllers/userAuth.js')
@@ -62,6 +63,9 @@ router.delete('/delete/users/:userId',userAuth, DeleteUser)
 router.put("/user/status/:userId",userAuth,  toggleUserStatus);
 
 router.put("/user/bulk-status",userAuth,  bulkToggleUserStatus);
+// Send Credentials (User Management bulk bar): a new temporary password per
+// user, mailed with their login email; they set their own at next sign-in.
+router.post("/user/bulk-send-credentials", userAuth, bulkSendCredentials);
 
 // Reassign Users: ADD one service to many users (keeps their existing services)
 router.put("/user/bulk-add-service",userAuth,  bulkAddServiceToUsers);

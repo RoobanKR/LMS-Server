@@ -2,8 +2,8 @@ const mongoose = require("mongoose");
 
 // Resource Management is organised by pedagogy phase (I Do / We Do / You Do).
 //
-// I Do: per upload type (ppt, pdf, videos, image, zip, url, notes, ai) with an
-//   enable flag + max size. ppt/pdf/videos/image additionally carry AI
+// I Do: per upload type (ppt, pdf, word, videos, image, zip, url, notes, ai) with an
+//   enable flag + max size. ppt/pdf/word/videos/image additionally carry AI
 //   assistant + AI summary + a per-type "Notes" toggle (zip/url/notes/ai leave
 //   those false/unused). Notes is also its own standalone type (below) —
 //   this per-type flag is separate: it grants attaching notes alongside that
@@ -24,6 +24,9 @@ const iDoTypesSchema = new mongoose.Schema(
   {
     ppt: { type: typeConfigSchema, default: () => ({ enabled: true, maxSizeMB: 20, aiAssistant: true, aiSummary: true }) },
     pdf: { type: typeConfigSchema, default: () => ({ enabled: true, maxSizeMB: 25, aiAssistant: true, aiSummary: true }) },
+    // Word documents. A config saved before Word existed has no `word` entry;
+    // readers treat that as "same as PDF" (Course Setup's Resource Type).
+    word: { type: typeConfigSchema, default: () => ({ enabled: true, maxSizeMB: 25, aiAssistant: true, aiSummary: true }) },
     videos: { type: typeConfigSchema, default: () => ({ enabled: false, maxSizeMB: 500 }) },
     image: { type: typeConfigSchema, default: () => ({ enabled: false, maxSizeMB: 10 }) },
     zip: { type: typeConfigSchema, default: () => ({ enabled: false, maxSizeMB: 100 }) },

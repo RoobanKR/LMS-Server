@@ -287,6 +287,15 @@ exports.createCourseStructure = async (req, res) => {
           aiSummary: false,
           notes: false
         },
+        // Word documents (.doc / .docx / .odt / .rtf)
+        word: {
+          enabled: false,
+          maxSize: 20,
+          allowedFormats: ['doc', 'docx', 'odt', 'rtf'],
+          aiChat: false,
+          aiSummary: false,
+          notes: false
+        },
         image: {
           enabled: false,
           maxSize: 20,
@@ -371,6 +380,26 @@ exports.createCourseStructure = async (req, res) => {
       // Parse pdf per-type Notes toggle
       if (req.body[`${prefix}[pdf][notes]`] !== undefined) {
         result.pdf.notes = req.body[`${prefix}[pdf][notes]`] === 'true';
+      }
+      // Parse word fields. The Course Setup row has sent these since Word
+      // became a resource type, but nothing read them, so no course had Word
+      // saved (and its upload option never showed).
+      for (const flag of ['enabled', 'aiChat', 'aiSummary', 'notes']) {
+        const raw = req.body[`${prefix}[word][${flag}]`];
+        if (raw !== undefined) result.word[flag] = raw === 'true' || raw === true;
+      }
+      if (req.body[`${prefix}[word][maxSize]`] !== undefined) {
+        result.word.maxSize = parseFloat(req.body[`${prefix}[word][maxSize]`]);
+      }
+
+      // PPT / PDF / Video / Word › MCQ (quiz on a slide, page or moment of the
+      // video; on unless turned off) and Exercise (programming questions there;
+      // off unless turned on)
+      for (const kind of ['ppt', 'pdf', 'video', 'word']) {
+        for (const flag of ['mcq', 'exercise']) {
+          const raw = req.body[`${prefix}[${kind}][${flag}]`];
+          if (raw !== undefined) result[kind][flag] = raw === 'true' || raw === true;
+        }
       }
 
       // Parse image fields
@@ -849,6 +878,15 @@ exports.updateCourseStructure = async (req, res) => {
           aiSummary: false,
           notes: false
         },
+        // Word documents (.doc / .docx / .odt / .rtf)
+        word: {
+          enabled: false,
+          maxSize: 20,
+          allowedFormats: ['doc', 'docx', 'odt', 'rtf'],
+          aiChat: false,
+          aiSummary: false,
+          notes: false
+        },
         image: {
           enabled: false,
           maxSize: 20,
@@ -924,6 +962,25 @@ exports.updateCourseStructure = async (req, res) => {
       }
       if (req.body[`${prefix}[pdf][notes]`] !== undefined) {
         result.pdf.notes = req.body[`${prefix}[pdf][notes]`] === 'true';
+      }
+
+      // Parse word fields. The Course Setup row has sent these since Word
+      // became a resource type, but nothing read them, so no course had Word
+      // saved (and its upload option never showed).
+      for (const flag of ['enabled', 'aiChat', 'aiSummary', 'notes']) {
+        const raw = req.body[`${prefix}[word][${flag}]`];
+        if (raw !== undefined) result.word[flag] = raw === 'true' || raw === true;
+      }
+      if (req.body[`${prefix}[word][maxSize]`] !== undefined) {
+        result.word.maxSize = parseFloat(req.body[`${prefix}[word][maxSize]`]);
+      }
+
+      // PPT / PDF / Video / Word › MCQ and Exercise (see the create path)
+      for (const kind of ['ppt', 'pdf', 'video', 'word']) {
+        for (const flag of ['mcq', 'exercise']) {
+          const raw = req.body[`${prefix}[${kind}][${flag}]`];
+          if (raw !== undefined) result[kind][flag] = raw === 'true' || raw === true;
+        }
       }
 
       // Parse image fields
@@ -1563,12 +1620,9 @@ exports.getCourseStructure = async (req, res) => {
         },
         { $group: { _id: "$courses", total: { $sum: "$t" } } },
       ]),
-      Promise.all([
-        Module1.find({ courses: { $in: courseIds } }).select("courses pedagogy batchPedagogy").lean(),
-        SubModule1.find({ courses: { $in: courseIds } }).select("courses pedagogy batchPedagogy").lean(),
-        Topic1.find({ courses: { $in: courseIds } }).select("courses pedagogy batchPedagogy").lean(),
-        SubTopic1.find({ courses: { $in: courseIds } }).select("courses pedagogy batchPedagogy").lean(),
-      ]).then((sets) => sets.flat()),
+      // Only what the exercise counts read, trimmed in the database — the
+      // whole pedagogies were megabytes of questions (utils/pedagogyCountNodes).
+      require("../../utils/pedagogyCountNodes").fetchCountNodes({ Module1, SubModule1, Topic1, SubTopic1 }, courseIds),
       ProgramCalendar.find({ courseId: { $in: courseIds } }).select("courseId").lean(),
       findDefaultApproverRole(req.user.institution).catch(() => null),
       // Who has SUBMITTED an assignment (We Do) or assessment (You Do) in

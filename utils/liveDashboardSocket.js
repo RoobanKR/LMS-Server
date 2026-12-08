@@ -15,17 +15,9 @@ function dashboardController() {
   if (!_dashboard) _dashboard = require("../controllers/courses/moduleStructure/liveDashboard");
   return _dashboard;
 }
-// Arm the resume-permission gate the moment a student's grace-flip fires.
-// Imported lazily to avoid a require-cycle on server boot.
-let _attemptGate = null;
-function armGate(assessmentId, studentId) {
-  try {
-    if (!_attemptGate) _attemptGate = require("../controllers/courses/moduleStructure/attemptController");
-    if (_attemptGate && typeof _attemptGate.armResumeGateOnDisconnect === "function") {
-      return _attemptGate.armResumeGateOnDisconnect(assessmentId, studentId);
-    }
-  } catch (e) { /* ignore */ }
-}
+// Going offline no longer arms the resume-permission gate (2026-12-06):
+// closing and reopening a test resumes it straight away.
+const attemptClock = require("./attemptClock");
 
 const room = (assessmentId) => `assessment_${assessmentId}_teachers`;
 
@@ -70,10 +62,8 @@ async function scheduleOfflineFlip(io, assessmentId, studentId) {
     if (session && !session.isOnline && !session.submittedAt) {
       session.inProgress = false;
       await session.save();
-      // Arm the resume-permission gate — student cannot re-enter without
-      // trainer approval. Fire-and-forget; the arming broadcast is done
-      // inside the controller so the dashboard sees it immediately.
-      armGate(assessmentId, studentId);
+      // No resume gate any more (2026-12-06): closing and reopening the test
+      // resumes it straight away, with the time it had left when it closed.
       io.to(room(assessmentId)).emit("dashboard:student_update", {
         studentId, inProgress: false, isOnline: false,
         attemptStatus: session.status || 'active',
@@ -210,11 +200,11 @@ function startExpirySweep(io) {
   const sweep = async () => {
     try {
       const now = new Date();
-      // Elapsed-time expiry (freeze at last submit). A session expires when:
-      //   elapsedSec = max(0, (lastSubmittedAt || startedAt) - startedAt) / 1000
-      //   elapsedSec >= totalDurationSeconds
-      // Rows without totalDurationSeconds fall back to the legacy wall-clock
-      // check on `serverExpiresAt` so pre-existing rows still get swept.
+      // Expiry by the time used while the test is open (utils/attemptClock.js):
+      // a student who closed the test has their clock stopped, so they are
+      // never timed out while away; one who keeps it open past the limit
+      // (plus the write grace) is ended here. Rows without
+      // totalDurationSeconds fall back to the legacy `serverExpiresAt`.
       const candidates = await ExamSession.find({
         status: "active",
         $or: [
@@ -223,16 +213,8 @@ function startExpirySweep(io) {
         ],
       });
       for (const s of candidates) {
-        let expired = false;
-        const total = Number(s.totalDurationSeconds);
-        if (Number.isFinite(total) && total > 0 && s.startedAt) {
-          const anchor = s.lastSubmittedAt || s.startedAt;
-          const elapsedSec = Math.max(0, Math.floor((new Date(anchor).getTime() - new Date(s.startedAt).getTime()) / 1000));
-          expired = elapsedSec >= total;
-        } else if (s.serverExpiresAt && s.serverExpiresAt.getTime() <= now.getTime()) {
-          expired = true;
-        }
-        if (!expired) continue;
+        if (!attemptClock.isExpired(s, now.getTime())) continue;
+        attemptClock.closeStretch(s, now.getTime());
         s.status = "terminated";
         s.terminationReason = "timer";
         s.submittedAt = now;

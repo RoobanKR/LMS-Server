@@ -59,6 +59,7 @@ const { initCompiler, registerCompilerSocket, compilerRouter } = require('./comp
 const progressRoutes = require('./routes/progressRoutes')
 const activityLogRoutes = require('./routes/activityLogRoutes')
 const pptConversionRoutes = require('./routes/courses/pptConversionRoutes');
+const slideExerciseRoutes = require('./routes/courses/slideExerciseRoutes');
 const testYourSkillsRoutes = require('./routes/courses/moduleStructure/testYourSkillsRoutes');
 const retestRoutes = require('./routes/courses/moduleStructure/retestRoutes');
 const feedbackRoutes = require('./routes/feedbackRoutes');  // Import feedback routes
@@ -70,6 +71,7 @@ const { startCodeFilesCleanupCron } = require("./cron/codeFilesCleanup");
 const { startAttendanceMissingCron } = require("./cron/attendanceMissingNotify");
 
 const programCalendarRoutes = require("./routes/courses/programCalendarRoutes");
+const moduleAssessmentRoutes = require("./routes/courses/moduleAssessmentRoutes");
 const instituteHolidayCalendarRoutes = require("./routes/instituteHolidayCalendarRoutes");
 const degreeAndDepartmentRoutes = require("./routes/dynamicContent/degreeAndDepartmentRoutes");
 const attendanceRoutes = require("./routes/courses/attendanceRoutes");
@@ -318,6 +320,7 @@ app.use('/', retestRoutes);
 app.use("/api/chat", chatHistoryRoutes);
 app.use("/api/extract-doc", documentExtractionRoutes)
 app.use('/', pptConversionRoutes);
+app.use('/', slideExerciseRoutes);
 app.use("/api/video", videoTranscriptionRoutes);
 app.use('/', progressRoutes);
 app.use('/', activityLogRoutes);
@@ -325,6 +328,7 @@ app.use('/you-do', testYourSkillsRoutes);
 app.use('/', feedbackRoutes);
 app.use('/', peopleChatRoutes);
 app.use("/", programCalendarRoutes);
+app.use("/", moduleAssessmentRoutes);
 app.use("/", instituteHolidayCalendarRoutes);
 app.use("/", degreeAndDepartmentRoutes);
 app.use("/", attendanceRoutes);

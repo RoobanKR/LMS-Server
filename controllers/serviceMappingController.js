@@ -1430,7 +1430,7 @@ const uniq = (arr) => Array.from(new Set(arr.filter(Boolean)));
 // Step 3 (Resources) of the wizard. Mirrors a course's own `resourcesType`
 // shape so the default can be copied onto a new course verbatim. Keys are
 // whitelisted — anything else sent is dropped rather than saved.
-const FILE_RESOURCE_KEYS = ["video", "ppt", "pdf", "image", "zip"];
+const FILE_RESOURCE_KEYS = ["video", "ppt", "pdf", "word", "image", "zip"];
 const SIMPLE_RESOURCE_KEYS = ["url", "aiChat", "aiSummary", "notes", "ai", "autoQuestionGenerate"];
 
 const normalizeResourceConfig = (cfg) => {

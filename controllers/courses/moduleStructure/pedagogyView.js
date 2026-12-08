@@ -35,7 +35,7 @@ ffmpeg.setFfprobePath(ffprobePath);
 
 // Background slide conversion for office docs — result lands in PptCache keyed
 // by the public URL so the first student view is a cache hit.
-const { convertDocumentToSlides, cleanupConvertedSlides } = require('../pptConversionController');
+const { convertDocumentToSlides, cleanupConvertedSlides, startDocPdfConversion, isDocFile } = require('../pptConversionController');
 const { extractLessonTextFromPdf } = require('../../../utils/lessonTextExtract');
 
 // The name a resource is listed under: the uploaded name as the user gave it
@@ -64,12 +64,14 @@ const {
   resolveViewerBatchId,
 } = require('../../../utils/batchResources');
 const { resolvePedagogyScope } = require('../../../utils/pedagogyScope');
-const { isStudentRequester, isExerciseStudentVisible } = require('../../../utils/approvalWorkflow');
+const { isStudentRequester, isExerciseStudentVisible, isExerciseHiddenFromStudents } = require('../../../utils/approvalWorkflow');
 // Topic-completion aggregator — server is authoritative for the sidebar tick.
 // Called after pedagogy filtering (approval + batch scoping) so its counts
 // match exactly what the client renders.
 const { computeCourseTopicProgress, findStudentAnswers } = require('../../../utils/topicCompletion');
 const { coursePhaseInfo } = require('../../../utils/coursePhases');
+// Tests read out with their node's current skills (Python → Java follows the module).
+const { applySkillsToTree, applySkillsToNodePedagogy, skillsForNode } = require('../../../utils/nodeSkills');
 
 const SLIDE_CONVERTIBLE_MIMES = [
   'application/vnd.ms-powerpoint',
@@ -873,9 +875,14 @@ exports.getAllCoursesData = async (req, res) => {
       `[courses-data] user=${req.user?._id || "anon"} batch=${viewerBatchId || "shared"} course=${courseId}`
     );
 
+    // Assessment card ⋮ "Hide from students": students (and anonymous
+    // callers) never receive a hidden exercise; staff keep it, flagged, so
+    // the trainer's card can say "Hidden" and offer "Show to students".
+    const dropHiddenForCaller = !req.user || await isStudentRequester(req.user);
     const filterExerciseList = (exercises) => {
       if (!Array.isArray(exercises)) return exercises;
       return exercises.filter((ex) => {
+        if (dropHiddenForCaller && isExerciseHiddenFromStudents(ex)) return false;
         const wf = ex?.approvalWorkflow;
         if (!wf || !wf.steps || wf.steps.length === 0) return true;
         if (wf.studentVisible) return true;
@@ -893,7 +900,11 @@ exports.getAllCoursesData = async (req, res) => {
         if (!map) { result[tab] = {}; continue; }
         const entries = map instanceof Map ? Array.from(map.entries()) : Object.entries(map || {});
         const out = {};
-        for (const [sub, arr] of entries) out[sub] = filterExerciseList(arr);
+        for (const [sub, arr] of entries) {
+          // Legacy You_Do shape: one exercise object instead of an array.
+          if (dropHiddenForCaller && arr && !Array.isArray(arr) && typeof arr === 'object' && arr._id && isExerciseHiddenFromStudents(arr)) continue;
+          out[sub] = filterExerciseList(arr);
+        }
         result[tab] = out;
       }
       return result;
@@ -912,6 +923,10 @@ exports.getAllCoursesData = async (req, res) => {
 
     structuredCourse.resourceBatchContext =
       buildResourceBatchContext(course, req.user, requestedBatch);
+
+    // Each test's languages = its node's skills now, not the ones copied onto
+    // it when it was made (utils/nodeSkills.js).
+    applySkillsToTree(structuredCourse.modules);
 
     // Blank hidden testCases before returning the full course tree.
     // Author-like roles see the real inputs; students get blanks.
@@ -1094,14 +1109,14 @@ exports.getCoursesDataForReview = async (req, res) => {
     // 3. Fetch hierarchy nodes with minimal fields. We need the parent IDs
     //    for the nesting step below.
     const modules = await Module1.find({ courses: courseId })
-      .select("_id title pedagogy batchPedagogy courses")
+      .select("_id title pedagogy batchPedagogy courses testConfiguration")
       .lean();
     modules.forEach(stripPedagogy);
 
     const subModules = await SubModule1.find({
       moduleId: { $in: modules.map(m => m._id) }
     })
-      .select("_id title moduleId pedagogy batchPedagogy")
+      .select("_id title moduleId pedagogy batchPedagogy testConfiguration")
       .lean();
     subModules.forEach(stripPedagogy);
 
@@ -1111,14 +1126,14 @@ exports.getCoursesDataForReview = async (req, res) => {
         { subModuleId: { $in: subModules.map(sm => sm._id) } }
       ]
     })
-      .select("_id title moduleId subModuleId pedagogy batchPedagogy")
+      .select("_id title moduleId subModuleId pedagogy batchPedagogy testConfiguration")
       .lean();
     topics.forEach(stripPedagogy);
 
     const subTopics = await SubTopic1.find({
       topicId: { $in: topics.map(t => t._id) }
     })
-      .select("_id title topicId pedagogy batchPedagogy")
+      .select("_id title topicId pedagogy batchPedagogy testConfiguration")
       .lean();
     subTopics.forEach(stripPedagogy);
 
@@ -1164,6 +1179,9 @@ exports.getCoursesDataForReview = async (req, res) => {
         };
       })
     };
+
+    // Languages follow each node's skills now (utils/nodeSkills.js).
+    applySkillsToTree(structuredCourse.modules);
 
     return res.status(200).json({
       success: true,
@@ -1502,6 +1520,10 @@ exports.getNodePedagogy = async (req, res) => {
     // while the row (index + isHidden flag) stays so the UI can still say
     // "Hidden test #3 failed" without leaking what the input was.
     stripHiddenForStudent(node, req.user);
+
+    // The node's tests with its skills now (own, else the nearest parent's),
+    // not the ones copied onto them when they were made (utils/nodeSkills.js).
+    applySkillsToNodePedagogy(node, await skillsForNode(type, id));
 
     return res.status(200).json({
       success: true,
@@ -2042,9 +2064,10 @@ exports.studentDashboardAnalyticsOptimized = async (req, res) => {
           const v = section[key];
           if (Array.isArray(v)) {
             section[key] = v.filter(isExerciseStudentVisible);
-          } else if (v && typeof v === 'object' && v._id && v.approvalWorkflow && !isExerciseStudentVisible(v)) {
+          } else if (v && typeof v === 'object' && v._id && (v.approvalWorkflow || v.hiddenFromStudents) && !isExerciseStudentVisible(v)) {
             // You_Do is Map-of-Mixed — a legacy subcategory can hold a single
-            // exercise object instead of an array.
+            // exercise object instead of an array. Also drops one the trainer
+            // hid from students (card ⋮ Hide).
             delete section[key];
           }
         }
@@ -3782,6 +3805,98 @@ const deleteFromResolutionFolder = async (fileUrl, type, section, name, pathPart
   }
 };
 
+// ── Video renditions in the background ─────────────────────────────────────
+// Encoding every resolution inside the upload request took ~8 minutes for a
+// 54 MB video. nginx cut the request at 60 s, so the trainer saw a failure
+// and uploaded again (two copies of the same video in one folder), and the
+// entity loaded at the start of the request was saved minutes later over
+// anything changed in the meantime. Now the request stores the original as
+// `base` and replies at once; this queue builds the renditions one video at
+// a time and writes them onto that file record by its _id.
+const VIDEO_RESOLUTIONS = ['2160p', '1440p', '1080p', '720p', '480p', '360p', '240p'];
+const RESOLUTION_ORDER = { '2160p': 7, '1440p': 6, '1080p': 5, '720p': 4, '480p': 3, '360p': 2, '240p': 1, 'base': 0 };
+const sortResolutions = (list) => [...list].sort((a, b) => (RESOLUTION_ORDER[b] || 0) - (RESOLUTION_ORDER[a] || 0));
+
+/** Store the uploaded video as it is under resolutions/base; returns its URL. */
+const uploadVideoOriginal = async (file, type, section, name, pathParts) => {
+  const storageFolderPath = pathParts.length > 0 ? pathParts.join('/') : "root";
+  const storagePath = `courses/${type}s/${section}/${name}/${storageFolderPath}/resolutions/base/${Date.now()}_${file.name}`;
+  const { error } = await storage.from("smartlms").upload(storagePath, file.data, { contentType: file.mimetype || 'video/mp4' });
+  if (error) throw new Error(`Failed to store video: ${error.message}`);
+  return publicUrlFor(storagePath);
+};
+
+const videoJobs = [];
+let videoJobRunning = false;
+
+const queueVideoRenditions = (job) => {
+  videoJobs.push(job);
+  console.log(`🎬 Queued renditions for ${job.fileName} (${videoJobs.length} waiting)`);
+  runVideoJobs();
+};
+
+const runVideoJobs = async () => {
+  if (videoJobRunning) return;
+  videoJobRunning = true;
+  try {
+    while (videoJobs.length) {
+      const job = videoJobs.shift();
+      try {
+        await buildVideoRenditions(job);
+      } catch (err) {
+        console.error(`❌ Background renditions failed for ${job.fileName} (the original stays playable):`, err.message);
+      }
+    }
+  } finally {
+    videoJobRunning = false;
+  }
+};
+
+const buildVideoRenditions = async (job) => {
+  const { buffer, fileName, type, entityId, pedagogyPath, batchId, section, name, storageSection, pathParts, fileId, originalUrl } = job;
+  const processed = await VideoProcessor.processVideo(buffer, fileName, VIDEO_RESOLUTIONS);
+
+  const urls = new Map();
+  for (const [resolution, out] of Object.entries(processed)) {
+    if (!out || !out.buffer) continue;
+    try {
+      urls.set(resolution, await uploadToResolutionFolder(out.buffer, out.fileName, resolution, type, storageSection, name, pathParts));
+    } catch (err) {
+      console.error(`❌ Upload error for ${resolution}:`, err.message);
+    }
+  }
+  if (!urls.size) return; // nothing built: the original keeps serving as base
+
+  const dropBuilt = async () => {
+    for (const url of urls.values()) await deleteFromResolutionFolder(url, type, storageSection, name, pathParts);
+  };
+
+  // Write onto a fresh copy of the entity, never the one the request loaded.
+  const entity = await modelMap[type].model.findById(entityId);
+  const root = !entity ? null : pedagogyPath === "pedagogy" ? entity.pedagogy : entity.batchPedagogy?.get?.(batchId);
+  const element = root?.[section]?.get?.(name);
+  const hit = element ? findFileById(element, String(fileId)) : null;
+  const current = hit?.file?.fileUrl;
+  const currentBase = current instanceof Map ? current.get('base') : current?.base;
+  if (!hit || currentBase !== originalUrl) {
+    // Deleted or replaced while encoding: these renditions belong to nothing.
+    console.log(`🗑️ ${fileName} changed while encoding; dropping its renditions`);
+    await dropBuilt();
+    return;
+  }
+
+  if (!urls.has('base')) urls.set('base', originalUrl);
+  hit.file.fileUrl = urls;
+  hit.file.availableResolutions = sortResolutions([...urls.keys()]);
+  entity.markModified(`${pedagogyPath}.${section}.${name}.files`);
+  entity.markModified(`${pedagogyPath}.${section}.${name}.folders`);
+  await entity.save();
+
+  // The web-optimised base replaces the raw upload.
+  if (urls.get('base') !== originalUrl) await deleteFromResolutionFolder(originalUrl, type, storageSection, name, pathParts);
+  console.log(`✅ ${fileName}: renditions ready (${hit.file.availableResolutions.join(', ')})`);
+};
+
 // Debug Folder Structure
 const debugFolderStructure = (folders, depth = 0) => {
   const indent = '  '.repeat(depth);
@@ -4024,17 +4139,12 @@ if (isUpdate === 'true' && updateFileId) {
     console.log(`🔄 Updating file content: ${fileToUpdate.name}`);
 
     const isVideo = fileToUpdate.mimetype && fileToUpdate.mimetype.startsWith('video/');
+    let videoJobAfterSave = null;
 
     try {
       if (isVideo) {
-        const targetResolutions = ['2160p', '1440p', '1080p', '720p', '480p', '360p', '240p'];
-
-        const processedVersions = await VideoProcessor.processVideo(
-          fileToUpdate.data,
-          fileToUpdate.name,
-          targetResolutions
-        );
-
+        // Same as a new upload: store the original now, build the
+        // resolutions in the background (queued after the save below).
         // Delete old files
         if (file.fileUrl instanceof Map) {
           for (const [resolution, oldFileUrl] of file.fileUrl) {
@@ -4046,44 +4156,20 @@ if (isUpdate === 'true' && updateFileId) {
           }
         }
 
-        const fileUrlMap = new Map();
-        const availableResolutions = [];
-
-        for (const [resolution, processedFile] of Object.entries(processedVersions)) {
-          if (processedFile && processedFile.buffer) {
-            try {
-              const uploadPath = parsedFolderPath.length > 0 ? parsedFolderPath : fileFolderPath;
-              const fileUrl = await uploadToResolutionFolder(
-                processedFile.buffer,
-                processedFile.fileName,
-                resolution,
-                type,
-                storageSection,
-                name,
-                uploadPath
-              );
-
-              fileUrlMap.set(resolution, fileUrl);
-              availableResolutions.push(resolution);
-            } catch (uploadError) {
-              console.error(`Failed to upload ${resolution}:`, uploadError.message);
-            }
-          }
-        }
+        const uploadPath = parsedFolderPath.length > 0 ? parsedFolderPath : fileFolderPath;
+        const originalUrl = await uploadVideoOriginal(fileToUpdate, type, storageSection, name, uploadPath);
+        videoJobAfterSave = { buffer: fileToUpdate.data, fileName: fileToUpdate.name, fileId: file._id, originalUrl, pathParts: uploadPath };
 
         const updatedFile = {
           _id: file._id,
           fileName: fileToUpdate.name,
           fileType: fileToUpdate.mimetype,
-          fileUrl: fileUrlMap,
+          fileUrl: new Map([['base', originalUrl]]),
           size: fileToUpdate.size.toString(),
           uploadedAt: new Date(),
           updatedAt: new Date(),
           isVideo: true,
-          availableResolutions: availableResolutions.sort((a, b) => {
-            const order = { '2160p': 7, '1440p': 6, '1080p': 5, '720p': 4, '480p': 3, '360p': 2, '240p': 1, 'base': 0 };
-            return (order[b] || 0) - (order[a] || 0);
-          }),
+          availableResolutions: ['base'],
           fileDescription: fileDescriptionValue,
           tags: parsedTags.length > 0 ? parsedTags : (file.tags || []),
           fileSettings: {
@@ -4138,9 +4224,13 @@ if (isUpdate === 'true' && updateFileId) {
         const fileUrlMap = new Map();
         fileUrlMap.set('base', fileUrl);
 
-        // Fire-and-forget: pre-convert the replacement file to slide images in
-        // the background. Never delays or fails the update response.
-        if (SLIDE_CONVERTIBLE_MIMES.includes(fileToUpdate.mimetype)) {
+        // Fire-and-forget: a Word file is made into its PDF (what the Word
+        // viewer draws), a deck into slide images — in the background. Never
+        // delays or fails the update response.
+        if (isDocFile(fileToUpdate.mimetype, correctUpdExt)) {
+          startDocPdfConversion(fileUrl, { buffer: fileToUpdate.data, ext: correctUpdExt })
+            .catch(err => console.warn('Background document PDF failed:', err.message));
+        } else if (SLIDE_CONVERTIBLE_MIMES.includes(fileToUpdate.mimetype)) {
           convertDocumentToSlides({
             buffer: fileToUpdate.data,
             ext: correctUpdExt.replace(/^\./, ''),
@@ -4206,6 +4296,7 @@ if (isUpdate === 'true' && updateFileId) {
       entity.updatedAt = new Date();
 
       const savedEntity = await entity.save();
+      if (videoJobAfterSave) queueVideoRenditions({ ...videoJobAfterSave, type, entityId: entity._id, pedagogyPath, batchId: scopeBatchId, section, name, storageSection });
 
       console.log('✅ File content and metadata updated successfully:', updateFileId);
 
@@ -4588,103 +4679,39 @@ if (action === 'updateFolder' && folderName) {
         targetFolder.files = [];
       }
 
+      const videoJobsAfterSave = [];
       for (let file of files) {
         const isVideo = file.mimetype && file.mimetype.startsWith('video/');
 
         if (isVideo) {
-          console.log(`🎬 Processing video: ${file.name} (${file.size} bytes)`);
-
-          try {
-            const targetResolutions = ['2160p', '1440p', '1080p', '720p', '480p', '360p', '240p'];
-
-            const processedVersions = await VideoProcessor.processVideo(
-              file.data,
-              file.name,
-              targetResolutions
-            );
-
-            const fileUrlMap = new Map();
-            const availableResolutions = [];
-
-            for (const [resolution, processedFile] of Object.entries(processedVersions)) {
-              if (processedFile && processedFile.buffer) {
-                try {
-                  // ── FIX 1: use uploadToResolutionFolder helper ──────────────
-                  const fileUrl = await uploadToResolutionFolder(
-                    processedFile.buffer,
-                    processedFile.fileName,
-                    resolution,
-                    type,
-                    storageSection,
-                    name,
-                    pathParts
-                  );
-                  fileUrlMap.set(resolution, fileUrl);
-                  availableResolutions.push(resolution);
-                  console.log(`✅ Uploaded ${resolution}: ${fileUrl}`);
-                } catch (uploadErr) {
-                  console.error(`❌ Upload error for ${resolution}:`, uploadErr.message);
-                }
-              }
-            }
-
-            // ── FIX 2: use uploadOriginalVideo fallback ─────────────────────
-            if (fileUrlMap.size === 0) {
-              console.warn('⚠️ No processed versions succeeded, falling back to original');
-              try {
-                await uploadOriginalVideo(
-                  file,
-                  type,
-                  storageSection,
-                  name,
-                  pathParts,
-                  targetFolder,
-                  false,
-                  null,
-                  pedagogyElement
-                );
-                console.log('✅ Fallback original video uploaded');
-                continue; // uploadOriginalVideo already pushed to targetFolder.files
-              } catch (fallbackErr) {
-                console.error('❌ Fallback upload also failed:', fallbackErr.message);
-                throw fallbackErr;
-              }
-            }
-
-            const newFile = {
-              _id: new mongoose.Types.ObjectId(),
-              fileName: file.name,
-              fileType: file.mimetype,
-              fileUrl: fileUrlMap,
-              size: file.size.toString(),
-              uploadedAt: new Date(),
-              isVideo: true,
-                isReference: selectedFileType === "reference" ? true : false,
-
-              // ── FIX 3: sort resolutions best-first ─────────────────────────
-              availableResolutions: availableResolutions.sort((a, b) => {
-                const order = { '2160p': 7, '1440p': 6, '1080p': 5, '720p': 4, '480p': 3, '360p': 2, '240p': 1, 'base': 0 };
-                return (order[b] || 0) - (order[a] || 0);
-              }),
-              fileDescription: fileDescription || "",
-              tags: parsedTags,
-              groupId: groupId || "",
-              groupName: groupName || "",
-              parentGroupId: parentGroupId || "",
-              fileSettings: {
-                showToStudents: showToStudentsValue,
-                allowDownload: allowDownloadValue,
-                lastModified: new Date(),
-              },
-            };
-
-            targetFolder.files.push(newFile);
-            console.log(`✅ Video saved with ${availableResolutions.length} resolution(s):`, availableResolutions);
-
-          } catch (videoErr) {
-            console.error('❌ Video processing failed entirely:', videoErr.message);
-            throw videoErr;
-          }
+          // Store the original and reply now; the resolutions are built in
+          // the background (see queueVideoRenditions) and added to this
+          // record by _id when ready.
+          console.log(`🎬 Storing video: ${file.name} (${file.size} bytes); renditions follow in the background`);
+          const originalUrl = await uploadVideoOriginal(file, type, storageSection, name, pathParts);
+          const newFile = {
+            _id: new mongoose.Types.ObjectId(),
+            fileName: file.name,
+            fileType: file.mimetype,
+            fileUrl: new Map([['base', originalUrl]]),
+            size: file.size.toString(),
+            uploadedAt: new Date(),
+            isVideo: true,
+            isReference: selectedFileType === "reference" ? true : false,
+            availableResolutions: ['base'],
+            fileDescription: fileDescription || "",
+            tags: parsedTags,
+            groupId: groupId || "",
+            groupName: groupName || "",
+            parentGroupId: parentGroupId || "",
+            fileSettings: {
+              showToStudents: showToStudentsValue,
+              allowDownload: allowDownloadValue,
+              lastModified: new Date(),
+            },
+          };
+          targetFolder.files.push(newFile);
+          videoJobsAfterSave.push({ buffer: file.data, fileName: file.name, fileId: newFile._id, originalUrl, pathParts });
 
         } else {
           // Non-video upload
@@ -4734,10 +4761,13 @@ if (action === 'updateFolder' && folderName) {
           const fileUrlMap = new Map();
           fileUrlMap.set('base', fileUrl);
 
-          // Fire-and-forget: pre-convert office docs to slide images in the
-          // background so the first student view is a cache hit. Never delays
-          // or fails the upload response.
-          if (SLIDE_CONVERTIBLE_MIMES.includes(file.mimetype)) {
+          // Fire-and-forget, so the first view is ready: a Word file is made
+          // into its PDF (what the Word viewer draws), a deck into slide
+          // images. Never delays or fails the upload response.
+          if (isDocFile(file.mimetype, correctExt)) {
+            startDocPdfConversion(fileUrl, { buffer: file.data, ext: correctExt })
+              .catch(err => console.warn('Background document PDF failed:', err.message));
+          } else if (SLIDE_CONVERTIBLE_MIMES.includes(file.mimetype)) {
             convertDocumentToSlides({
               buffer: file.data,
               ext: correctExt.replace(/^\./, ''),
@@ -4789,6 +4819,9 @@ if (action === 'updateFolder' && folderName) {
       entity.updatedAt = new Date();
 
       const savedEntity = await entity.save();
+
+      // Renditions are built after the record exists; the reply does not wait.
+      videoJobsAfterSave.forEach(j => queueVideoRenditions({ ...j, type, entityId: entity._id, pedagogyPath, batchId: scopeBatchId, section, name, storageSection }));
 
       // Read back through the SAME container the write went to. Reaching for
       // `savedEntity.pedagogy` unconditionally would throw on a batch-wise
@@ -4979,6 +5012,13 @@ exports.updateFileSettings = async (req, res) => {
       folderPath = ''
     } = req.body;
 
+    // Multipart sends "true" / "false" strings. A typed file casts them, but a
+    // batch container (Mixed) or a nested subfolder keeps the string, and the
+    // student page only hides a file whose showToStudents is a real `false`.
+    const asBool = (v) => (v === undefined ? undefined : v === true || v === "true");
+    const showFlag = asBool(showToStudents);
+    const downloadFlag = asBool(allowDownload);
+
     if (!modelMap[type]) {
       return res.status(400).json({ message: [{ key: "error", value: "Invalid entity type" }] });
     }
@@ -5058,8 +5098,8 @@ exports.updateFileSettings = async (req, res) => {
       }
 
       pedagogyElement.files[rootFileIndex].fileSettings = {
-        showToStudents: showToStudents !== undefined ? showToStudents : (pedagogyElement.files[rootFileIndex].fileSettings?.showToStudents),
-        allowDownload: allowDownload !== undefined ? allowDownload : (pedagogyElement.files[rootFileIndex].fileSettings?.allowDownload),
+        showToStudents: showFlag !== undefined ? showFlag : (pedagogyElement.files[rootFileIndex].fileSettings?.showToStudents),
+        allowDownload: downloadFlag !== undefined ? downloadFlag : (pedagogyElement.files[rootFileIndex].fileSettings?.allowDownload),
         lastModified: new Date()
       };
     } else {
@@ -5069,8 +5109,8 @@ exports.updateFileSettings = async (req, res) => {
       }
 
       targetFolder.files[fileIndex].fileSettings = {
-        showToStudents: showToStudents !== undefined ? showToStudents : (targetFolder.files[fileIndex].fileSettings?.showToStudents ?? true),
-        allowDownload: allowDownload !== undefined ? allowDownload : (targetFolder.files[fileIndex].fileSettings?.allowDownload ?? true),
+        showToStudents: showFlag !== undefined ? showFlag : (targetFolder.files[fileIndex].fileSettings?.showToStudents ?? true),
+        allowDownload: downloadFlag !== undefined ? downloadFlag : (targetFolder.files[fileIndex].fileSettings?.allowDownload ?? true),
         lastModified: new Date()
       };
     }
@@ -5088,6 +5128,102 @@ exports.updateFileSettings = async (req, res) => {
   } catch (err) {
     console.error("Update file settings error:", err);
     res.status(500).json({ message: [{ key: "error", value: "Internal server error" }] });
+  }
+};
+
+// ─── Hide / Show a resource to students ───────────────────────────────────────
+// PUT /uploadResourses/:type/:id/visibility
+// Body: { tabType, subcategory, itemId, show }
+//
+// The Resources page menu's "Hide from students" / "Show to students". The
+// item may be a file, a page or a folder anywhere in the subcategory (its root,
+// a folder, a nested subfolder), so it is found by its id rather than by a
+// folder path. Stored as `fileSettings.showToStudents`, the field the student
+// course page already reads for files; pages and folders use the same field,
+// and a hidden folder hides everything inside it. Writes go to the container
+// the trainer is looking at (shared or this batch's), like every other
+// Resources-page write.
+const visibilityIdOf = (x) => {
+  const raw = x && (x._id ?? x.id);
+  if (raw && typeof raw === "object" && raw.$oid) return String(raw.$oid);
+  return raw ? String(raw) : "";
+};
+
+const findResourceById = (node, itemId) => {
+  if (!node || typeof node !== "object") return null;
+  for (const f of Array.isArray(node.files) ? node.files : []) {
+    if (visibilityIdOf(f) === itemId) return { item: f, kind: "file" };
+  }
+  for (const p of Array.isArray(node.pages) ? node.pages : []) {
+    if (visibilityIdOf(p) === itemId) return { item: p, kind: "page" };
+  }
+  const children = [
+    ...(Array.isArray(node.folders) ? node.folders : []),
+    ...(Array.isArray(node.subfolders) ? node.subfolders : []),
+  ];
+  for (const folder of children) {
+    if (visibilityIdOf(folder) === itemId) return { item: folder, kind: "folder" };
+    const inner = findResourceById(folder, itemId);
+    if (inner) return inner;
+  }
+  return null;
+};
+
+exports.setResourceVisibility = async (req, res) => {
+  try {
+    const { type, id } = req.params;
+    const { tabType, subcategory } = req.body || {};
+    const itemId = String(req.body?.itemId || "").trim();
+    const rawShow = req.body?.show;
+
+    if (!modelMap[type]) {
+      return res.status(400).json({ message: [{ key: "error", value: "Invalid entity type" }] });
+    }
+    if (
+      !["I_Do", "We_Do", "You_Do"].includes(tabType) || !subcategory || !itemId ||
+      ![true, false, "true", "false"].includes(rawShow)
+    ) {
+      return res.status(400).json({ message: [{ key: "error", value: "tabType, subcategory, itemId and show are required" }] });
+    }
+    const show = rawShow === true || rawShow === "true";
+
+    const entity = await modelMap[type].model.findById(id);
+    if (!entity) {
+      return res.status(404).json({ message: [{ key: "error", value: `${type} not found` }] });
+    }
+
+    const { container, basePath } = await resolvePedagogyScope(entity, tabType, req);
+    const section = container?.[tabType];
+    const isMap = !!section && typeof section.get === "function" && typeof section.keys === "function";
+    const keys = !section ? [] : isMap ? Array.from(section.keys()) : Object.keys(section);
+    // The page sends the key it shows ("learning_resources"); match the
+    // stored one exactly first, then loosely.
+    const norm = (k) => String(k || "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+    const key = keys.includes(subcategory) ? subcategory : keys.find((k) => norm(k) === norm(subcategory));
+    const element = key === undefined ? null : isMap ? section.get(key) : section[key];
+
+    const hit = findResourceById(element, itemId);
+    if (!hit) {
+      return res.status(404).json({ message: [{ key: "error", value: "Resource not found" }] });
+    }
+
+    const prev = hit.item.fileSettings || {};
+    const next = { showToStudents: show, lastModified: new Date() };
+    if (prev.allowDownload !== undefined) next.allowDownload = prev.allowDownload;
+    hit.item.fileSettings = next;
+
+    entity.markModified(`${basePath}.${tabType}.${key}`);
+    entity.updatedBy = req.user?.email || entity.updatedBy;
+    entity.updatedAt = new Date();
+    await entity.save();
+
+    return res.status(200).json({
+      message: [{ key: "success", value: show ? "Shown to students" : "Hidden from students" }],
+      data: { itemId, kind: hit.kind, showToStudents: show },
+    });
+  } catch (err) {
+    console.error("Set resource visibility error:", err);
+    return res.status(500).json({ message: [{ key: "error", value: "Internal server error" }] });
   }
 };
 

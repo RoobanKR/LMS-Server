@@ -54,10 +54,19 @@ exports.createTopic = async (req, res) => {
 };
  
 // Get All Topics
+//
+// The list leaves out each topic's stored content (`pedagogy` and its per-batch
+// copy `batchPedagogy`). Its callers — Course Structure and Program Calendar —
+// only use a topic's title, parent ids, order and description. With the content
+// the list was 3.45 MB and took ~40 s, past the browser's 10 s limit, so those
+// pages got no topics at all ("-" rows, "No calendar generated yet"); without it
+// it is ~0.2 MB. Content still loads through the course-content endpoints, and a
+// topic moved on Course Structure now saves only the fields it changes, instead
+// of writing back the page's copy of its content.
 exports.getAllTopics = async (req, res) => {
   try {
-    const topics = await Topic.find({ institution: req.user.institution })
- 
+    const topics = await Topic.find({ institution: req.user.institution }).select("-pedagogy -batchPedagogy");
+
     return res.status(200).json({
       message: [{ key: 'success', value: 'Topics retrieved successfully' }],
       topics

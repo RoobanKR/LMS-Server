@@ -164,6 +164,10 @@ const fileResourceSchema = new mongoose.Schema({
   // PPT only — how the deck is shown: "default" (slide images), "libreoffice"
   // (SVG slideshow with animations) or "office" (Microsoft Office Online viewer).
   viewer: { type: String, enum: ["default", "libreoffice", "office"], default: "default" },
+  // PPT / PDF — the trainer's right-click on a slide / page: MCQ (on unless
+  // turned off) and Exercise (programming questions; off unless turned on)
+  mcq: { type: Boolean, default: true },
+  exercise: { type: Boolean, default: false },
   allowedFormats: [{ type: String }]
 }, { _id: false });
  
@@ -176,6 +180,9 @@ const resourceConfigSchema = new mongoose.Schema({
   video: fileResourceSchema,
   ppt: fileResourceSchema,
   pdf: fileResourceSchema,
+  // Word documents (.doc / .docx / .odt / .rtf) — shown as a PDF made once on
+  // the server (pptConversionController.js convertDocToPdf).
+  word: fileResourceSchema,
   image: fileResourceSchema,
   zip: fileResourceSchema,
   url: { enabled: { type: Boolean, default: false } },

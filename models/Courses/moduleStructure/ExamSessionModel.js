@@ -36,12 +36,20 @@ const examSessionSchema = new mongoose.Schema(
     // uses `totalDurationSeconds` + `lastSubmittedAt` instead. Read paths
     // fall back to this only for legacy rows without totalDurationSeconds.
     serverExpiresAt:      { type: Date, default: null },
-    // ── Resume permission gate (Recovery & Resume — new workflow) ─────────
-    // Whenever the student exits (crash, close, submit-test), the attempt
-    // enters `awaiting_approval` on their next reopen. The trainer approves
-    // from the Live Dashboard, flipping it to `approved_for_resume`, and the
-    // student sees a Resume button. `active` = fresh session with no prior
-    // exit. `rejected` = trainer denied a resume request.
+    // ── Clock: time used while the test is open (utils/attemptClock.js) ───
+    // Closing the test and reopening it resumes with the time it had left.
+    // usedSeconds = earlier stretches; activeSince = the open stretch's start;
+    // lastBeatAt = the page's last heartbeat. No default on usedSeconds: rows
+    // without it predate this clock and keep the freeze-at-last-answer rule.
+    usedSeconds:          { type: Number },
+    activeSince:          { type: Date, default: null },
+    lastBeatAt:           { type: Date, default: null },
+    // ── Resume permission gate ─────────────────────────────────────────────
+    // Closing and reopening the test resumes it straight away (2026-12-06);
+    // leaving no longer arms the gate. `rejected` (a trainer's Reject on the
+    // Live Dashboard) still keeps the student out until approved, and
+    // `approved_for_resume` is consumed by the next start. `awaiting_approval`
+    // rows armed before then resume on their next start.
     resumeState: {
       type: String,
       enum: ["active", "awaiting_approval", "approved_for_resume", "rejected"],

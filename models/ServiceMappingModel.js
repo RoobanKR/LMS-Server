@@ -150,6 +150,7 @@ const mappingResourceConfigSchema = new mongoose.Schema(
     video: mappingFileResourceSchema,
     ppt: mappingFileResourceSchema,
     pdf: mappingFileResourceSchema,
+    word: mappingFileResourceSchema,
     image: mappingFileResourceSchema,
     zip: mappingFileResourceSchema,
     url: { enabled: { type: Boolean, default: false } },

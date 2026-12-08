@@ -962,6 +962,14 @@ const fileMcqQuestionSchema = new mongoose.Schema(
 );
 
 // ─── FILE SCHEMA ──────────────────────────────────────────────────────────────
+// Hide / Show to students on a page or a folder. Files carry the same
+// `fileSettings.showToStudents` on fileSchema; the student course page skips
+// any item whose showToStudents is false (set from the Resources page menu).
+const visibilitySettings = () => ({
+  showToStudents: { type: Boolean, default: true },
+  lastModified: { type: Date },
+});
+
 const fileSchema = new mongoose.Schema(
   {
     fileName: String,
@@ -1006,6 +1014,7 @@ const pageDocSchema = new mongoose.Schema(
     // be rendered inside its group row alongside the rest of the group.
     groupId: { type: String, default: null },
     groupName: { type: String, default: null },
+    fileSettings: visibilitySettings(),
     createdBy: { type: String },
     updatedBy: { type: String },
   },
@@ -1022,6 +1031,7 @@ const folderSchema = new mongoose.Schema(
     parentGroupId: { type: String, default: null },
     groupName: { type: String, default: null },
     groupDescription: { type: String, default: null },
+    fileSettings: visibilitySettings(),
     uploadedAt: { type: Date, default: Date.now },
     createdAt: { type: Date, default: Date.now },
     updatedAt: { type: Date, default: Date.now },
@@ -1040,6 +1050,7 @@ const folderSchema = new mongoose.Schema(
         // set; a page created inside such a folder inherits the same group.
         groupId: { type: String, default: null },
         groupName: { type: String, default: null },
+        fileSettings: visibilitySettings(),
         createdBy: { type: String },
         updatedBy: { type: String },
       },
@@ -1069,6 +1080,7 @@ const pedagogyElementSchema = new mongoose.Schema(
         // group's "Add" action so the UI can render it inside that group.
         groupId: { type: String, default: null },
         groupName: { type: String, default: null },
+        fileSettings: visibilitySettings(),
         createdBy: { type: String },
         updatedBy: { type: String },
       },

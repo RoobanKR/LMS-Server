@@ -7,36 +7,27 @@ const os = require('os')
 const crypto = require('crypto')
 const { pathToFileURL } = require('url')
 const PptCache = require('../../models/Courses/PptCacheModel')
-const { storage, publicUrlFor, storagePathFromUrl, readStoredFile, diskPathFor } = require('../../utils/storage')
-const AdmZip = require('adm-zip')
+const { storage, publicUrlFor, storagePathFromUrl, readStoredFile, diskPathFor, isManagedUrl, isLocalStorageUrl } = require('../../utils/storage')
 
-// PowerPoint (and Word, Excel) keeps a PNG copy beside every SVG picture.
-// LibreOffice draws SVG pictures very slowly: decks carrying 11–26 MB of them
-// (the KIOT Placement decks) never finished within the time limits below,
-// neither as slide images nor as a slideshow. Pointed at the PNG copies it
-// takes 30–50 s and the slides look the same (Kalvi does the same:
-// server/src/modules/lms/preview.ts pngPictures). So LibreOffice gets a copy
-// of the file whose SVG pictures point at their PNG copies — the stored file
-// is untouched. A file that isn't a zip (an old .ppt) or has no SVG goes as it is.
-const SVG_PICTURE = '96DAC541-7B7A-43D3-8B79-37D633B846F1'
-const SVG_EXT = new RegExp(`<a:ext uri="\\{${SVG_PICTURE}\\}">[\\s\\S]*?</a:ext>`, 'g')
-function pngPictures(buffer, ext) {
-  if (!['pptx', 'ppsx', 'docx', 'xlsx'].includes(String(ext || '').toLowerCase())) return buffer
-  try {
-    const zip = new AdmZip(buffer)
-    let changed = false
-    for (const entry of zip.getEntries()) {
-      if (!entry.entryName.endsWith('.xml')) continue
-      const xml = entry.getData().toString('utf8')
-      if (!xml.includes(SVG_PICTURE)) continue
-      zip.updateFile(entry.entryName, Buffer.from(xml.replace(SVG_EXT, ''), 'utf8'))
-      changed = true
-    }
-    return changed ? zip.toBuffer() : buffer
-  } catch {
-    return buffer
-  }
-}
+// LibreOffice never gets the stored file itself but a copy prepared so that
+// what it draws looks like PowerPoint / Word (utils/pptxForLibreOffice.js —
+// generic, for every deck): SVG pictures point at their PNG copies (LibreOffice
+// draws SVG very slowly; the KIOT Placement decks never finished), layout and
+// master placeholders are not drawn as empty boxes, footers and slide numbers
+// sit where PowerPoint puts them. A file that isn't a zip (an old .ppt) goes as
+// it is. The slideshow LibreOffice writes is repaired afterwards so that every
+// picture shows and no layout prompt text does (fixSlideshowSvg).
+const { prepareFile, fixSlideshowSvg } = require('../../utils/pptxForLibreOffice')
+
+// Slide images are made again when this changes (PptCache.renderVersion).
+// 2 = made from the prepared copy above.
+const SLIDES_VERSION = 2
+// A deck whose old slide images are being made again is answered with the old
+// ones if the new ones take longer than this (the next opening gets the new ones).
+const SLIDES_STALE_WAIT_MS = 40000
+// Old slide images are deleted this long after their replacement exists, so a
+// viewer already showing them keeps working.
+const OLD_SLIDES_GRACE_MS = 6 * 60 * 60 * 1000
 
 const execFileAsync = promisify(execFile)
 
@@ -96,7 +87,7 @@ async function performConversion({ buffer, ext, cacheKey }) {
     await fs.ensureDir(tempDir)
 
     const inputPath = path.join(tempDir, `presentation.${ext}`)
-    await fs.writeFile(inputPath, pngPictures(buffer, ext))
+    await prepareFile(buffer, ext, inputPath)
 
     // 2. Document → PDF via LibreOffice (works for pptx, docx, doc, ppt, odp, odt, etc.)
     console.log('📄 Converting to PDF via LibreOffice...')
@@ -156,13 +147,19 @@ async function performConversion({ buffer, ext, cacheKey }) {
     const slideImages = uploads
     console.log(`✅ ${slideImages.length} slides ready`)
 
-    // Persist to DB cache so future requests skip conversion entirely
+    // Persist to DB cache so future requests skip conversion entirely. Slide
+    // images this replaces (made before) are deleted after a grace period.
     if (cacheKey) {
       PptCache.findOneAndUpdate(
         { pptUrl: cacheKey },
-        { pptUrl: cacheKey, slideImages, totalSlides: slideImages.length },
-        { upsert: true, new: true }
-      ).catch(err => console.warn('Cache save failed:', err.message))
+        { pptUrl: cacheKey, slideImages, totalSlides: slideImages.length, renderVersion: SLIDES_VERSION },
+        { upsert: true, new: false }
+      )
+        .then(old => {
+          const replaced = (old && Array.isArray(old.slideImages) ? old.slideImages : []).filter(url => !slideImages.includes(url))
+          if (replaced.length) setTimeout(() => removeSlideImages(replaced).catch(() => {}), OLD_SLIDES_GRACE_MS).unref()
+        })
+        .catch(err => console.warn('Cache save failed:', err.message))
     }
 
     return { slideImages, totalSlides: slideImages.length }
@@ -180,8 +177,10 @@ async function performConversion({ buffer, ext, cacheKey }) {
 // runs on the client origin) and reports the slide back, so slide numbers,
 // slide MCQs and progress keep working. Next plays the next click animation,
 // then moves to the next slide once the slide has none left — like a clicker.
-// Bump SHOW_VERSION when this script changes so cached shows are rebuilt.
-const SHOW_VERSION = 1
+// Bump SHOW_VERSION when this script or the prepared copy changes, so cached
+// shows are made again. 2 = made from the prepared copy, with the pictures
+// LibreOffice left out put back (pptxForLibreOffice).
+const SHOW_VERSION = 2
 const SHOW_CONTROLLER = `<script type="text/ecmascript"><![CDATA[
 (function () {
   function state() {
@@ -239,9 +238,17 @@ const showError = (reason, detail) =>
 
 // One stored show per deck URL — the path is derived from it, so a cache
 // check is a file-exists check and needs no DB field.
-function showPathFor(pptUrl) {
-  const hash = crypto.createHash('sha1').update(`${SHOW_VERSION}:${pptUrl}`).digest('hex')
+function showPathFor(pptUrl, version = SHOW_VERSION) {
+  const hash = crypto.createHash('sha1').update(`${version}:${pptUrl}`).digest('hex')
   return `ppt-shows/show_${hash}.svg`
+}
+
+// Shows (and failure markers) of earlier SHOW_VERSIONs, removed once the
+// current show exists or the deck is removed.
+function olderShowPaths(pptUrl) {
+  const paths = []
+  for (let v = 1; v < SHOW_VERSION; v++) paths.push(showPathFor(pptUrl, v), showPathFor(pptUrl, v).replace(/\.svg$/, '.failed.json'))
+  return paths
 }
 
 // A failed deck leaves this marker where its show would be, so reopening it
@@ -265,7 +272,7 @@ async function rememberShowFailure(pptUrl, err) {
 // is only a launcher, and killing just that (as execFile's timeout does)
 // leaves the real LibreOffice running — and using CPU — after the run was
 // given up. Resolves with LibreOffice's console output.
-function runSoffice(args) {
+function runSoffice(args, timeoutMs = SHOW_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     const child = spawn(resolveSoffice(), args, {
       detached: process.platform !== 'win32', // own process group, killed as one
@@ -282,7 +289,7 @@ function runSoffice(args) {
         if (process.platform === 'win32') spawn('taskkill', ['/pid', String(child.pid), '/T', '/F']).on('error', () => {})
         else process.kill(-child.pid, 'SIGKILL')
       } catch {}
-    }, SHOW_TIMEOUT_MS)
+    }, timeoutMs)
     const settle = (fn, value) => {
       if (settled) return
       settled = true
@@ -291,7 +298,7 @@ function runSoffice(args) {
     }
     child.on('error', err => settle(reject, err.code === 'ENOENT' ? new Error(LIBREOFFICE_MISSING) : err))
     child.on('close', () => timedOut
-      ? settle(reject, showError('timeout', `LibreOffice stopped after ${SHOW_TIMEOUT_MS / 1000} s`))
+      ? settle(reject, showError('timeout', `LibreOffice stopped after ${timeoutMs / 1000} s`))
       : settle(resolve, output))
   })
 }
@@ -309,7 +316,7 @@ async function loadDeck(pptUrl) {
     const response = await axios.get(pptUrl, { responseType: 'arraybuffer', timeout: 30000 })
     return Buffer.from(response.data)
   } catch (err) {
-    throw new Error(`The presentation file could not be downloaded${err.response ? ` (HTTP ${err.response.status})` : ''}. Re-upload it and try again.`)
+    throw new Error(`The file could not be downloaded${err.response ? ` (HTTP ${err.response.status})` : ''}. Re-upload it and try again.`)
   }
 }
 
@@ -327,7 +334,7 @@ async function convertDocumentToShow({ buffer, ext, objectPath }) {
   try {
     await fs.ensureDir(tempDir)
     const inputPath = path.join(tempDir, `presentation.${ext}`)
-    await fs.writeFile(inputPath, pngPictures(buffer, ext))
+    await prepareFile(buffer, ext, inputPath)
     // A LibreOffice profile of its own per run: with the shared profile, a
     // LibreOffice that is already running (the upload-time slide-image
     // conversion, or one left behind by a timed-out run) takes the job over
@@ -341,11 +348,21 @@ async function convertDocumentToShow({ buffer, ext, objectPath }) {
     )
     if (!await fs.pathExists(SHOW_PROFILE_TEMPLATE)) await fs.copy(profileDir, SHOW_PROFILE_TEMPLATE).catch(() => {})
 
-    const svg = await fs.readFile(path.join(tempDir, 'presentation.svg'), 'utf8').catch(() => '')
-    const end = svg.lastIndexOf('</svg>')
-    if (end < 0) {
+    let svg = await fs.readFile(path.join(tempDir, 'presentation.svg'), 'utf8').catch(() => '')
+    if (svg.lastIndexOf('</svg>') < 0) {
       throw showError(/source file could not be loaded/i.test(output) ? 'unreadable' : 'failed', output.trim() || 'LibreOffice made no slideshow file')
     }
+    // LibreOffice points a picture's later uses at an id it never wrote, so
+    // they would not show (a logo on every layout after the first one), and
+    // draws layout prompt text ("Subtitle, 20pt") on slides.
+    try {
+      const fix = fixSlideshowSvg(svg)
+      svg = fix.svg
+      if (fix.fixed || fix.left || fix.hidden) console.log(`Slideshow ${objectPath}: ${fix.fixed} missing pictures put back${fix.left ? `, ${fix.left} left as they were` : ''}, ${fix.hidden} layout prompts hidden`)
+    } catch (err) {
+      console.warn(`Slideshow ${objectPath}: pictures left as LibreOffice wrote them — ${err.message}`)
+    }
+    const end = svg.lastIndexOf('</svg>')
     const { error } = await storage.from('smartlms').upload(objectPath, svg.slice(0, end) + SHOW_CONTROLLER + svg.slice(end))
     if (error) throw error
     return { showUrl: publicUrlFor(objectPath) }
@@ -366,7 +383,9 @@ function startShowConversion(pptUrl) {
     const buffer = await loadDeck(pptUrl)
     const m = pptUrl.split('?')[0].match(/\.([a-zA-Z0-9]+)$/)
     try {
-      return await convertDocumentToShow({ buffer, ext: m ? m[1].toLowerCase() : 'pptx', objectPath })
+      const result = await convertDocumentToShow({ buffer, ext: m ? m[1].toLowerCase() : 'pptx', objectPath })
+      storage.from('smartlms').remove(olderShowPaths(pptUrl)).catch(() => {})
+      return result
     } catch (err) {
       if (err.showReason) await rememberShowFailure(pptUrl, err).catch(() => {})
       throw err
@@ -409,15 +428,201 @@ async function convertPptToShow(req, res) {
   }
 }
 
+// ─── Word documents as one PDF (as Kalvi: server/src/modules/lms/preview.ts) ──
+// A Word file (doc / docx / odt / rtf) is made into a PDF once, by LibreOffice,
+// and kept in storage; the viewer draws its pages with pdf.js (word-viewer.tsx).
+// No page images are made, so the first opening waits only for LibreOffice — a
+// few seconds — and the pages stay sharp at any zoom. Uploading a file starts
+// this straight away (pedagogyView.js); a file put in storage another way is
+// done when it is first opened. Bump DOC_PDF_VERSION to have every PDF made again.
+const DOC_PDF_VERSION = 1
+const DOC_EXTS = ['doc', 'docx', 'odt', 'rtf']
+const DOC_MIMES = [
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.oasis.opendocument.text',
+  'application/rtf',
+  'text/rtf',
+]
+const DOC_PDF_TIMEOUT_MS = 180000
+const DOC_PDF_WAIT_MS = 20000
+const DOC_PROFILE_TEMPLATE = path.join(os.tmpdir(), 'lms-libreoffice-pdf-profile')
+const DOC_FAILURE_MESSAGES = {
+  unreadable: 'This file could not be opened as a Word document. Re-upload it, or download it instead.',
+  timeout: 'This document took too long to prepare for viewing. Download it instead, or re-upload a smaller copy.',
+  failed: 'This document could not be prepared for viewing. Download it instead, or re-upload it.',
+}
+
+/** True for a Word document, by MIME type or by the name's extension (".ocx" is a stored ".docx"). */
+function isDocFile(mime, nameOrExt) {
+  const ext = String(nameOrExt || '').split('?')[0].split('.').pop().toLowerCase()
+  return DOC_MIMES.includes(String(mime || '').toLowerCase()) || DOC_EXTS.includes(ext) || ext === 'ocx'
+}
+
+function docPdfPathFor(url) {
+  const hash = crypto.createHash('sha1').update(`${DOC_PDF_VERSION}:${url}`).digest('hex')
+  return `doc-pdfs/doc_${hash}.pdf`
+}
+const docPdfFailurePathFor = (url) => docPdfPathFor(url).replace(/\.pdf$/, '.failed.json')
+
+async function readDocFailure(url) {
+  try { return await fs.readJson(diskPathFor(docPdfFailurePathFor(url))) } catch { return null }
+}
+
+async function rememberDocFailure(url, err) {
+  console.error(`❌ Document PDF failed (${err.showReason}), remembered for ${url}:`, err.detail)
+  await storage.from('smartlms').upload(
+    docPdfFailurePathFor(url),
+    JSON.stringify({ reason: err.showReason, failedAt: new Date().toISOString() })
+  )
+}
+
+// At most two LibreOffice PDF runs at once — a bulk upload queues up instead of
+// starting a LibreOffice per file. Time spent waiting here is not counted
+// against the run's own time limit.
+const DOC_PDF_SLOTS = 2
+let docPdfRunning = 0
+const docPdfWaiting = []
+function inDocPdfSlot(job) {
+  return new Promise((resolve, reject) => {
+    const run = () => {
+      docPdfRunning++
+      Promise.resolve().then(job).then(resolve, reject).finally(() => {
+        docPdfRunning--
+        const next = docPdfWaiting.shift()
+        if (next) next()
+      })
+    }
+    if (docPdfRunning < DOC_PDF_SLOTS) run()
+    else docPdfWaiting.push(run)
+  })
+}
+
+// Word bytes → a PDF in storage (and the glossary word map from its text).
+async function convertDocumentToPdf({ buffer, ext, objectPath, url }) {
+  // .docx / .odt are ZIPs ("PK\3\4"), .doc is an OLE file, .rtf starts "{\rtf".
+  // Anything else (an error page from a dead link, say) would only reach
+  // LibreOffice as "source file could not be loaded".
+  const signature = buffer.subarray(0, 4).toString('hex')
+  const isRtf = buffer.subarray(0, 5).toString('latin1') === '{\\rtf'
+  if (signature !== '504b0304' && signature !== 'd0cf11e0' && !isRtf) {
+    throw showError('unreadable', `${buffer.length} bytes that are not a Word document`)
+  }
+  // LibreOffice goes by the name's extension first, so give it a true one.
+  let inputExt = String(ext || '').replace(/^\./, '').toLowerCase()
+  if (!DOC_EXTS.includes(inputExt)) inputExt = isRtf ? 'rtf' : signature === 'd0cf11e0' ? 'doc' : 'docx'
+
+  const tempDir = path.join(os.tmpdir(), `docpdf_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`)
+  try {
+    await fs.ensureDir(tempDir)
+    const inputPath = path.join(tempDir, `document.${inputExt}`)
+    await prepareFile(buffer, inputExt, inputPath)
+    // A profile of its own per run (copied from a kept template, as the
+    // slideshow does), so two runs — or a LibreOffice left running — never
+    // take each other's job.
+    const profileDir = path.join(tempDir, 'lo-profile')
+    if (await fs.pathExists(DOC_PROFILE_TEMPLATE)) await fs.copy(DOC_PROFILE_TEMPLATE, profileDir).catch(() => {})
+    const output = await runSoffice(
+      [`-env:UserInstallation=${pathToFileURL(profileDir).href}`, '--headless', '--norestore', '--convert-to', 'pdf', '--outdir', tempDir, inputPath],
+      DOC_PDF_TIMEOUT_MS
+    )
+    if (!await fs.pathExists(DOC_PROFILE_TEMPLATE)) await fs.copy(profileDir, DOC_PROFILE_TEMPLATE).catch(() => {})
+
+    const pdf = await fs.readFile(path.join(tempDir, 'document.pdf')).catch(() => null)
+    if (!pdf || pdf.subarray(0, 5).toString('latin1') !== '%PDF-') {
+      throw showError(/source file could not be loaded/i.test(output) ? 'unreadable' : 'failed', output.trim() || 'LibreOffice made no PDF')
+    }
+    const { error } = await storage.from('smartlms').upload(objectPath, pdf, { contentType: 'application/pdf' })
+    if (error) throw error
+
+    // The glossary word map comes from the text, keyed by the file's own URL,
+    // as the slide-image pipeline keys it.
+    const { extractLessonTextFromPdf } = require('../../utils/lessonTextExtract')
+    extractLessonTextFromPdf(pdf, url).catch(err => console.warn('Lesson text extraction failed:', err.message))
+
+    return { pdfUrl: publicUrlFor(objectPath) }
+  } finally {
+    await fs.remove(tempDir).catch(() => {})
+  }
+}
+
+// One run per file at a time; a request for a file already converting joins
+// that run. `known` = the bytes and extension when the caller has them (upload).
+function startDocPdfConversion(url, known = null) {
+  const objectPath = docPdfPathFor(url)
+  const flightKey = `docpdf:${objectPath}`
+  if (inFlightConversions.has(flightKey)) return inFlightConversions.get(flightKey)
+
+  const promise = inDocPdfSlot(async () => {
+    if (await fs.pathExists(diskPathFor(objectPath))) return { pdfUrl: publicUrlFor(objectPath) }
+    const buffer = known && known.buffer ? known.buffer : await loadDeck(url)
+    const ext = (known && known.ext) || String(url).split('?')[0].split('.').pop()
+    try {
+      return await convertDocumentToPdf({ buffer, ext, objectPath, url })
+    } catch (err) {
+      if (err.showReason) await rememberDocFailure(url, err).catch(() => {})
+      throw err
+    }
+  })
+
+  inFlightConversions.set(flightKey, promise)
+  promise.catch(() => {}).finally(() => inFlightConversions.delete(flightKey))
+  return promise
+}
+
+// POST /api/doc/pdf { url }   — url: a Word file stored in this LMS
+//   200 { success: true, pdfUrl }   the PDF is ready (fromCache: made before)
+//   202 { pending: true }           still being made — ask again
+//   422 { failed: true, error }     this file can't be shown (remembered)
+async function convertDocToPdf(req, res) {
+  const url = typeof req.body?.url === 'string' ? req.body.url.trim() : ''
+  if (!url) return res.status(400).json({ success: false, error: 'url is required' })
+  // Only our own stored files: the server never fetches a link it was handed.
+  if (!isLocalStorageUrl(url) && !isManagedUrl(url)) {
+    return res.status(400).json({ success: false, error: 'Only files stored in this LMS can be shown here.' })
+  }
+
+  try {
+    const objectPath = docPdfPathFor(url)
+    if (await fs.pathExists(diskPathFor(objectPath))) {
+      return res.json({ success: true, pdfUrl: publicUrlFor(objectPath), fromCache: true })
+    }
+    const failure = await readDocFailure(url)
+    if (failure) {
+      return res.status(422).json({ success: false, failed: true, error: DOC_FAILURE_MESSAGES[failure.reason] || DOC_FAILURE_MESSAGES.failed })
+    }
+
+    let timer
+    const result = await Promise.race([
+      startDocPdfConversion(url),
+      new Promise(resolve => { timer = setTimeout(resolve, DOC_PDF_WAIT_MS) }),
+    ]).finally(() => clearTimeout(timer))
+    if (!result) return res.status(202).json({ success: false, pending: true })
+    res.json({ success: true, pdfUrl: result.pdfUrl })
+  } catch (err) {
+    if (!err.showReason) console.error('❌ Document PDF error:', err.message)
+    res.status(err.showReason ? 422 : 500).json({
+      success: false,
+      failed: !!err.showReason,
+      error: err.showReason ? (DOC_FAILURE_MESSAGES[err.showReason] || DOC_FAILURE_MESSAGES.failed) : err.message,
+    })
+  }
+}
+
 // Delete the cached conversion and its locally stored slide images. Used when a file is replaced/removed so orphaned slides don't
 // pile up. Safe to fire-and-forget.
 async function cleanupConvertedSlides(pptUrl) {
   if (!pptUrl) return
-  storage.from('smartlms').remove([showPathFor(pptUrl), showFailurePathFor(pptUrl)]).catch(() => {})
+  storage.from('smartlms').remove([showPathFor(pptUrl), showFailurePathFor(pptUrl), ...olderShowPaths(pptUrl), docPdfPathFor(pptUrl), docPdfFailurePathFor(pptUrl)]).catch(() => {})
   const cached = await PptCache.findOneAndDelete({ pptUrl })
-  if (!cached || !Array.isArray(cached.slideImages)) return
+  if (cached) await removeSlideImages(cached.slideImages)
+}
+
+// Deletes slide images kept in this server's storage (other links are left alone).
+async function removeSlideImages(slideImages) {
+  if (!Array.isArray(slideImages)) return
   await Promise.all(
-    cached.slideImages.map(async imageUrl => {
+    slideImages.map(async imageUrl => {
       const objectPath = storagePathFromUrl(imageUrl)
       if (!objectPath || !String(imageUrl).includes('/uploads/storage/')) return
       const { error } = await storage.from('smartlms').remove([objectPath])
@@ -435,15 +640,22 @@ async function convertPptToImages(req, res) {
     return res.status(400).json({ success: false, error: 'Either upload a file or provide pptUrl' })
   }
 
-  // Check DB cache first — only possible when a URL is known
+  // Check DB cache first — only possible when a URL is known. Slide images made
+  // by an older pipeline (renderVersion) are made again; they are still the
+  // answer if that fails or takes longer than SLIDES_STALE_WAIT_MS.
   const cacheKey = pptUrl || null
+  let stale = null
   if (cacheKey) {
     const cached = await PptCache.findOne({ pptUrl: cacheKey })
     if (cached && cached.slideImages.length > 0) {
-      console.log('✅ Cache hit — returning stored slides')
-      return res.json({ success: true, slideImages: cached.slideImages, totalSlides: cached.totalSlides, fromCache: true })
+      if ((cached.renderVersion || 0) >= SLIDES_VERSION) {
+        console.log('✅ Cache hit — returning stored slides')
+        return res.json({ success: true, slideImages: cached.slideImages, totalSlides: cached.totalSlides, fromCache: true })
+      }
+      stale = cached
     }
   }
+  const staleAnswer = () => res.json({ success: true, slideImages: stale.slideImages, totalSlides: stale.totalSlides, fromCache: true })
 
   try {
     // Detect the actual file extension so LibreOffice opens it correctly
@@ -471,14 +683,29 @@ async function convertPptToImages(req, res) {
       }
     }
 
-    const { slideImages, totalSlides } = await convertDocumentToSlides({ buffer, ext, cacheKey })
+    const conversion = convertDocumentToSlides({ buffer, ext, cacheKey })
+    let result
+    if (stale) {
+      let timer
+      result = await Promise.race([
+        conversion,
+        new Promise(resolve => { timer = setTimeout(resolve, SLIDES_STALE_WAIT_MS) }),
+      ]).finally(() => clearTimeout(timer))
+      if (!result) {
+        conversion.catch(err => console.error('❌ PPT conversion error:', err.message))
+        return staleAnswer()
+      }
+    } else {
+      result = await conversion
+    }
 
-    res.json({ success: true, slideImages, totalSlides })
+    res.json({ success: true, slideImages: result.slideImages, totalSlides: result.totalSlides })
 
   } catch (err) {
     console.error('❌ PPT conversion error:', err.message)
+    if (stale) return staleAnswer()
     res.status(500).json({ success: false, error: err.message })
   }
 }
 
-module.exports = { convertPptToImages, convertDocumentToSlides, cleanupConvertedSlides, convertPptToShow }
+module.exports = { convertPptToImages, convertDocumentToSlides, cleanupConvertedSlides, convertPptToShow, convertDocToPdf, startDocPdfConversion, isDocFile }
