@@ -758,15 +758,41 @@ exports.getAllCoursesData = async (req, res) => {
     // returns the full payload, a superset.
     const pedagogyOnly = req.query.pedagogyOnly === '1' || req.query.pedagogyOnly === 'true';
 
+    // A student's course page reads ONE record off the roster: their own
+    // (answers → progress), plus each batch's phase. Populating every
+    // classmate's full user document (answers, history, password hash) made
+    // each student course open read the whole roster from Atlas — ~3 MB for
+    // Placement Readiness / ISSD TRACK, 30 s at the throttled ~100 KB/s seen
+    // 2026-12-08, so a class opening a test together hit nginx's 60 s (504).
+    // Students get classmates as names only and their own full record, read
+    // the way the populate reads it (lean, role populated) — not req.user:
+    // its toObject() keeps the answers' Maps, which JSON sends as {}.
+    // Staff and anonymous callers keep the full roster.
+    const studentCaller = !pedagogyOnly && !!req.user && await isStudentRequester(req.user);
+
     const course = pedagogyOnly
       ? await CourseStructure.findById(courseId).lean()
       : await CourseStructure.findById(courseId).lean().populate({
           path: "batchAndParticipants.users.user",
+          ...(studentCaller ? { select: "firstName lastName email role" } : {}),
           populate: {
             path: "role", // Then populate role inside user
             model: "Role" // Make sure to specify the model name if different
           }
         });
+
+    if (studentCaller && course) {
+      const me = await User.findById(req.user._id)
+        .select("-password")
+        .populate({ path: "role", model: "Role" })
+        .lean();
+      const myId = String(req.user._id);
+      for (const batch of course.batchAndParticipants || []) {
+        for (const entry of batch?.users || []) {
+          if (me && entry?.user && String(entry.user._id) === myId) entry.user = me;
+        }
+      }
+    }
 
     if (!course) {
       return res.status(404).json({
