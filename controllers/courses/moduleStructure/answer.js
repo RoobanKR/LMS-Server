@@ -540,6 +540,31 @@ async function attemptLimitExceeded(entry, lookup, category) {
   return used >= allowed ? { used, allowed } : null;
 }
 
+// A saved Other answer (uploaded files or Notion pages) — a request with no
+// answer of its own (OthersExam's Finish flag) leaves it as it is.
+const holdsOthersAnswer = (q) =>
+  !!q && ((Array.isArray(q.othersFiles) && q.othersFiles.length > 0) || !!q.notionPages);
+
+// Attempt settings for the "completed" mark on a Finish (submitAnswer): the
+// exercise's own (utils/attemptLimit — limit OFF → done at the first Finish),
+// the values the browser sent only when the exercise can't be read. 4d77fd2
+// removed the old limitEnabled / maxAtt but left their use there, so every
+// Finish through submitAnswer threw before saving (Other uploads never got
+// "completed", testSubmissions never counted).
+async function completionLimitFor(lookup, bodyEnabled, bodyMax) {
+  let exercise = null;
+  try { exercise = await findExerciseForSubmit(lookup); } catch (e) { console.warn('[completion] lookup failed:', e && e.message); }
+  if (exercise) {
+    const maxAtt = attemptsAllowedOf(exercise);
+    return { limitEnabled: maxAtt > 1, maxAtt };
+  }
+  const n = Math.floor(Number(bodyMax));
+  return {
+    limitEnabled: bodyEnabled === true || bodyEnabled === 'true',
+    maxAtt: Number.isFinite(n) && n >= 1 ? n : 1,
+  };
+}
+
 
 exports.submitAnswer = async (req, res) => {
   try {
@@ -912,6 +937,9 @@ exports.submitAnswer = async (req, res) => {
     // inside the 10 s guard) — the graders' notification keys off it.
     let testSubmitCounted = false;
 
+    // No answer content in this request (a Finish flag) — see holdsOthersAnswer.
+    const bringsNoAnswer = !code && rawOthersFiles === undefined && !notionPages;
+
     if (exerciseIndex === -1) {
       // ── Create new exercise entry ──
       testSubmitCounted = isTestSubmit;
@@ -945,6 +973,10 @@ exports.submitAnswer = async (req, res) => {
 
       if (existingQuestionIndex === -1) {
         existingExercise.questions.push(questionAnswer);
+      } else if (bringsNoAnswer && holdsOthersAnswer(existingExercise.questions[existingQuestionIndex])) {
+        // Kept as saved: OthersExam's Finish is a flag sent on the last
+        // question with no answer of its own (code '', no othersFiles), and
+        // replacing would drop that question's uploaded files / Notion pages.
       } else {
         const existingQuestion = existingExercise.questions[existingQuestionIndex];
         // A navigation/skip save ('attempted'/'skipped') must never downgrade an
@@ -1026,6 +1058,9 @@ exports.submitAnswer = async (req, res) => {
         user.markModified(`courses.${courseIndex}.answers.${category}`);
 
         const submissionsUsed = exEntry.testSubmissions || 1;
+        const { limitEnabled, maxAtt } = await completionLimitFor(
+          { nodeId, nodeType, category, subcategory, exerciseId }, attemptLimitEnabled, maxAttempts,
+        );
         if (!limitEnabled || submissionsUsed >= maxAtt) {
           if (!user.courses[courseIndex].progress) {
             user.courses[courseIndex].progress = {
