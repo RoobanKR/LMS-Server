@@ -6,16 +6,23 @@ const ServiceMapping = require("../models/ServiceMappingModel");
 
 // ── POC (Point of Contact) data scope ────────────────────────────────────────
 //
-// A POC is a client-bound role: it may only ever see the courses an admin has
-// enrolled it into, and everything reachable from those courses.
+// A POC sees and manages EVERYTHING in its own institution: every course, every
+// client and every service mapping there (resolveInstitutionScope below). Until
+// 2026-12-09 it saw only the courses it was enrolled in, so Course Management
+// showed the live POC 2 of the institution's 5 courses; the product owner asked
+// for all of them ("ellamae kaatanum"). The scope still carries `isPoc: true`, so
+// every filter builder and by-id check below keeps a POC inside its institution.
 //
-//   POC user (always req.user — never an id from the request)
-//     └─ enrolled courses  (batchAndParticipants[].users[].user == poc._id)
+// The enrolment-derived scope is kept for `?scope=enrolled` (a trainer's Course
+// Management), and it is built like this:
+//
+//   user (always req.user — never an id from the request)
+//     └─ enrolled courses  (batchAndParticipants[].users[].user == user._id)
 //          ├─ clients   = distinct course.clientId, ∩ real client docs
 //          ├─ services  = ServiceMapping where client ∈ clients
 //          └─ attendance= StudentAttendance where courseId ∈ courses
 //
-// Enrolment is the ONLY scope source, and specifically the course roster —
+// Enrolment is the ONLY source of that scope, and specifically the course roster —
 // NOT `User.courses[]`. That array looks equivalent but is written by
 // `progressController.recordNodeVisit`, which auto-creates an entry for any
 // (userId, courseId) pair and sits on an UNAUTHENTICATED route. Treating it as
@@ -64,14 +71,27 @@ const EMPTY_SCOPE = Object.freeze({
 // change shape.
 //
 // An empty scope stays EMPTY — `{ _id: { $in: [] } }` matches zero documents.
-// That is deliberate and load-bearing: a POC enrolled in nothing must see
-// nothing, never the institution-wide list. Do not "optimise" the empty array
-// away with an `if (ids.length)` guard; that reintroduces exactly the
-// fall-through-to-global bug this module exists to prevent. Today no POC is on
-// any roster, so this is the common path, not an edge case.
+// That is deliberate and load-bearing: a POC without an institution, or an
+// institution with no courses yet, must see nothing, never another
+// institution's list. Do not "optimise" the empty array away with an
+// `if (ids.length)` guard; that reintroduces exactly the fall-through-to-global
+// bug this module exists to prevent.
 const resolvePocScope = async (user) => {
   if (!user || !(await isPocUser(user))) return EMPTY_SCOPE;
-  return resolveEnrolmentScope(user);
+  return resolveInstitutionScope(user);
+};
+
+// A POC's scope: every course, client and service mapping of its own
+// institution — what an admin of that institution sees.
+const resolveInstitutionScope = async (user) => {
+  const institution = user.institution;
+  if (!institution) return { ...EMPTY_SCOPE, isPoc: true };
+  const [courseIds, clientIds, mappingIds] = await Promise.all([
+    CourseStructure.find({ institution }).distinct("_id"),
+    ClientManagement.find({ institution }).distinct("_id"),
+    ServiceMapping.find({ institution }).distinct("_id"),
+  ]);
+  return { isPoc: true, institution, courseIds, clientIds, mappingIds };
 };
 
 // The same enrolment-derived scope for ANY user — the POC rule without the

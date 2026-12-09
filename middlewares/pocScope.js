@@ -43,8 +43,9 @@ const attachEnrolledScope = async (req, res, next) => {
 // ── Write authorization ─────────────────────────────────────────────────────
 //
 // A POC has the SAME actions an admin has — course setup, participants,
-// batches, attendance marking, client and service edits — but only on the
-// courses it is enrolled in and on those courses' clients and services.
+// batches, attendance marking, client and service edits — on the courses,
+// clients and services of its own institution (utils/pocScope.js; until
+// 2026-12-09 only on the courses it was enrolled in).
 //
 // So writes are not banned; their TARGET is checked. Everything a POC may edit
 // is something it can already see, which makes the rule easy to state: if the

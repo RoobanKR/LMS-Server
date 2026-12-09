@@ -717,9 +717,8 @@ const clientManagementController = {
     try {
       const institutionId = req.user.institution;
       // `{}` for every role except a POC, which gets `{ _id: { $in: [...] } }`
-      // — the clients reachable from the courses it is enrolled in. An empty
-      // scope yields `$in: []`, i.e. no rows: a POC enrolled in nothing sees
-      // nothing rather than the institution list.
+      // — the clients of its own institution (utils/pocScope.js). An empty
+      // scope yields `$in: []`, i.e. no rows, never another institution's.
       const scopeMatch = pocClientFilter(req.pocScope);
 
       // ── Paginated mode (opt-in via `page`) ────────────────────────────────

@@ -24,7 +24,7 @@ const router = express.Router();
 const scoped = [userAuth, attachPocScope];
 
 // Create: gated on `req.body.clientId` so a POC can only stand up a new course
-// under a client it already works with.
+// under a client of its own institution.
 router.post("/courses-structure/create", scoped, guardClientWrite(), createCourseStructure);
 router.get("/courses-structure/getAll", scoped, getCourseStructure);
 router.get("/courses-structure/getById/:id", scoped, getCourseStructureById);

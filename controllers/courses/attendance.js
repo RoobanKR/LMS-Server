@@ -68,10 +68,9 @@ const isAdminUser = async (user) => {
 //
 // POC used to be in this tier, on the reasoning that it was "an
 // institution-level contact role — never client-bound, never enrolled in
-// batches". That is no longer true: a POC is enrolled into courses exactly as
-// a trainer is, and is scoped to those courses and their clients. It is
-// deliberately NOT institution-wide here — its attendance reach comes from
-// `req.pocScope.courseIds` instead. L&D Head and Sub Head are unchanged.
+// batches". It is kept out of this tier: its attendance reach comes from
+// `req.pocScope.courseIds` (every course of its own institution since
+// 2026-12-09, utils/pocScope.js). L&D Head and Sub Head are unchanged.
 const isManagerViewer = async (user) => {
   try {
     const role = user?.role;
@@ -952,15 +951,15 @@ exports.getAttendanceOverview = async (req, res) => {
     // Read-only widening: L&D Head / Sub Head see every course here (they do
     // not get marking rights — those still check isAdminUser in save/reset).
     const viewer = admin || (await isManagerViewer(req.user));
-    // A POC is a read-only viewer too, but of ITS OWN courses only — it is not
-    // in the institution-wide `viewer` tier.
+    // A POC is a read-only viewer too, of the courses in its scope
+    // (req.pocScope.courseIds) — it is not in the `viewer` tier.
     const pocViewer = !!req.pocScope?.isPoc;
     const uid = String(req.user?._id || "");
 
     // `institution` was missing entirely here: this listing used to return
     // every course in the DATABASE, across all institutions, to any admin or
     // manager-tier viewer. Adding it closes a cross-tenant leak that predates
-    // POC scoping; the POC branch narrows further to its enrolled courses.
+    // POC scoping; the POC branch narrows further to its scope's courses.
     const courses = await CourseStructure.find(
       pocViewer
         ? { institution: req.user.institution, _id: { $in: req.pocScope.courseIds } }
