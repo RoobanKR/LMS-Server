@@ -10,8 +10,10 @@
 // overview use (controllers/courses/attendance.js): inside the batch's Program
 // Calendar window (start → deviation-adjusted end), Mon–Sat, not a full
 // holiday — plus not cancelled for that batch by a calendar deviation, and the
-// batch has at least one student. A batch whose end cannot be computed yet (no
-// pedagogy hours / session template) is skipped rather than flagged forever.
+// batch has at least one student. The end is the Program Calendar page's own
+// schedule (utils/programCalendarSchedule.js). A batch whose end cannot be
+// computed yet (no course hours / session template) is skipped rather than
+// flagged forever.
 //
 // Not run at startup on purpose: nodemon restarts the API on every server/
 // edit, and a mid-day restart must not report a day that is still in progress.
@@ -23,14 +25,14 @@ const mongoose = require("mongoose");
 const CourseStructure = require("../models/Courses/courseStructureModal");
 const StudentAttendance = require("../models/Courses/StudentAttendanceModel");
 const ProgramCalendar = require("../models/Courses/ProgramCalendarModel");
-const PedagogyView = require("../models/Courses/moduleStructure/pedagogyViewModal");
 const InstituteHolidayCalendar = require("../models/InstituteHolidayCalendarModel");
 const User = require("../models/UserModel");
 const Role = require("../models/RoleModel");
 const { calendarKeysFor, pickCalendar } = require("../utils/calendarGroups");
 const { _windowHelpers } = require("../controllers/courses/attendance");
+const { SCHEDULE_COURSE_FIELDS, loadScheduleContent, scheduleWindow } = require("../utils/programCalendarSchedule");
 
-const { computeWindow, holidayMapOf, pedagogyDurationsOf, calendarYouDoHours } = _windowHelpers;
+const { holidayMapOf } = _windowHelpers;
 
 const TIMEZONE = process.env.ATTENDANCE_TZ || "Asia/Kolkata";
 const SCHEDULE = process.env.ATTENDANCE_CHECK_CRON || "0 18 * * *";
@@ -48,7 +50,7 @@ const roleIdsByValue = async (institution, values) =>
 // Batches of `institution` whose attendance is missing on `dayKey`.
 const findMissingBatches = async (institution, dayKey) => {
   const courses = await CourseStructure.find({ institution })
-    .select("courseName clientName clientId institution batchAndParticipants programCalendarByBatch coursePath")
+    .select("courseName clientName clientId institution batchAndParticipants programCalendarByBatch coursePath " + SCHEDULE_COURSE_FIELDS)
     .lean();
   if (!courses.length) return [];
   const courseIds = courses.map((c) => c._id);
@@ -83,17 +85,10 @@ const findMissingBatches = async (institution, dayKey) => {
     if (!calendarsByCourse.has(k)) calendarsByCourse.set(k, []);
     calendarsByCourse.get(k).push(cal);
   });
-  const hourAgg = await PedagogyView.aggregate([
-    { $match: { courses: { $in: courseIds } } },
-    { $unwind: "$pedagogies" },
-    { $project: { courses: 1, t: { $add: [
-      pedagogyDurationsOf("$pedagogies.iDo"),
-      pedagogyDurationsOf("$pedagogies.weDo"),
-      calendarYouDoHours,
-    ] } } },
-    { $group: { _id: "$courses", total: { $sum: "$t" } } },
-  ]);
-  const hoursByCourse = new Map(hourAgg.map((h) => [String(h._id), h.total || 0]));
+  // The course structure the Program Calendar schedules, for courses with a dated calendar.
+  const contentByCourse = await loadScheduleContent(
+    courses.filter((c) => (calendarsByCourse.get(String(c._id)) || []).some((cal) => cal.startDate))
+  );
   const inst = String(institution);
   const holidayDocs = await InstituteHolidayCalendar.find({
     instituteId: { $in: [inst, ...courses.filter((c) => c.clientId).map((c) => `${inst}__client__${c.clientId}`)] },
@@ -112,14 +107,22 @@ const findMissingBatches = async (institution, dayKey) => {
     if (holidays.get(dayKey) === "full") continue;
     const courseCalendars = calendarsByCourse.get(String(c._id)) || [];
     const common = [...courseCalendars].reverse().find((cal) => !cal.groupKey) || null;
-    const hours = hoursByCourse.get(String(c._id)) || 0;
+    const content = contentByCourse.get(String(c._id));
+    // One window per calendar, however many batches follow it.
+    const windows = new Map();
+    const windowOf = (cal) => {
+      if (!cal) return { exists: false };
+      const k = String(cal._id);
+      if (!windows.has(k)) windows.set(k, scheduleWindow(cal, content, holidays));
+      return windows.get(k);
+    };
 
     for (const b of c.batchAndParticipants || []) {
       const batchId = String(b._id);
       if (marked.has(`${c._id}::${batchId}`)) continue;
       if (!(b.users || []).some((u) => isStudent.get(String(u?.user?._id || u?.user)))) continue;
       const cal = pickCalendar(courseCalendars, calendarKeysFor(c, batchId).filter(Boolean)) || common;
-      const w = computeWindow(cal, hours, holidays);
+      const w = windowOf(cal);
       if (!w.exists) continue;
       const end = w.endFor(batchId);
       if (!end || dayKey < w.startDate || dayKey > end) continue;

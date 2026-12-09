@@ -129,82 +129,24 @@ const isStudentUser = async (user) => {
 
 // ── Training window ─────────────────────────────────────────────────────────
 // Attendance records a training session that HAPPENED, so marking is bounded
-// by the training window: the Program Calendar's start date through each
-// batch's deviation-adjusted end. Nothing here is stored — the window is
-// resolved from the calendar's inputs (start + session template + deviations),
-// the pedagogy hours and the holiday module, the same derivation the calendar
-// page performs, so the two can never disagree.
+// by the training window: the Program Calendar's start date through the day of
+// each batch's last session. Nothing here is stored. The end is the Program
+// Calendar page's own schedule (utils/programCalendarSchedule.js runs the
+// page's functions over the same inputs: course structure hours with You Do
+// counted only for assessments, each assessment after the rows it covers,
+// the session template, institute + client holidays with half days, and the
+// batch's cancelled days), so the window ends on the day the calendar shows. The end date is an output of those inputs; nothing aims at
+// a date.
 const ProgramCalendar = require("../../models/Courses/ProgramCalendarModel");
 const { calendarKeysFor } = require("../../utils/calendarGroups");
-const PedagogyView = require("../../models/Courses/moduleStructure/pedagogyViewModal");
 const InstituteHolidayCalendar = require("../../models/InstituteHolidayCalendarModel");
+const {
+  SCHEDULE_COURSE_FIELDS,
+  loadScheduleContent,
+  scheduleWindow,
+} = require("../../utils/programCalendarSchedule");
 
-const parseTimeMins = (t) => {
-  const [h, m] = String(t || "").split(":").map(Number);
-  return (Number.isFinite(h) ? h : 0) * 60 + (Number.isFinite(m) ? m : 0);
-};
 const isoDay = (d) => d.toISOString().slice(0, 10);
-
-// Pure window computation from preloaded pieces — shared by the per-course
-// resolver below and the overview's bulk pass, so both derive identically.
-const computeWindow = (calendar, totalHours, holidayDuration) => {
-  if (!calendar || !calendar.startDate) return { exists: false };
-
-  // Daily capacity from the stored session template (sessions only, breaks
-  // don't teach).
-  const sessionMins = (calendar.sessions || [])
-    .filter((s) => s && s.kind === "session")
-    .reduce(
-      (sum, s) =>
-        sum + Math.max(0, parseTimeMins(s.endTime) - parseTimeMins(s.startTime)),
-      0
-    );
-  const dailyHours = sessionMins / 60;
-  const estimatedDays =
-    dailyHours > 0 && totalHours > 0 ? Math.ceil(totalHours / dailyHours) : 0;
-
-  // Same working-day rule the calendar page uses: Mon–Sat, full holidays skip.
-  const WORKING = new Set([1, 2, 3, 4, 5, 6]);
-  const isWorking = (d) =>
-    WORKING.has(d.getUTCDay()) && holidayDuration.get(isoDay(d)) !== "full";
-
-  // The date on which the Nth working day lands, counting the start as day 1.
-  const endAfter = (days) => {
-    if (days <= 0) return null;
-    const d = new Date(calendar.startDate + "T00:00:00Z");
-    if (Number.isNaN(d.getTime())) return null;
-    let counted = 0;
-    let guard = 0;
-    while (guard++ < 5000) {
-      if (isWorking(d)) {
-        counted++;
-        if (counted >= days) return isoDay(d);
-      }
-      d.setUTCDate(d.getUTCDate() + 1);
-    }
-    return null;
-  };
-
-  // Each cancelled day consumes a working day without teaching, so a batch's
-  // end extends by one working day per deviation that applies to it. Empty
-  // appliesTo = all batches.
-  const deviations = calendar.deviations || [];
-  const devCountFor = (batchId) =>
-    deviations.filter(
-      (dv) =>
-        !(dv.appliesTo && dv.appliesTo.length) ||
-        (batchId && dv.appliesTo.includes(String(batchId)))
-    ).length;
-
-  return {
-    exists: true,
-    startDate: calendar.startDate,
-    endFor: (batchId) =>
-      estimatedDays > 0
-        ? endAfter(estimatedDays + devCountFor(batchId ? String(batchId) : null))
-        : null,
-  };
-};
 
 // A phased course keeps one Program Calendar PER PHASE under the same group
 // key (ProgramCalendar.phase), so a group can have several. Attendance
@@ -257,54 +199,6 @@ const holidayMapOf = (holidayDocs) => {
   return holidayDuration;
 };
 
-const pedagogyDurationsOf = (field) => ({
-  $sum: {
-    $map: {
-      input: { $ifNull: [field, []] },
-      as: "a",
-      in: { $ifNull: ["$$a.duration", 0] },
-    },
-  },
-});
-
-// The You Do hours the Program Calendar schedules: only assessments. A You Do
-// merged over several rows is the module's assessment, and a single-row one
-// counts only when its name says so (Assessment / Test / Exam / Quiz / Mock).
-// Any other You Do (e.g. Practice) is the student's own time, so it is not in
-// the calendar's hours or dates. Same rule as the client's ASSESSMENT_ACTIVITY
-// in ProgramCalendarContent.tsx; the window must end where the calendar does.
-const ASSESSMENT_ACTIVITY_RE = "asses|test|exam|quiz|mock";
-const pedagogyArrLen = (k) => ({
-  $cond: [{ $isArray: `$pedagogies.${k}` }, { $size: `$pedagogies.${k}` }, 0],
-});
-const calendarYouDoHours = {
-  $cond: [
-    { $or: ["module", "subModule", "topic", "subTopic"].map((k) => ({ $gt: [pedagogyArrLen(k), 1] })) },
-    pedagogyDurationsOf("$pedagogies.youDo"),
-    {
-      $sum: {
-        $map: {
-          input: {
-            $filter: {
-              input: { $ifNull: ["$pedagogies.youDo", []] },
-              as: "a",
-              cond: {
-                $regexMatch: {
-                  input: { $convert: { input: "$$a.type", to: "string", onError: "", onNull: "" } },
-                  regex: ASSESSMENT_ACTIVITY_RE,
-                  options: "i",
-                },
-              },
-            },
-          },
-          as: "a",
-          in: { $ifNull: ["$$a.duration", 0] },
-        },
-      },
-    },
-  ],
-};
-
 // Resolve one course's training window. Returns { exists:false } when no
 // calendar (or no start date) is saved — the caller decides what that means.
 // endFor(batchId) is null when hours/sessions aren't set yet (no computable
@@ -314,39 +208,24 @@ const calendarYouDoHours = {
 // a batch follows its own calendar, else its section's, else the common one
 // (utils/calendarGroups.js). Every other course has only the common calendar,
 // and gets the same one it always did.
+// `course` needs SCHEDULE_COURSE_FIELDS besides institution / clientId /
+// programCalendarByBatch.
 const resolveTrainingWindow = async (courseId, course, batchId) => {
   const calendars = await ProgramCalendar.find({ courseId }).lean();
   // Every phase calendar of the batch's group (else the common one's).
   const chosen = calendarsForKeys(calendars, [...calendarKeysFor(course, batchId).filter(Boolean), ""]);
   if (chosen.length === 0) return { exists: false };
 
-  const hourAgg = await PedagogyView.aggregate([
-    { $match: { courses: course._id } },
-    { $unwind: "$pedagogies" },
-    {
-      $project: {
-        t: {
-          $add: [
-            pedagogyDurationsOf("$pedagogies.iDo"),
-            pedagogyDurationsOf("$pedagogies.weDo"),
-            calendarYouDoHours,
-          ],
-        },
-      },
-    },
-    { $group: { _id: null, total: { $sum: "$t" } } },
-  ]);
-  const totalHours = (hourAgg[0] && hourAgg[0].total) || 0;
-
   const instituteId = String(course.institution || "");
   const scopeIds = [instituteId];
   if (course.clientId) scopeIds.push(`${instituteId}__client__${course.clientId}`);
-  const holidayDocs = instituteId
-    ? await InstituteHolidayCalendar.find({ instituteId: { $in: scopeIds } }).lean()
-    : [];
-
+  const [contentByCourse, holidayDocs] = await Promise.all([
+    loadScheduleContent([course]),
+    instituteId ? InstituteHolidayCalendar.find({ instituteId: { $in: scopeIds } }).lean() : [],
+  ]);
+  const content = contentByCourse.get(String(course._id));
   const holidays = holidayMapOf(holidayDocs);
-  return combineWindows(chosen.map((cal) => computeWindow(cal, totalHours, holidays)));
+  return combineWindows(chosen.map((cal) => scheduleWindow(cal, content, holidays)));
 };
 
 // ── GET ─────────────────────────────────────────────────────────────────────
@@ -446,7 +325,7 @@ exports.bulkSaveAttendance = async (req, res) => {
     }
 
     const course = await CourseStructure.findById(courseId)
-      .select("batchAndParticipants institution clientId programCalendarByBatch")
+      .select("batchAndParticipants institution clientId programCalendarByBatch" + " " + SCHEDULE_COURSE_FIELDS)
       .lean();
     if (!course) {
       return res
@@ -714,7 +593,7 @@ exports.getAttendanceWindow = async (req, res) => {
         .json({ message: [{ key: "error", value: "Not authorized for this course" }] });
     }
     const course = await CourseStructure.findById(courseId)
-      .select("institution clientId batchAndParticipants programCalendarByBatch")
+      .select("institution clientId batchAndParticipants programCalendarByBatch" + " " + SCHEDULE_COURSE_FIELDS)
       .lean();
     if (!course) {
       return res
@@ -966,7 +845,7 @@ exports.getAttendanceOverview = async (req, res) => {
         : { institution: req.user.institution }
     )
       .select(
-        "courseName courseCode category serviceModal clientName coursePath institution clientId batchAndParticipants programCalendarByBatch"
+        "courseName courseCode category serviceModal clientName coursePath institution clientId batchAndParticipants programCalendarByBatch" + " " + SCHEDULE_COURSE_FIELDS
       )
       .lean();
 
@@ -1022,9 +901,10 @@ exports.getAttendanceOverview = async (req, res) => {
       counts.map((x) => [`${x._id.c}::${x._id.b || ""}`, x.n])
     );
 
-    // Training windows for every course, in three bulk queries: calendars,
-    // pedagogy hour totals, holiday calendars. Same computeWindow the marking
-    // gate uses, so the listing's "active" can never disagree with the law.
+    // Training windows for every course, in bulk: calendars, the course
+    // structure the Program Calendar schedules, holiday calendars. Same
+    // scheduleWindow the marking gate uses, so the listing's "active" can
+    // never disagree with the law.
     const calendars = await ProgramCalendar.find({
       courseId: { $in: courses.map((c) => c._id) },
     }).lean();
@@ -1036,25 +916,9 @@ exports.getAttendanceOverview = async (req, res) => {
       if (!calendarsByCourse.has(k)) calendarsByCourse.set(k, []);
       calendarsByCourse.get(k).push(cal);
     });
-    const hourTotalsAgg = await PedagogyView.aggregate([
-      { $match: { courses: { $in: courses.map((c) => c._id) } } },
-      { $unwind: "$pedagogies" },
-      {
-        $project: {
-          courses: 1,
-          t: {
-            $add: [
-              pedagogyDurationsOf("$pedagogies.iDo"),
-              pedagogyDurationsOf("$pedagogies.weDo"),
-              calendarYouDoHours,
-            ],
-          },
-        },
-      },
-      { $group: { _id: "$courses", total: { $sum: "$t" } } },
-    ]);
-    const hoursTotalByCourse = new Map(
-      hourTotalsAgg.map((h) => [String(h._id), h.total || 0])
+    // Only a course with a dated calendar has a window to compute.
+    const contentByCourse = await loadScheduleContent(
+      courses.filter((c) => (calendarsByCourse.get(String(c._id)) || []).some((cal) => cal.startDate))
     );
     const scopeIds = new Set();
     courses.forEach((c) => {
@@ -1079,7 +943,7 @@ exports.getAttendanceOverview = async (req, res) => {
       if (clientScope && holidayDocsByScope.has(clientScope))
         scopeDocs.push(holidayDocsByScope.get(clientScope));
       const courseCalendars = calendarsByCourse.get(String(c._id)) || [];
-      const hours = hoursTotalByCourse.get(String(c._id)) || 0;
+      const content = contentByCourse.get(String(c._id));
       const holidays = holidayMapOf(scopeDocs);
       // One window per set of calendars (a group's phase calendars), however
       // many batches follow it — the SAME selection resolveTrainingWindow
@@ -1087,7 +951,7 @@ exports.getAttendanceOverview = async (req, res) => {
       const windows = new Map();
       const windowOf = (cals) => {
         const k = cals.map((cal) => String(cal._id)).sort().join(",");
-        if (!windows.has(k)) windows.set(k, combineWindows(cals.map((cal) => computeWindow(cal, hours, holidays))));
+        if (!windows.has(k)) windows.set(k, combineWindows(cals.map((cal) => scheduleWindow(cal, content, holidays))));
         return windows.get(k);
       };
       // The common calendars — every phase's.
@@ -1179,4 +1043,4 @@ exports.getAttendanceOverview = async (req, res) => {
 // The window helpers, shared with the daily missing-attendance check
 // (cron/attendanceMissingNotify.js) so "a training day" means the same thing
 // there as it does to the marking gate and this overview.
-exports._windowHelpers = { computeWindow, holidayMapOf, pedagogyDurationsOf, calendarYouDoHours, isoDay, dayUtc, calendarsForKeys, combineWindows };
+exports._windowHelpers = { holidayMapOf, isoDay, dayUtc, calendarsForKeys, combineWindows };
