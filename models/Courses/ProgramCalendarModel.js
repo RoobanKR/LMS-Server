@@ -50,6 +50,22 @@ const DeviationSchema = new mongoose.Schema(
   { _id: false }
 );
 
+// ── Sub-schema: postponed hours of one calendar block (Planned calendar) ──
+// The block's last `hours` run first on the next working day and the rows after
+// it take their time; the block keeps its place in the table, only its dates move.
+// Not a deviation: the day still runs. Applies to every batch, like the plan.
+const PostponementSchema = new mongoose.Schema(
+  {
+    postponementId: { type: String }, // client-side uid
+    // "t:<first rowId>" = a teaching block (one Total Hours / Start / End cell),
+    // "a:<first rowId>" = an Assessment bar.
+    blockKey: { type: String, default: "" },
+    hours: { type: Number, default: 0 },
+    mode: { type: String, enum: ["full", "half", "custom"], default: "custom" },
+  },
+  { _id: false }
+);
+
 // ── Sub-schema: a scheduled assessment day block ──
 const AssessmentDaySchema = new mongoose.Schema(
   {
@@ -123,6 +139,9 @@ const ProgramCalendarSchema = new mongoose.Schema(
 
     // ── Actual-calendar deviations (cancelled days + reason) ──
     deviations: { type: [DeviationSchema], default: [] },
+
+    // ── Planned-calendar postponements (hours moved to the next working day) ──
+    postponements: { type: [PostponementSchema], default: [] },
 
     // ── Scheduled assessment day blocks ──
     assessmentDays: { type: [AssessmentDaySchema], default: [] },

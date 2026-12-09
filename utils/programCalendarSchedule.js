@@ -180,16 +180,73 @@ function buildCourseHours(pvs, rows) {
   return h;
 }
 
+// ── page: postponed hours (blockStarts, applyPostponements) ─────────────────
+// The block each row belongs to, for the given merged-cell activities: a block starts
+// on a row unless the row continues a merge (I Do + We Do = a Total Hours / Start / End
+// cell; assessment You Do = an Assessment bar).
+function blockStarts(rows, pvs, acts) {
+  const starts = [];
+  let cur = 0;
+  rows.forEach((_, ridx) => {
+    let anyMerged = false, isStart = true;
+    acts.forEach(([type, activity]) => {
+      const mi = isCellMerged(ridx, type, activity, pvs, rows);
+      if (mi.isMerged) { anyMerged = true; if (!mi.isStart) isStart = false; }
+    });
+    if (!(anyMerged && !isStart)) cur = ridx;
+    starts.push(cur);
+  });
+  return starts;
+}
+
+// Marks each block's postponed hours deferred, taken off the END of the block's queue
+// items (an item is split when only part of it goes). generateCalendar holds a deferred
+// item back where it would have run, lets the next items take that time, and runs it
+// first on the next working day. Hours beyond the block's own are ignored.
+function applyPostponements(items, postponements) {
+  const left = {};
+  (postponements || []).forEach((p) => {
+    const mins = Math.round((Number(p && p.hours) || 0) * 60);
+    if (p && p.blockKey && mins > 0) left[p.blockKey] = (left[p.blockKey] || 0) + mins;
+  });
+  if (!Object.keys(left).length) return items;
+  const deferMins = new Array(items.length).fill(0);
+  for (let i = items.length - 1; i >= 0; i--) {
+    const k = items[i].blockKey;
+    if (!k || !left[k] || items[i].type === "assessmentGap") continue;
+    const d = Math.min(Math.round(items[i].hours * 60), left[k]);
+    deferMins[i] = d;
+    left[k] -= d;
+  }
+  const out = [];
+  items.forEach((it, i) => {
+    const d = deferMins[i];
+    if (!d) { out.push(it); return; }
+    const mins = Math.round(it.hours * 60);
+    if (d < mins) out.push({ ...it, hours: (mins - d) / 60 });
+    out.push({ ...it, hours: d / 60, deferred: true });
+  });
+  return out;
+}
+
 // ── page: buildContentItems (a closure over the page's state there) ─────────
 // Only assessment-named You Do is scheduled, merged or not; each assessment block is
 // queued after its group's last row, and the next content follows it in the same day's
-// remaining sessions.
+// remaining sessions. Each item names its calendar block (blockKey) for postponements.
 function buildContentItems({ tableRows, activityTypes, pedagogyViews, getSingleHour }, gapDays) {
   const items = [];
   const mergedSeen = new Set();
+  const asmtActs = activityTypes.youDo.filter((activity) => ASSESSMENT_ACTIVITY.test(activity));
+  const teachStart = blockStarts(tableRows, pedagogyViews, [
+    ...activityTypes.iDo.map((a) => ["iDo", a]),
+    ...activityTypes.weDo.map((a) => ["weDo", a]),
+  ]);
+  const asmtStart = blockStarts(tableRows, pedagogyViews, asmtActs.map((a) => ["youDo", a]));
+  const teachKey = (ridx) => `t:${tableRows[teachStart[ridx]].rowId}`;
+  const asmtKey = (ridx) => `a:${tableRows[asmtStart[ridx]].rowId}`;
   const pendingYouDoByEndRow = {};
   tableRows.forEach((row, ridx) => {
-    activityTypes.youDo.filter((activity) => ASSESSMENT_ACTIVITY.test(activity)).forEach((activity) => {
+    asmtActs.forEach((activity) => {
       const mi = isCellMerged(ridx, "youDo", activity, pedagogyViews, tableRows);
       if (mi.isMerged) {
         // A 0 h assessment schedules nothing.
@@ -198,12 +255,12 @@ function buildContentItems({ tableRows, activityTypes, pedagogyViews, getSingleH
           if (!mergedSeen.has(key)) {
             mergedSeen.add(key);
             const endRow = ridx + mi.rowSpan - 1;
-            (pendingYouDoByEndRow[endRow] || (pendingYouDoByEndRow[endRow] = [])).push({ module: row.moduleName, subModule: row.subModuleName, topic: row.topicName, subTopic: row.subtopicName, activity, type: "youDo", hours: mi.value });
+            (pendingYouDoByEndRow[endRow] || (pendingYouDoByEndRow[endRow] = [])).push({ module: row.moduleName, subModule: row.subModuleName, topic: row.topicName, subTopic: row.subtopicName, activity, type: "youDo", hours: mi.value, blockKey: asmtKey(ridx) });
           }
         }
       } else {
         const v = getSingleHour(row, "youDo", activity);
-        if (v > 0) (pendingYouDoByEndRow[ridx] || (pendingYouDoByEndRow[ridx] = [])).push({ module: row.moduleName, subModule: row.subModuleName, topic: row.topicName, subTopic: row.subtopicName, activity, type: "youDo", hours: v });
+        if (v > 0) (pendingYouDoByEndRow[ridx] || (pendingYouDoByEndRow[ridx] = [])).push({ module: row.moduleName, subModule: row.subModuleName, topic: row.topicName, subTopic: row.subtopicName, activity, type: "youDo", hours: v, blockKey: asmtKey(ridx) });
       }
     });
   });
@@ -216,12 +273,12 @@ function buildContentItems({ tableRows, activityTypes, pedagogyViews, getSingleH
             const key = `${type}-${activity}-${mi.rowSpan}-${mi.value}-${ridx}`;
             if (!mergedSeen.has(key)) {
               mergedSeen.add(key);
-              items.push({ module: row.moduleName, subModule: row.subModuleName, topic: row.topicName, subTopic: row.subtopicName, activity, type, hours: mi.value });
+              items.push({ module: row.moduleName, subModule: row.subModuleName, topic: row.topicName, subTopic: row.subtopicName, activity, type, hours: mi.value, blockKey: teachKey(ridx) });
             }
           }
         } else {
           const v = getSingleHour(row, type, activity);
-          if (v > 0) items.push({ module: row.moduleName, subModule: row.subModuleName, topic: row.topicName, subTopic: row.subtopicName, activity, type, hours: v });
+          if (v > 0) items.push({ module: row.moduleName, subModule: row.subModuleName, topic: row.topicName, subTopic: row.subtopicName, activity, type, hours: v, blockKey: teachKey(ridx) });
         }
       });
     });
@@ -252,12 +309,15 @@ function generateCalendar(daySlots, contentItems, config, holidays) {
   };
   const queue = contentItems.map((i) => ({ ...i, remMins: Math.round(i.hours * 60) }));
   let qi = 0;
+  // Postponed (deferred) items reached on a day wait here: the items after them take
+  // their time, and they run first on the next working day.
+  let carry = [];
   const rows = [];
   let cur = new Date(config.startDate + "T00:00:00");
   let guard = 0;
-  while (qi < queue.length && guard < 2000) {
+  while ((qi < queue.length || carry.length > 0) && guard < 2000) {
     guard++;
-    if (queue[qi].type === "assessmentGap") {
+    if (qi < queue.length && queue[qi].type === "assessmentGap") {
       const gapDays = queue[qi].gapDays || 1;
       for (let i = 0; i < gapDays - 1; i++) cur = addDays(cur, 1);
       while (!isWorking(cur) && guard < 2000) { guard++; cur = addDays(cur, 1); }
@@ -265,6 +325,8 @@ function generateCalendar(daySlots, contentItems, config, holidays) {
       continue;
     }
     if (!isWorking(cur)) { cur = addDays(cur, 1); continue; }
+    // A new working day: hours postponed from an earlier day go first.
+    if (carry.length) { queue.splice(qi, 0, ...carry.map((c) => ({ ...c, deferred: false }))); carry = []; }
     const holidayDuration = holidayMap.get(isoDate(cur));
     for (const slot of sessionSlots) {
       if (qi >= queue.length) break;
@@ -275,6 +337,7 @@ function generateCalendar(daySlots, contentItems, config, holidays) {
       while (clock < slotEnd && qi < queue.length) {
         const item = queue[qi];
         if (item.type === "assessmentGap") break;
+        if (item.deferred) { carry.push(item); qi++; continue; }
         const avail = slotEnd - clock;
         const use = Math.min(item.remMins, avail);
         if (use <= 0) { qi++; continue; }
@@ -448,7 +511,8 @@ const lastTeachingDay = (calendar, items, holidays, cancelledDates = []) => {
 const scheduleWindow = (calendar, content, holidayMap) => {
   if (!calendar || !calendar.startDate) return { exists: false };
   const holidays = [...(holidayMap || new Map())].map(([date, duration]) => ({ date, duration }));
-  const items = content ? contentItemsFor(content, calendar.phase) : [];
+  // The page's planned queue: the content with the calendar's postponed hours marked.
+  const items = content ? applyPostponements(contentItemsFor(content, calendar.phase), calendar.postponements) : [];
   const deviations = calendar.deviations || [];
   const ends = new Map();
   return {
@@ -477,5 +541,5 @@ module.exports = {
   scheduleWindow,
   configuredPhaseNames,
   // the page's own functions, for the compare script and tests
-  _page: { buildTableRows, getAffectedRowIds, isCellMerged, buildCourseHours, buildContentItems, generateCalendar, isoDate },
+  _page: { buildTableRows, getAffectedRowIds, isCellMerged, buildCourseHours, blockStarts, applyPostponements, buildContentItems, generateCalendar, isoDate },
 };

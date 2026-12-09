@@ -51,6 +51,17 @@ const normalizeDeviations = (deviations = []) =>
       : [],
   }));
 
+// Normalize the Planned calendar's postponements coming from the client.
+const normalizePostponements = (postponements = []) =>
+  (Array.isArray(postponements) ? postponements : [])
+    .map((p) => ({
+      postponementId: String(p.postponementId || p.id || ""),
+      blockKey: String(p.blockKey || ""),
+      hours: Math.round((Number(p.hours) || 0) * 100) / 100,
+      mode: ["full", "half", "custom"].includes(p.mode) ? p.mode : "custom",
+    }))
+    .filter((p) => /^[ta]:/.test(p.blockKey) && p.hours > 0);
+
 /**
  * Create or update the program calendar for a course (upsert by courseId).
  * One calendar per course — saving again overwrites the previous configuration.
@@ -143,6 +154,11 @@ exports.saveProgramCalendar = async (req, res) => {
       updatedBy: who,
       updatedAt: new Date(),
     };
+    // Postponements are written only when the save carries them: a client
+    // that does not know the field (an older page) keeps the stored list.
+    if (Array.isArray(req.body.postponements)) {
+      update.postponements = normalizePostponements(req.body.postponements);
+    }
 
     // A group key must be one of the course's calendar groups right now.
     // Saving a stale one (a group since removed, or a course switched back to
