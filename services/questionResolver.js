@@ -24,6 +24,21 @@ const MODEL_MAP_LAZY = () => ({
   subtopic:  mongoose.model('SubTopic1'),
 });
 
+// The You Do "Assessment" activity has several spellings for one activity:
+// - the course's activity list ("Assessment") gives student pages `assessment`;
+// - exercises are stored under the app's long-standing key `assesment`;
+// - older content uses the plurals.
+// An exact-key miss left the judge with no question, so Run tests showed no
+// per-case results and every submit kept a score of 0. When the exact key
+// misses, the other spellings are tried. This is read-only (the judge), so
+// writers that build save paths from the key are not affected.
+const ASSESSMENT_KEYS = ['assessment', 'assesment', 'assessments', 'assesments'];
+const subcategoryKeysFor = (subcategory) => {
+  const key = String(subcategory || '');
+  if (!ASSESSMENT_KEYS.includes(key.toLowerCase())) return [key];
+  return [key, ...ASSESSMENT_KEYS.filter((k) => k !== key)];
+};
+
 /**
  * resolveQuestionWithExercise({ nodeType, nodeId, category, subcategory, exerciseId, questionId })
  *
@@ -56,7 +71,11 @@ async function resolveQuestionWithExercise({
   }
   if (!entity) return null;
 
-  const located = locateExerciseContainer(entity, category, subcategory, exerciseId);
+  let located = null;
+  for (const key of subcategoryKeysFor(subcategory)) {
+    located = locateExerciseContainer(entity, category, key, exerciseId);
+    if (located && located.exercise) break;
+  }
   if (!located || !located.exercise) return null;
 
   const question = (located.exercise.questions || [])
