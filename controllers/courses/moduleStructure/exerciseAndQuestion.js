@@ -48,6 +48,7 @@ const { cleanLanguageVersions } = require("../../../services/codeJudge");
 // Tests read out with their node's current skills (Python → Java follows the module).
 const { applySkillsToExercise, skillsForNode } = require("../../../utils/nodeSkills");
 const { isStaffUser } = require("../../../utils/staffAccess");
+const { attemptFacts } = require("../../../utils/attemptState");
 
 // Code Setup (Starter/Solution) — Programming and Database questions store a
 // single code string; Frontend stores { html, css, javascript }. Accept
@@ -7168,6 +7169,21 @@ exports.getEnrolledStudentsForExercise = async (req, res) => {
     // cached, so users processed in parallel share the same read.
     const roleDocCache = new Map();
 
+    // Each student's exam session for this test (made when they click Start),
+    // read once for the whole list: Manage Users' Not Started / In Progress /
+    // Completed comes from it (utils/attemptState.js).
+    const sessionByStudent = new Map();
+    if (includeProgress === 'true') {
+      try {
+        const sessions = await ExamSession.find({ assessmentId: String(exerciseId) })
+          .select('studentId status submittedAt inProgress isOnline lastActivityAt startedAt joinedAt createdAt')
+          .lean();
+        for (const s of sessions) sessionByStudent.set(String(s.studentId), s);
+      } catch (e) {
+        console.error('exam sessions for student list failed:', e.message);
+      }
+    }
+
     // 4. Process each user to find their exercise progress with Pass/Fail
     const studentsWithProgress = await Promise.all(
       enrolledInCourse.map(async (user) => {
@@ -7313,6 +7329,12 @@ exports.getEnrolledStudentsForExercise = async (req, res) => {
           role: roleName,
           enrolledAt: enrolledAt,
           lastAccessed: userCourse?.lastAccessed,
+
+          // Started / submitted / still inside the test, and when this
+          // student's window closes — Manage Users' status column.
+          attempt: includeProgress === 'true'
+            ? attemptFacts(exerciseProgress, sessionByStudent.get(String(user._id)) || null, exerciseDetails.availabilityPeriod)
+            : null,
 
           // Exercise-specific progress with Pass/Fail
           exerciseProgress: includeProgress === 'true' ? {

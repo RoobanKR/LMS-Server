@@ -5,6 +5,7 @@ const RetestRequest = require("../../../models/Courses/RetestRequestModel");
 const ExamSession = require("../../../models/Courses/moduleStructure/ExamSessionModel");
 const { isStaffUser } = require("../../../utils/staffAccess");
 const { trainersForStudent } = require("../../../utils/notificationRouting");
+const socketIO = require("../../../utils/socket");
 
 
 // ── POST /retest/request — student submits a retest request ──────────────────
@@ -105,6 +106,15 @@ exports.createRetestRequest = async (req, res) => {
         }
       })
     );
+
+    // A Manage Users page open on this test shows the new request at once.
+    try {
+      socketIO.getIO().to(`assessment_${exerciseId}_teachers`).emit("dashboard:retest_request", {
+        studentId: String(request.studentId || ""),
+      });
+    } catch (e) {
+      console.error("retest request broadcast failed:", e.message);
+    }
 
     return res.status(201).json({
       success: true,
@@ -333,6 +343,16 @@ exports.unlockAssessment = async (req, res) => {
       });
     } catch (e) {
       console.error("notify student failed:", e.message);
+    }
+
+    // Every trainer page open on this test (Manage Users) reloads the
+    // student's row: back to Not Started, with their own window if one was set.
+    try {
+      socketIO.getIO().to(`assessment_${exerciseId}_teachers`).emit("dashboard:student_reset", {
+        studentId: String(targetUserId),
+      });
+    } catch (e) {
+      console.error("unlock broadcast failed:", e.message);
     }
 
     return res.status(200).json({
