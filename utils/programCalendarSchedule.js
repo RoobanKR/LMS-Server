@@ -199,17 +199,20 @@ function blockStarts(rows, pvs, acts) {
   return starts;
 }
 
-// Marks each block's postponed hours deferred, taken off the END of the block's queue
-// items (an item is split when only part of it goes). generateCalendar holds a deferred
-// item back where it would have run, lets the next items take that time, and runs it
-// first on the next working day. Hours beyond the block's own are ignored.
+// Marks each block's postponed part deferred: as many hours as were postponed, up to
+// the block's own, taken off the END of the block's queue items (an item is split when
+// only part of it goes). Every deferred item carries the block's whole postponement as
+// waitMins, which may be more than the block itself (a 1 h assessment postponed 12 h =
+// two days of sessions): generateCalendar holds it back where it would have run, runs
+// the next items that long first, then runs it, never on the working day it was due.
 function applyPostponements(items, postponements) {
-  const left = {};
+  const total = {};
   (postponements || []).forEach((p) => {
     const mins = Math.round((Number(p && p.hours) || 0) * 60);
-    if (p && p.blockKey && mins > 0) left[p.blockKey] = (left[p.blockKey] || 0) + mins;
+    if (p && p.blockKey && mins > 0) total[p.blockKey] = (total[p.blockKey] || 0) + mins;
   });
-  if (!Object.keys(left).length) return items;
+  if (!Object.keys(total).length) return items;
+  const left = { ...total };
   const deferMins = new Array(items.length).fill(0);
   for (let i = items.length - 1; i >= 0; i--) {
     const k = items[i].blockKey;
@@ -224,7 +227,7 @@ function applyPostponements(items, postponements) {
     if (!d) { out.push(it); return; }
     const mins = Math.round(it.hours * 60);
     if (d < mins) out.push({ ...it, hours: (mins - d) / 60 });
-    out.push({ ...it, hours: d / 60, deferred: true });
+    out.push({ ...it, hours: d / 60, deferred: true, waitMins: total[it.blockKey] });
   });
   return out;
 }
@@ -309,9 +312,19 @@ function generateCalendar(daySlots, contentItems, config, holidays) {
   };
   const queue = contentItems.map((i) => ({ ...i, remMins: Math.round(i.hours * 60) }));
   let qi = 0;
-  // Postponed (deferred) items reached on a day wait here: the items after them take
-  // their time, and they run first on the next working day.
+  // Postponed (deferred) items wait here from the moment they fall due. The items after
+  // them run meanwhile; a waiting item runs, ahead of whatever is next, once those have
+  // run its postponed hours (waitMins) and a later working day than the one it fell due
+  // on has begun. With nothing left to run, it goes on the next working day. A block's
+  // postponed items wait together, in their order.
   let carry = [];
+  let workDay = 0;
+  const release = () => {
+    const ready = carry.filter((c) => c.day < workDay && (c.waitMins <= 0 || qi >= queue.length));
+    if (!ready.length) return;
+    queue.splice(qi, 0, ...ready.flatMap((c) => c.items.map((it) => ({ ...it, deferred: false }))));
+    carry = carry.filter((c) => !ready.includes(c));
+  };
   const rows = [];
   let cur = new Date(config.startDate + "T00:00:00");
   let guard = 0;
@@ -325,8 +338,9 @@ function generateCalendar(daySlots, contentItems, config, holidays) {
       continue;
     }
     if (!isWorking(cur)) { cur = addDays(cur, 1); continue; }
-    // A new working day: hours postponed from an earlier day go first.
-    if (carry.length) { queue.splice(qi, 0, ...carry.map((c) => ({ ...c, deferred: false }))); carry = []; }
+    // A new working day: postponed items now due go first.
+    workDay++;
+    release();
     const holidayDuration = holidayMap.get(isoDate(cur));
     for (const slot of sessionSlots) {
       if (qi >= queue.length) break;
@@ -337,9 +351,17 @@ function generateCalendar(daySlots, contentItems, config, holidays) {
       while (clock < slotEnd && qi < queue.length) {
         const item = queue[qi];
         if (item.type === "assessmentGap") break;
-        if (item.deferred) { carry.push(item); qi++; continue; }
+        if (item.deferred) {
+          const key = item.blockKey || "";
+          const waiting = carry.find((c) => c.key === key);
+          if (waiting) waiting.items.push(item);
+          else carry.push({ key, items: [item], waitMins: item.waitMins || 0, day: workDay });
+          qi++; release(); continue;
+        }
         const avail = slotEnd - clock;
-        const use = Math.min(item.remMins, avail);
+        // Stop where a waiting item falls due, so it runs right there.
+        const due = carry.reduce((m, c) => (c.day < workDay && c.waitMins > 0 ? Math.min(m, c.waitMins) : m), Infinity);
+        const use = Math.min(item.remMins, avail, due);
         if (use <= 0) { qi++; continue; }
         rows.push({
           module: item.module, subModule: item.subModule, topic: item.topic, subTopic: item.subTopic,
@@ -348,7 +370,9 @@ function generateCalendar(daySlots, contentItems, config, holidays) {
         });
         clock += use;
         item.remMins -= use;
+        carry.forEach((c) => { c.waitMins -= use; });
         if (item.remMins <= 0) qi++;
+        release();
       }
     }
     cur = addDays(cur, 1);
