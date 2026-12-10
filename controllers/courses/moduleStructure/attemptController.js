@@ -36,6 +36,17 @@ const User = require('../../../models/UserModel');
 const QuestionDraft = require('../../../models/QuestionDraftModel');
 const socketIO = require('../../../utils/socket');
 const { enforceYouDoStartTime } = require('../../../utils/youDoStartGate');
+const { enforceYouDoEndTime, findRetestWindow } = require('../../../utils/youDoWindowGate');
+
+// The caller's own unlock window for the instructions page, or null.
+async function ownRetestWindow(userId, exerciseId, courseId) {
+  try {
+    const w = await findRetestWindow(userId, exerciseId, courseId);
+    return w ? { startDate: w.startDate, endDate: w.endDate } : null;
+  } catch {
+    return null;
+  }
+}
 const attemptClock = require('../../../utils/attemptClock');
 const { attemptsAllowedOf } = require('../../../utils/attemptLimit');
 
@@ -306,6 +317,12 @@ exports.startAttempt = async (req, res) => {
     }
 
     // ── First-time start ────────────────────────────────────────────────────
+    // After the test's window has closed, only a student the trainer unlocked
+    // starts it, inside their own start/end (utils/youDoWindowGate.js); an
+    // attempt already running (resume, above) is never cut off here.
+    const closed = await enforceYouDoEndTime({ user: req.user, category, subcategory, nodeId, nodeType, exerciseId, courseId });
+    if (closed) return res.status(closed.status).json(closed.body);
+
     let durationMinutes = await resolveExerciseDuration({ exerciseId, nodeId, nodeType, subcategory, category });
     if (durationMinutes == null) {
       const hint = Number(durationMinutesHint);
@@ -373,10 +390,13 @@ exports.getAttemptState = async (req, res) => {
     if (!exerciseId) return res.status(400).json({ success: false, message: 'exerciseId is required' });
 
     const session = await ExamSession.findOne({ assessmentId: String(exerciseId), studentId: userId });
+    // The caller's own start/end from a trainer's Unlock — the instructions
+    // page opens Start inside it. Another user's request finds none.
+    const retestWindow = await ownRetestWindow(userId, exerciseId, courseId);
     if (!session) {
       return res.json({
         success: true, attempt: null, savedAnswers: [], questionStatuses: [],
-        canResume: false, requiresApproval: false, serverNow: new Date(),
+        canResume: false, requiresApproval: false, retestWindow, serverNow: new Date(),
       });
     }
 
@@ -402,6 +422,7 @@ exports.getAttemptState = async (req, res) => {
       canResume: session.status === 'active',
       // No approval gate: attempt/start always lets an active attempt back in.
       requiresApproval: false,
+      retestWindow,
       serverNow: new Date(),
     });
   } catch (err) {
