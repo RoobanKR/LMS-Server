@@ -7169,6 +7169,22 @@ exports.getEnrolledStudentsForExercise = async (req, res) => {
     // cached, so users processed in parallel share the same read.
     const roleDocCache = new Map();
 
+    // Each student's batch names, off the course roster (the same batches the
+    // list above was built from) — Manage Users' Batch filter.
+    const batchesOf = new Map();
+    for (const b of course.batchAndParticipants || []) {
+      if (b?.archivedBySync) continue;
+      const name = String(b?.batchName || '').trim();
+      if (!name) continue;
+      for (const m of b.users || []) {
+        const id = String(m?.user?._id || m?.user || '');
+        if (!id) continue;
+        const list = batchesOf.get(id) || [];
+        if (!list.includes(name)) list.push(name);
+        batchesOf.set(id, list);
+      }
+    }
+
     // Each student's exam session for this test (made when they click Start),
     // read once for the whole list: Manage Users' Not Started / In Progress /
     // Completed comes from it (utils/attemptState.js).
@@ -7329,6 +7345,7 @@ exports.getEnrolledStudentsForExercise = async (req, res) => {
           role: roleName,
           enrolledAt: enrolledAt,
           lastAccessed: userCourse?.lastAccessed,
+          batches: batchesOf.get(String(user._id)) || [],
 
           // Started / submitted / still inside the test, and when this
           // student's window closes — Manage Users' status column.
