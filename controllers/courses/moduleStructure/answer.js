@@ -827,6 +827,8 @@ exports.submitAnswer = async (req, res) => {
             files: [{ path: 'main', content: code, isEntryPoint: true }],
             testCases: q.testCases,
             functionName: q.functionName,
+            executionType: q.executionType,
+            functionContract: q.functionContract,
             maxMarks: q.maxMarks,
             version: versionFor(q.languageVersions, judgeLanguage),
           });
@@ -869,6 +871,8 @@ exports.submitAnswer = async (req, res) => {
                   input: revealed ? c.input : '',
                   expectedOutput: revealed ? c.expectedOutput : '',
                   actualOutput: c.actualOutput,
+                  // Function-based question: what the student's own code printed.
+                  ...(c.printed ? { stdout: String(c.printed).slice(0, 2000) } : {}),
                 };
               }),
             },
@@ -2196,6 +2200,8 @@ exports.submitMultipleFiles = async (req, res) => {
             files: judgeFiles,
             testCases: q.testCases,
             functionName: q.functionName,
+            executionType: q.executionType,
+            functionContract: q.functionContract,
             maxMarks: q.maxMarks,
             version: versionFor(q.languageVersions, selectedProgrammingLanguage),
           });
@@ -2230,6 +2236,8 @@ exports.submitMultipleFiles = async (req, res) => {
                   input: revealed ? c.input : '',
                   expectedOutput: revealed ? c.expectedOutput : '',
                   actualOutput: c.actualOutput,
+                  // Function-based question: what the student's own code printed.
+                  ...(c.printed ? { stdout: String(c.printed).slice(0, 2000) } : {}),
                 };
               }),
             },

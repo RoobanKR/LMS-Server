@@ -140,6 +140,8 @@ router.post('/run/judge', userAuth, async (req, res) => {
       files = [],
       testCases = [],
       functionName = null,
+      executionType = null,    // the question's Execution Setup ('function' = class Solution + hidden driver)
+      functionContract = null,
       maxMarks = 10,
       run_timeout,
       version,
@@ -163,6 +165,8 @@ router.post('/run/judge', userAuth, async (req, res) => {
       testCases,
       maxMarks: Number(maxMarks) || 10,
       functionName,
+      executionType: executionType === 'function' ? 'function' : null,
+      functionContract: functionContract && typeof functionContract === 'object' ? functionContract : null,
       runTimeoutMs,
       version,
       queueToken: typeof queue_token === 'string' ? queue_token : null,

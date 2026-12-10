@@ -106,6 +106,9 @@ async function loadForJudge(args) {
   return {
     testCases: Array.isArray(q.testCases) ? q.testCases : [],
     functionName: (q.solutions && q.solutions.functionName) || null,
+    // Execution Setup → Function (LeetCode style: class Solution + hidden driver).
+    executionType: q.executionType || null,
+    functionContract: (q.functionContract && typeof q.functionContract === 'object') ? q.functionContract : null,
     maxMarks: Number(q.score ?? q.points ?? 10) || 10,
     questionType: q.questionType || null,
     // Exercise-level "how is this evaluated?" setting. The judge only runs

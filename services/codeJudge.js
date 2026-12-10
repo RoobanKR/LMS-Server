@@ -30,8 +30,9 @@
 // object for a server-computed one and everything downstream keeps working.
 
 const crypto = require('crypto');
-const { compare } = require('./compare');
+const { compare, compareReturn } = require('./compare');
 const { decide } = require('./driverInjector');
+const { splitOutput } = require('./javaFunctionDriver');
 
 // Default runtime per language — the versions every Piston install has.
 // Match pistonClient.ts's pinned runtime versions so a submission judged on
@@ -385,6 +386,8 @@ async function judgeOnCompilerService({ language, files, stdins, runTimeoutMs, q
  * @param {Array}  opts.testCases          [{ input, expectedOutput, isHidden, expectedType?, epsilon?, points? }]
  * @param {number} [opts.maxMarks=10]      question's total marks
  * @param {string} [opts.functionName]     explicit function name (from solutions.functionName)
+ * @param {string} [opts.executionType]    the question's Execution Setup ('function' | 'fullProgram')
+ * @param {object} [opts.functionContract] the question's function contract ({ functionName, … })
  * @param {number} [opts.runTimeoutMs=5000]
  * @param {string} [opts.version]          Piston version the exercise picked (default when omitted)
  *
@@ -402,6 +405,8 @@ async function judge(opts) {
     testCases = [],
     maxMarks = 10,
     functionName = null,
+    executionType = null,
+    functionContract = null,
     // 10s ceiling — matches the /api/run/piston clamp, covers Java cold-JVM
     // (~1.5s typical, up to ~5s under Piston queue contention), and still
     // leaves an intentionally-tight bound to catch student infinite loops.
@@ -435,15 +440,43 @@ async function judge(opts) {
     language,
     code: entryFile.content || '',
     functionName,
+    executionType,
+    functionContract,
   });
   push('system', decision.reason);
 
+  // Function-based question whose code can't be called (method renamed,
+  // class Solution removed, parameter type the driver can't build): nothing
+  // runs; every case shows the reason, like a compile error.
+  if (decision.mode === 'error') {
+    push('error', `✗ ${decision.error}`);
+    const perCaseErr = testCases.map((tc, i) => ({
+      index: i, passed: false, hidden: !!tc.isHidden,
+      input: String(tc.input ?? ''), expectedOutput: String(tc.expectedOutput ?? ''),
+      actualOutput: decision.error, timeMs: 0, verdict: 'CE',
+    }));
+    push('info', `🏁 Passed 0/${testCases.length} — Score: 0/${maxMarks}`);
+    return {
+      passed: 0, total: testCases.length, score: 0, maxMarks, status: 'submitted',
+      perCase: perCaseErr, mode: 'error', fnName: decision.fnName, injected: false, log,
+    };
+  }
+
   // Build the Piston file set once. Entry file first (Piston runs files[0]),
-  // entry content is the driver-augmented version when we injected one.
+  // entry content is the driver-augmented version when we injected one. A
+  // Function-based Java program is always Main.java (its launcher is the only
+  // public class), in the entry file's folder.
+  const entryNameFor = (f) => {
+    const clean = String(f.path || f.filename || '').replace(/^\/+/, '');
+    const dir = clean.includes('/') ? clean.slice(0, clean.lastIndexOf('/') + 1) : '';
+    return `${dir}${decision.entryName}`;
+  };
   const buildPistonFiles = () => {
     const ordered = [entryFile, ...files.filter((_, i) => i !== entryIdx)];
     return ordered.map((f, i) => ({
-      name: pistonFilename(language, f.path || f.filename, i === 0 ? decision.fullCode : (f.content || '')),
+      name: i === 0 && decision.entryName
+        ? entryNameFor(f)
+        : pistonFilename(language, f.path || f.filename, i === 0 ? decision.fullCode : (f.content || '')),
       content: i === 0 ? decision.fullCode : (f.content || ''),
     }));
   };
@@ -478,6 +511,12 @@ async function judge(opts) {
     let ok = false;
     let actual = '';
     let verdict = 'WA';
+    let printed; // Function-based questions: what the student's own code printed
+
+    const stderrTailOf = (res) => {
+      const lines = String(res.stderr || '').split('\n').map((l) => l.trim()).filter(Boolean);
+      return lines[lines.length - 1] || '';
+    };
 
     if (r.networkError) {
       verdict = 'JE'; // judge error
@@ -495,6 +534,43 @@ async function judge(opts) {
       verdict = 'TLE';
       actual = '(time limit exceeded)';
       push('error', `✗ ${label} — Time Limit Exceeded`);
+    } else if (decision.resultMarker) {
+      // Function-based question: only the returned value is compared; the
+      // student's own prints are kept apart (perCase.printed).
+      const out = splitOutput(r.stdout, decision.resultMarker);
+      printed = String(out.printed || '').slice(0, 4000);
+      // Piston runs Java in source-file mode, so a compile error arrives on
+      // the run's stderr ("…Main.java:5: error: ';' expected … error:
+      // compilation failed") instead of as a compile stage.
+      const errText = String(r.stderr || '');
+      const javacLine = out.result === null && /error: compilation failed/.test(errText)
+        ? (errText.split('\n').find((l) => /\.java:\d+: error:/.test(l)) || '')
+          .trim().replace(/^.*?[A-Za-z0-9_$]+\.java:(\d+: error:)/, 'Main.java:$1')
+        : '';
+      if (javacLine) {
+        verdict = 'CE';
+        actual = `compile: ${javacLine}`;
+        push('error', `✗ ${label} failed — ${actual}`);
+      } else if (out.result === null) {
+        verdict = 'RE';
+        actual = stderrTailOf(r)
+          || (r.exitCode === 0 || r.exitCode === null
+            ? 'The program ended before the method returned (System.exit?).'
+            : `runtime error (exit ${r.exitCode})`);
+        push('error', `✗ ${label} — Runtime Error: ${actual}`);
+      } else {
+        actual = out.result;
+        ok = compareReturn(out.result, expected);
+        verdict = ok ? 'AC' : 'WA';
+        if (ok) {
+          passed++;
+          push('success', `✓ ${label} passed`);
+        } else if (tc.isHidden) {
+          push('error', `✗ ${label} failed`);
+        } else {
+          push('error', `✗ ${label} failed — expected: ${expected} | got: ${actual || '(empty)'}`);
+        }
+      }
     } else if (r.exitCode !== 0 && r.exitCode !== null && !r.stdout) {
       verdict = 'RE';
       // Pull the LAST non-empty stderr line — Python throws that as the
@@ -546,6 +622,7 @@ async function judge(opts) {
       actualOutput: actual,
       timeMs: r.timeMs || 0,
       verdict,
+      ...(printed !== undefined ? { printed } : {}),
     });
   }
 

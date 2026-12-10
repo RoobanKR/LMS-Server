@@ -28,6 +28,8 @@
 //     generics, custom classes) fall through to stdio mode with a clear
 //     "type not supported" reason.
 
+const javaFunctionDriver = require('./javaFunctionDriver');
+
 // ─── Stdin markers per language (student wrote a full program) ────────────
 const STDIO_MARKERS = {
   python:     [/\binput\s*\(/, /\bsys\.stdin\b/, /\bopen\s*\(/, /\braw_input\s*\(/],
@@ -416,11 +418,33 @@ function injectGo(src, driverBody) {
  * @param {string} p.language
  * @param {string} p.code
  * @param {string} [p.functionName]
- * @returns {{ mode: 'stdio'|'function', fullCode: string, injected: boolean, fnName: string|null, reason: string }}
+ * @param {string} [p.executionType]     the question's Execution Setup: 'function' | 'fullProgram'
+ * @param {object} [p.functionContract]  { functionName, returnType, params[] } from the question form
+ * @returns {{ mode: 'stdio'|'function'|'error', fullCode: string, injected: boolean, fnName: string|null, reason: string,
+ *            resultMarker?: string, entryName?: string, error?: string, params?: Array<{name:string,type:string}> }}
  */
-function decide({ language, code, functionName }) {
+function decide({ language, code, functionName, executionType, functionContract }) {
   const lang = (language || '').toLowerCase();
   const src = String(code || '');
+
+  // Function-based Java question (LeetCode style): the student writes only
+  // class Solution with the method; a hidden main calls it once per test case
+  // (services/javaFunctionDriver.js). A student who wrote a full program with
+  // main() anyway falls through and runs as written.
+  if (lang === 'java' && executionType === 'function') {
+    const fn = String((functionContract && functionContract.functionName) || functionName || '').trim();
+    const built = javaFunctionDriver.build(src, { functionName: fn });
+    if (built.ok) {
+      return {
+        mode: 'function', fullCode: built.code, injected: true, fnName: built.method,
+        resultMarker: built.marker, entryName: 'Main.java', params: built.params,
+        reason: `Function test: calls ${built.className}.${built.method}(${built.params.map((p) => `${p.type} ${p.name}`).join(', ')}) once per test case (one value per input line)`,
+      };
+    }
+    if (built.error) {
+      return { mode: 'error', fullCode: src, injected: false, fnName: fn || null, reason: built.error, error: built.error };
+    }
+  }
 
   if (looksLikeStdio(lang, src)) {
     return {

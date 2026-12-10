@@ -252,6 +252,8 @@ exports.judgeSlideQuestion = async (req, res) => {
       testCases,
       maxMarks,
       functionName: question?.solutions?.functionName || null,
+      executionType: question?.executionType || null,
+      functionContract: question?.functionContract || null,
       runTimeoutMs: 8000,
       version: version || null,
       queueToken: typeof queue_token === "string" ? queue_token : null,
