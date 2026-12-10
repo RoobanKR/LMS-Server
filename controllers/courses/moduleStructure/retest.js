@@ -6,6 +6,39 @@ const ExamSession = require("../../../models/Courses/moduleStructure/ExamSession
 const { isStaffUser } = require("../../../utils/staffAccess");
 const { trainersForStudent } = require("../../../utils/notificationRouting");
 const socketIO = require("../../../utils/socket");
+const CourseStructure = require("../../../models/Courses/courseStructureModal");
+const { mergeSectionAcrossBatches } = require("../../../utils/pedagogyScope");
+
+const NODE_MODELS = ["Module1", "SubModule1", "Topic1", "SubTopic1"];
+
+// True when the student sits in one of the course's batches. Such a student
+// is on Manage Users' list (exerciseAndQuestion.js getEnrolledStudentsForExercise
+// adds the roster) even before they first open the course.
+async function onCourseRoster(courseId, userId) {
+  const course = await CourseStructure.findById(courseId).select("batchAndParticipants").lean();
+  return (course?.batchAndParticipants || []).some((b) =>
+    !b?.archivedBySync &&
+    (b.users || []).some((m) => String(m?.user?._id || m?.user || "") === String(userId)));
+}
+
+// The pedagogy map KEY the exercise is stored under (e.g. "assesment") — the
+// key the student's test page files answers under. Manage Users sends the
+// LABEL ("Assesment"); a new record filed under the label is never read by
+// the test. Looks on `nodeId` when given, else across the course's nodes.
+async function pedagogyKeyOf({ courseId, nodeId, exerciseId, category }) {
+  const query = nodeId && mongoose.isValidObjectId(String(nodeId)) ? { _id: nodeId } : { courses: courseId };
+  for (const name of NODE_MODELS) {
+    let Model;
+    try { Model = mongoose.model(name); } catch { continue; }
+    const docs = await Model.find(query).select(`pedagogy.${category} batchPedagogy`).lean();
+    for (const doc of docs) {
+      for (const [key, list] of mergeSectionAcrossBatches(doc, category)) {
+        if (Array.isArray(list) && list.some((e) => e && String(e._id) === String(exerciseId))) return key;
+      }
+    }
+  }
+  return null;
+}
 
 
 // ── POST /retest/request — student submits a retest request ──────────────────
@@ -192,6 +225,7 @@ exports.unlockAssessment = async (req, res) => {
       retestStart,
       retestEnd,
       requestId,
+      nodeId,
     } = req.body;
 
     if (!targetUserId || !courseId || !exerciseId || !subcategory) {
@@ -206,13 +240,23 @@ exports.unlockAssessment = async (req, res) => {
       return res.status(404).json({ success: false, message: "Student not found" });
     }
 
-    const courseIndex = user.courses.findIndex(
+    let courseIndex = user.courses.findIndex(
       (c) => c.courseId && c.courseId.toString() === courseId
     );
     if (courseIndex === -1) {
-      return res
-        .status(404)
-        .json({ success: false, message: "Student is not enrolled in this course" });
+      // In a batch of this course but never opened it: no `courses` entry
+      // yet. Create it, as the first answer save would (answer.js), so the
+      // Unlock can be stored. Someone on no batch of the course is refused.
+      if (!(await onCourseRoster(courseId, targetUserId))) {
+        return res
+          .status(404)
+          .json({ success: false, message: "Student is not enrolled in this course" });
+      }
+      user.courses.push({
+        courseId: new mongoose.Types.ObjectId(courseId),
+        answers: { I_Do: new Map(), We_Do: new Map(), You_Do: new Map() },
+      });
+      courseIndex = user.courses.length - 1;
     }
 
     const userCourse = user.courses[courseIndex];
@@ -229,6 +273,7 @@ exports.unlockAssessment = async (req, res) => {
     // stayed submitted and the student never got Start back. Find the bucket
     // already holding this exercise, preferring the one with answers in it.
     let bucketKey = subcategory;
+    let hasRecord = false;
     if (typeof categoryMap.entries === "function") {
       let best = null;
       for (const [key, arr] of categoryMap.entries()) {
@@ -238,7 +283,17 @@ exports.unlockAssessment = async (req, res) => {
           best = { key, count: (ex.questions || []).length };
         }
       }
-      if (best) bucketKey = best.key;
+      if (best) { bucketKey = best.key; hasRecord = true; }
+    }
+    // No attempt on record (missed the test): file the new record where the
+    // student's test page will look for it.
+    if (!hasRecord) {
+      try {
+        const key = await pedagogyKeyOf({ courseId, nodeId, exerciseId, category });
+        if (key) bucketKey = key;
+      } catch (e) {
+        console.error("unlock: pedagogy key lookup failed:", e.message);
+      }
     }
 
     let exercisesArray = categoryMap.get(bucketKey) || [];
