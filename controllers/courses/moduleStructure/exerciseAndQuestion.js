@@ -6047,6 +6047,29 @@ exports.getUserExerciseGradeAnalytics = async (req, res) => {
       console.log(`  Using fallback 70% threshold: ${overallPercentage}% >= 70% = ${isPassing}`);
     }
 
+    // Does this test group its questions by difficulty? Only a level-wise one does: Programming / Other
+    // "Level based" or "Selection level" (in the test or in any of its sections), or MCQ level-specific
+    // scoring. A General test — every MCQ test Create Assessment makes, and Programming / Other "General" —
+    // has no levels, and each question's `difficulty` above falls back to 'medium', so the grade page would
+    // put every question under Medium. It hides its Difficulty column, filter and Easy/Medium/Hard
+    // breakdown when this is false. Old tests saved with no question configuration count as level-wise
+    // only when a question names its level.
+    const LEVEL_WISE_CONFIG = ['levelBased', 'selectionLevel'];
+    const qConfig = exerciseDetails.questionConfiguration || {};
+    const testSections = Array.isArray(exerciseDetails.sections) ? exerciseDetails.sections.filter(Boolean) : [];
+    const levelCapableConfigs = [
+      qConfig.programmingQuestionConfiguration,
+      qConfig.othersQuestionConfiguration,
+      ...testSections.map((s) => s.programmingConfig),
+    ].filter(Boolean);
+    const hasQuestionConfig = levelCapableConfigs.length > 0 || !!qConfig.mcqQuestionConfiguration ||
+      testSections.some((s) => s.mcqConfig);
+    const usesDifficulty =
+      levelCapableConfigs.some((c) => LEVEL_WISE_CONFIG.includes(c.questionConfigType)) ||
+      qConfig.mcqQuestionConfiguration?.scoringType === 'levelSpecific' ||
+      (!hasQuestionConfig && questionsToMatch.some((q) =>
+        ['easy', 'medium', 'hard'].includes(String(q?.mcqQuestionDifficulty || q?.difficulty || '').toLowerCase())));
+
     // 6. PREPARE RESPONSE
     const response = {
       success: true,
@@ -6066,7 +6089,8 @@ exports.getUserExerciseGradeAnalytics = async (req, res) => {
           foundInSubcategory: foundSubcategory || foundInEntity?.subcategory,
           entity: foundInEntity,
           passingMarks: passingMarks,
-          totalMarks: totalMaxScore
+          totalMarks: totalMaxScore,
+          usesDifficulty
         },
         summary: {
           totalQuestions: questionsToMatch.length,
