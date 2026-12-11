@@ -14,6 +14,9 @@ const ProctorMessage = require("../../../models/Courses/moduleStructure/ProctorM
 const { pocCourseFilter, roleNamesOf, normalizeRoleName } = require("../../../utils/pocScope");
 const { isStudentUser } = require("../../../utils/batchResources");
 const assignmentPresence = require("../../../utils/assignmentPresence");
+const AssessmentAcknowledgement = require("../../../models/Courses/moduleStructure/AssessmentAcknowledgementModel");
+const { timerSnapshot, countedAcknowledgement } = require("../../../utils/liveDashboardTiming");
+const socketIO = require("../../../utils/socket");
 
 // A batch's `users[]` is NOT a student list. Enrolling staff there is
 // deliberate — a trainer serves several batches and attendance's role
@@ -376,6 +379,19 @@ exports.getLiveDashboard = async (req, res) => {
 
     const sessionByStudent = new Map(sessions.map((s) => [s.studentId.toString(), s]));
 
+    // Present = ticked "I've read the instructions" on the test day (or
+    // started). Only ticks that count for this window are sent.
+    const acks = await AssessmentAcknowledgement.find({ assessmentId: String(assessmentId) })
+      .select("studentId acknowledgedAt firstAcknowledgedAt")
+      .lean();
+    const ackByStudent = new Map();
+    for (const a of acks) {
+      const at = countedAcknowledgement(a, startDate, endDate);
+      if (at) ackByStudent.set(String(a.studentId), at);
+    }
+    // One clock reading for every row, sent along so the page can count down.
+    const nowMs = Date.now();
+
     // For seeding from persisted answers we need the full user docs.
     const userIds = participants.map((u) => u._id);
     const users = await User.find({ _id: { $in: userIds } }).select("courses").lean();
@@ -418,6 +434,7 @@ exports.getLiveDashboard = async (req, res) => {
     // per-institution userId series (PSG0001 etc.) so the Reg. No. column
     // never renders "—" for a legitimately enrolled learner.
     studentDisplayId: u.rollNumber || u.userId || "",
+    acknowledgedAt: ackByStudent.get(id) || null,
   };
   if (session) {
     const completed = session.completedCount || 0;
@@ -467,6 +484,9 @@ exports.getLiveDashboard = async (req, res) => {
 
       terminationReason:
         session.terminationReason || null,
+
+      // Timer column: started time + the student's own clock right now.
+      ...timerSnapshot(session, nowMs),
     };
   }
 
@@ -541,6 +561,7 @@ exports.getLiveDashboard = async (req, res) => {
       courseName: course?.courseName || "",
       startDate,
       endDate,
+      serverNow: new Date(nowMs),
       totalStudents: students.length,
       students,
       // True when the list is narrowed to this trainer's batches — the page
@@ -575,6 +596,109 @@ exports.assignmentRowState = async ({ assessmentId, studentId, courseId, nodeId,
     submitted: seed.submitted,
     ...(isAssignmentFinished(entry, resolved.exercise) ? { attemptStatus: "submitted" } : {}),
   };
+};
+
+// ─── Timer + attendance refresh ──────────────────────────────────────────────
+// The test window (for counting ticks), resolved through the node the caller
+// names and kept for a minute — the Live Dashboard asks every 20 s.
+const windowCache = new Map(); // key → { at, startDate, endDate }
+const WINDOW_TTL_MS = 60 * 1000;
+async function exerciseWindow(assessmentId, nodeType, nodeId, category) {
+  const key = [assessmentId, nodeType || "", nodeId || "", category || ""].join("|");
+  const hit = windowCache.get(key);
+  if (hit && Date.now() - hit.at < WINDOW_TTL_MS) return hit;
+  let startDate = null;
+  let endDate = null;
+  if (nodeType && nodeId) {
+    const resolved = await resolveExercise(assessmentId, nodeType, nodeId, category).catch(() => null);
+    startDate = resolved?.exercise?.availabilityPeriod?.startDate || null;
+    endDate = resolved?.exercise?.availabilityPeriod?.endDate || null;
+  }
+  const value = { at: Date.now(), startDate, endDate };
+  windowCache.set(key, value);
+  if (windowCache.size > 500) windowCache.delete(windowCache.keys().next().value);
+  return value;
+}
+
+// GET /api/assessment/live-dashboard/timers
+//   ?assessmentId&nodeId&nodeType&category
+// Every student with an attempt or a counted tick: the timer fields and the
+// tick time. The page merges them into its rows (others: no timer, absent).
+exports.getLiveDashboardTimers = async (req, res) => {
+  try {
+    const { assessmentId, nodeId, nodeType, category, tabType } = req.query;
+    if (!assessmentId) {
+      return res.status(400).json({ message: [{ key: "error", value: "assessmentId is required" }] });
+    }
+    const id = String(assessmentId);
+    const win = await exerciseWindow(id, nodeType, nodeId, category || tabType);
+    const [sessions, acks] = await Promise.all([
+      ExamSession.find({ assessmentId: id })
+        .select("studentId startedAt joinedAt totalDurationSeconds usedSeconds activeSince lastBeatAt lastSubmittedAt status submittedAt")
+        .lean(),
+      AssessmentAcknowledgement.find({ assessmentId: id })
+        .select("studentId acknowledgedAt firstAcknowledgedAt")
+        .lean(),
+    ]);
+    const nowMs = Date.now();
+    const rows = new Map();
+    for (const s of sessions) {
+      const sid = String(s.studentId);
+      rows.set(sid, { studentId: sid, ...timerSnapshot(s, nowMs), acknowledgedAt: null });
+    }
+    for (const a of acks) {
+      const at = countedAcknowledgement(a, win.startDate, win.endDate);
+      if (!at) continue;
+      const sid = String(a.studentId);
+      rows.set(sid, { ...(rows.get(sid) || { studentId: sid }), acknowledgedAt: at });
+    }
+    return res.status(200).json({ serverNow: new Date(nowMs), students: Array.from(rows.values()) });
+  } catch (err) {
+    console.error("getLiveDashboardTimers error:", err);
+    return res.status(500).json({ message: [{ key: "error", value: `Internal server error: ${err.message}` }] });
+  }
+};
+
+// POST /api/assessment/acknowledge
+//   { assessmentId, courseId?, nodeId?, nodeType?, category? }
+// The student ticked "I've read the instructions" on the You Do instructions
+// page. Stored per (assessment, student); the Live Dashboard hears it at once.
+exports.acknowledgeAssessment = async (req, res) => {
+  try {
+    const studentId = String(req.user?._id || "");
+    const { assessmentId, courseId, nodeId, nodeType, category } = req.body || {};
+    if (!studentId) return res.status(401).json({ success: false, message: "Unauthenticated" });
+    if (!assessmentId) return res.status(400).json({ success: false, message: "assessmentId is required" });
+    const id = String(assessmentId);
+    const now = new Date();
+    const filter = { assessmentId: id, studentId };
+    const update = {
+      $set: { acknowledgedAt: now, ...(courseId ? { courseId: String(courseId) } : {}) },
+      $setOnInsert: { firstAcknowledgedAt: now },
+    };
+    let doc;
+    try {
+      doc = await AssessmentAcknowledgement.findOneAndUpdate(filter, update, { upsert: true, new: true }).lean();
+    } catch (e) {
+      // Two ticks raced on the unique index — the row exists now.
+      if (!e || e.code !== 11000) throw e;
+      doc = await AssessmentAcknowledgement.findOneAndUpdate(filter, { $set: update.$set }, { new: true }).lean();
+    }
+    const win = await exerciseWindow(id, nodeType, nodeId, category);
+    const at = countedAcknowledgement(doc, win.startDate, win.endDate);
+    if (at) {
+      try {
+        socketIO.getIO().to(`assessment_${id}_teachers`).emit("dashboard:student_update", {
+          studentId,
+          acknowledgedAt: at,
+        });
+      } catch { /* socket not up — the page's 20 s refresh picks it up */ }
+    }
+    return res.status(200).json({ success: true, acknowledgedAt: doc?.acknowledgedAt || now, present: !!at });
+  } catch (err) {
+    console.error("acknowledgeAssessment error:", err);
+    return res.status(500).json({ success: false, message: "Failed to record the acknowledgement" });
+  }
 };
 
 // ─── GET /api/assessment/student-details ─────────────────────────────────────
