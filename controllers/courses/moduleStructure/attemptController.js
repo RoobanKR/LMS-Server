@@ -516,6 +516,27 @@ exports.finaliseAttempt = async (req, res) => {
     session.lastSubmittedAt = now;
     await session.save();
 
+    // Tell the trainer pages (Live Dashboard, Manage Users) at once. Every
+    // test page submits through here, but only some also send the socket
+    // "student:submitted" — the Programming, DB-query and frontend editors
+    // don't — so without this their submits showed only after a refresh.
+    // Same shape as liveDashboardSocket's student:submitted broadcast.
+    try {
+      const io = socketIO.getIO && socketIO.getIO();
+      const begun = session.joinedAt || session.startedAt;
+      const sec = begun ? Math.round((now.getTime() - new Date(begun).getTime()) / 1000) : NaN;
+      io.to(`assessment_${session.assessmentId}_teachers`).emit('dashboard:student_update', {
+        studentId: session.studentId,
+        inProgress: false,
+        submitted: true,
+        attemptStatus: 'submitted',
+        terminationReason: session.terminationReason,
+        durationSeconds: Number.isFinite(sec) && sec >= 0 ? sec : null,
+      });
+    } catch (e) {
+      console.error('[attempt.finalise] broadcast failed:', e && e.message ? e.message : e);
+    }
+
     return res.json({ success: true, attempt: serialiseAttempt(session), alreadyFinal: false });
   } catch (err) {
     console.error('[attempt.finalise] error:', err);
