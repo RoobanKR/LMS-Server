@@ -8,9 +8,15 @@ const {
   getMessages,
   markMessagesRead,
   getLiveSessionsList,
+  getLiveDashboardTimers,
+  acknowledgeAssessment,
 } = require("../../../controllers/courses/moduleStructure/liveDashboard");
 
 router.get("/api/assessment/live-dashboard", userAuth, getLiveDashboard);
+// Timer + Present/Absent refresh (the page asks every 20 s).
+router.get("/api/assessment/live-dashboard/timers", userAuth, getLiveDashboardTimers);
+// The student ticked "I've read the instructions" (You Do instructions page).
+router.post("/api/assessment/acknowledge", userAuth, acknowledgeAssessment);
 router.get("/api/assessment/student-details", userAuth, getStudentDetails);
 router.get("/api/assessment/messages", userAuth, getMessages);
 router.post("/api/assessment/messages/read", userAuth, markMessagesRead);

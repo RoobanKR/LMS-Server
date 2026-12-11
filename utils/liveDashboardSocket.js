@@ -18,6 +18,7 @@ function dashboardController() {
 // Going offline no longer arms the resume-permission gate (2026-12-06):
 // closing and reopening a test resumes it straight away.
 const attemptClock = require("./attemptClock");
+const { timerSnapshot } = require("./liveDashboardTiming");
 
 const room = (assessmentId) => `assessment_${assessmentId}_teachers`;
 
@@ -229,6 +230,7 @@ function startExpirySweep(io) {
           attemptStatus: 'terminated',
           terminationReason: 'timer',
           lastActivity: fmtActivity(s.lastActivityAt),
+          ...timerSnapshot(s, now.getTime()),
         });
       }
     } catch (e) {

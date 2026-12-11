@@ -48,6 +48,7 @@ async function ownRetestWindow(userId, exerciseId, courseId) {
   }
 }
 const attemptClock = require('../../../utils/attemptClock');
+const { timerSnapshot } = require('../../../utils/liveDashboardTiming');
 const { attemptsAllowedOf } = require('../../../utils/attemptLimit');
 
 const Module1 = mongoose.model('Module1');
@@ -202,6 +203,19 @@ function broadcastResumeStateChange(session, extra = {}) {
   } catch { /* ignore */ }
 }
 
+// Live Dashboard Timer column: the attempt's started time + clock, sent the
+// moment it starts, resumes or ends. Best-effort, like the broadcast above.
+function broadcastTimer(session) {
+  try {
+    const io = socketIO.getIO && socketIO.getIO();
+    if (!io || !session) return;
+    io.to(`assessment_${session.assessmentId}_teachers`).emit('dashboard:student_update', {
+      studentId: String(session.studentId),
+      ...timerSnapshot(session, Date.now()),
+    });
+  } catch { /* ignore */ }
+}
+
 // ─── POST /courses/attempt/start ───────────────────────────────────────────
 // Body: { exerciseId, courseId, nodeId, nodeType, subcategory, category?='You_Do',
 //         totalQuestions?, durationMinutesHint? }
@@ -307,6 +321,7 @@ exports.startAttempt = async (req, res) => {
       attemptClock.openStretch(existing, now);
       await existing.save();
       if (wasGated) broadcastResumeStateChange(existing);
+      broadcastTimer(existing);
       return res.json({
         success: true,
         attempt: serialiseAttempt(existing),
@@ -350,6 +365,7 @@ exports.startAttempt = async (req, res) => {
       activeSince: now,
       lastBeatAt: now,
     });
+    broadcastTimer(created);
 
     return res.json({
       success: true,
@@ -515,6 +531,7 @@ exports.finaliseAttempt = async (req, res) => {
     // final submit" duration the student saw).
     session.lastSubmittedAt = now;
     await session.save();
+    broadcastTimer(session);
 
     // Tell the trainer pages (Live Dashboard, Manage Users) at once. Every
     // test page submits through here, but only some also send the socket
