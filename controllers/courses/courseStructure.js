@@ -1,6 +1,7 @@
 const CourseStructure = require("../../models/Courses/courseStructureModal");
 const CourseStructureDynamic = require("../../models/dynamicContent/courseStructureDynamicModal");
 const mongoose = require("mongoose");
+const { trialIdsOf } = require("../../utils/trialUsers");
 // Approval-workflow count needs to walk the pedagogy maps on each entity type.
 require("../../models/Courses/moduleStructure/moduleModal");
 require("../../models/Courses/moduleStructure/subModuleModal");
@@ -1552,7 +1553,7 @@ exports.getCourseStructure = async (req, res) => {
             "courseName courseCode courseImage clientId clientName mappingId coursePath " +
             "serviceType serviceModal category courseLevel courseDuration " +
             "status createdAt updatedAt institution approvalHierarchy " +
-            "batchAndParticipants.users.user" +
+            "batchAndParticipants.users.user batchAndParticipants.users.isTrial" +
             // What batch-wise resources resolve against (reportExerciseCount).
             " batchAndParticipants._id batchAndParticipants.batchName batchAndParticipants.section " +
             "batchAndParticipants.archivedBySync batchResources" +
@@ -1736,10 +1737,17 @@ exports.getCourseStructure = async (req, res) => {
     // pass that already populates batchAndParticipants, so the client doesn't
     // have to walk every batch.
     // Distinct by user id: a student sitting two batches is one participant.
+    const viewerId = String(req.user?._id || "");
     const populatedCourses = courseStructures.map((course) => {
       const moduleCount = moduleCountByCourse.get(course._id.toString()) || 0;
+      // Trial participants (utils/trialUsers) take part but are left out of
+      // the Students count, the report gate and the roster this list hands to
+      // the dashboards and reports — except a trial learner's OWN entry, which
+      // their course list needs to show them the course at all.
+      const trialIds = trialIdsOf(course);
       const seen = new Set();
       const students = new Set();
+      const realLearners = new Set();
       (course.batchAndParticipants || []).forEach((b) => {
         (b.users || []).forEach((u) => {
           const id = u && u.user && (u.user._id || u.user);
@@ -1747,20 +1755,34 @@ exports.getCourseStructure = async (req, res) => {
           const idStr = String(id);
           if (existingUserIds && !existingUserIds.has(idStr)) return;
           seen.add(idStr);
+          if (trialIds.has(idStr)) return;
+          realLearners.add(idStr);
           if (studentUserIds ? studentUserIds.has(idStr) : isStudentUser(u.user)) students.add(idStr);
         });
       });
+      const shown = trialIds.size
+        ? {
+            ...course,
+            batchAndParticipants: (course.batchAndParticipants || []).map((b) => ({
+              ...b,
+              users: (b.users || []).filter((u) => {
+                const idStr = String((u && u.user && (u.user._id || u.user)) || "");
+                return !trialIds.has(idStr) || idStr === viewerId;
+              }),
+            })),
+          }
+        : course;
       // Summary rows drop the roster array once it has been counted —
       // except in `enrolled` mode, where the roster IS the payload's reason
       // for existing (the caller filters courses by "am I in this batch?").
       const base =
         summary && !withEnrollment
-          ? (({ batchAndParticipants, ...rest }) => rest)(course)
-          : course;
+          ? (({ batchAndParticipants, ...rest }) => rest)(shown)
+          : shown;
       // Counted against the roster the Report lists, so a learner who has
       // since been unenrolled cannot unlock a report with no one on it.
       const submitters = submittersByCourse.get(course._id.toString());
-      const hasSubmissions = Boolean(submitters) && [...seen].some((id) => submitters.has(id));
+      const hasSubmissions = Boolean(submitters) && [...realLearners].some((id) => submitters.has(id));
       return {
         ...base,
         moduleCount,
@@ -2991,6 +3013,65 @@ exports.updateParticipantEnrollment = async (req, res) => {
       message: 'Failed to update enrollment',
       error: error.message
     });
+  }
+};
+
+
+// PUT /courses/:courseId/trial-participants  { userIds: [...], isTrial: bool }
+// Marks (or unmarks) people as trial participants of this course. Set on every
+// batch entry they hold in the course, so it follows them across batches; see
+// utils/trialUsers for what a trial participant is left out of.
+exports.setTrialParticipants = async (req, res) => {
+  try {
+    const { courseId } = req.params;
+    const { userIds, isTrial } = req.body || {};
+    const ids = [...new Set((Array.isArray(userIds) ? userIds : []).map(String).filter(Boolean))];
+    if (!ids.length) {
+      return res.status(400).json({ success: false, message: 'Pick at least one participant' });
+    }
+    if (typeof isTrial !== 'boolean') {
+      return res.status(400).json({ success: false, message: 'isTrial must be true or false' });
+    }
+
+    const course = await CourseStructure.findById(courseId);
+    if (!course) {
+      return res.status(404).json({ success: false, message: 'Course not found' });
+    }
+
+    const wanted = new Set(ids);
+    const touched = new Set();
+    const now = new Date();
+    (course.batchAndParticipants || []).forEach(batch => {
+      (batch.users || []).forEach(batchUser => {
+        const uid = batchUser.user ? String(batchUser.user) : '';
+        if (!wanted.has(uid)) return;
+        touched.add(uid);
+        if (batchUser.isTrial === isTrial) return;
+        batchUser.isTrial = isTrial;
+        batchUser.updatedAt = now;
+        batch.updatedAt = now;
+      });
+    });
+
+    if (!touched.size) {
+      return res.status(404).json({ success: false, message: 'None of these people are in this course' });
+    }
+
+    course.updatedAt = now;
+    course.updatedBy = req.user?.id || 'system';
+    await course.save();
+
+    const n = touched.size;
+    const who = `${n} participant${n === 1 ? '' : 's'}`;
+    return res.status(200).json({
+      success: true,
+      message: isTrial ? `${who} marked as trial` : `${who} no longer trial`,
+      updated: [...touched],
+      notFound: ids.filter(id => !touched.has(id)),
+    });
+  } catch (error) {
+    console.error('Error setting trial participants:', error);
+    return res.status(500).json({ success: false, message: 'Failed to update trial participants', error: error.message });
   }
 };
 

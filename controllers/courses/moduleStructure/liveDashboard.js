@@ -14,6 +14,7 @@ const ProctorMessage = require("../../../models/Courses/moduleStructure/ProctorM
 const { pocCourseFilter, roleNamesOf, normalizeRoleName } = require("../../../utils/pocScope");
 const { isStudentUser } = require("../../../utils/batchResources");
 const assignmentPresence = require("../../../utils/assignmentPresence");
+const { trialIdsOf } = require("../../../utils/trialUsers");
 
 // A batch's `users[]` is NOT a student list. Enrolling staff there is
 // deliberate — a trainer serves several batches and attendance's role
@@ -336,10 +337,14 @@ exports.getLiveDashboard = async (req, res) => {
     const batchScoped = trainerBatches.length > 0;
     const visibleBatches = batchScoped ? trainerBatches : allBatches;
 
+    // Trial participants take the test but stay out of this report, its
+    // counts, exports and prints (utils/trialUsers).
+    const trialIds = trialIdsOf(course);
     const flatUsers = visibleBatches
       .flatMap((batch) => batch.users || [])
       .map((p) => p.user)
       .filter((u) => u && u._id)
+      .filter((u) => !trialIds.has(String(u._id)))
       .filter(isStudentParticipant);
     // A user may sit in several batches — list them once only.
     const participants = Array.from(
@@ -549,6 +554,9 @@ exports.getLiveDashboard = async (req, res) => {
       batches: batchScoped
         ? trainerBatches.map((b) => String(b?.batchName || "").trim()).filter(Boolean)
         : [],
+      // Left out of the list above; the page also ignores their live events,
+      // so starting the test does not add them back.
+      excludedIds: [...trialIds],
     });
   } catch (err) {
     console.error("getLiveDashboard error:", err);
@@ -728,12 +736,15 @@ exports.getLiveSessionsList = async (req, res) => {
     // it, and counting them made every assessment card overstate its cohort
     // against the learner list the dashboard actually shows. The roles are
     // resolved in ONE read for every course on the page rather than per row.
+    // Trial participants (utils/trialUsers) are left out of every count here.
+    const trialByCourse = new Map(courses.map((c) => [String(c._id), trialIdsOf(c)]));
     const enrolledIdsOf = (course) => {
+      const trial = trialByCourse.get(String(course._id)) || new Set();
       const ids = new Set();
       for (const b of course.batchAndParticipants || []) {
         for (const u of b.users || []) {
           const uid = u?.user?.toString ? u.user.toString() : u?.user;
-          if (uid) ids.add(String(uid));
+          if (uid && !trial.has(String(uid))) ids.add(String(uid));
         }
       }
       return ids;
@@ -849,6 +860,24 @@ exports.getLiveSessionsList = async (req, res) => {
         if (r._id.status === "submitted") row.submittedCount += r.n;
         else if (r._id.status === "active") row.inProgressCount += r.n;
         else if (r._id.status === "terminated") row.terminatedCount += r.n;
+      }
+      // Take back the trial participants' sessions — each counted against
+      // the course whose trial they are, so one who is a real learner in
+      // another course still counts there.
+      const allTrial = new Set();
+      for (const set of trialByCourse.values()) for (const id of set) allTrial.add(id);
+      if (allTrial.size) {
+        const trialSessions = await ExamSession.find({
+          assessmentId: { $in: ids },
+          studentId: { $in: [...allTrial] },
+        }).select("assessmentId studentId status").lean();
+        for (const t of trialSessions) {
+          const row = sessionsById.get(t.assessmentId);
+          if (!row || !(trialByCourse.get(row.courseId) || new Set()).has(String(t.studentId))) continue;
+          if (t.status === "submitted") row.submittedCount -= 1;
+          else if (t.status === "active") row.inProgressCount -= 1;
+          else if (t.status === "terminated") row.terminatedCount -= 1;
+        }
       }
     }
 

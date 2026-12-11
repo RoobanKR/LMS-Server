@@ -49,6 +49,7 @@ const { cleanLanguageVersions } = require("../../../services/codeJudge");
 const { applySkillsToExercise, skillsForNode } = require("../../../utils/nodeSkills");
 const { isStaffUser } = require("../../../utils/staffAccess");
 const { attemptFacts } = require("../../../utils/attemptState");
+const { trialIdsOf } = require('../../../utils/trialUsers');
 
 // Code Setup (Starter/Solution) — Programming and Database questions store a
 // single code string; Frontend stores { html, css, javascript }. Accept
@@ -7184,6 +7185,10 @@ exports.getEnrolledStudentsForExercise = async (req, res) => {
         batchesOf.set(id, list);
       }
     }
+    // Trial participants stay listed here (they can still be unlocked and
+    // messaged) and carry `isTrial`, so the page labels them and leaves them
+    // out of its reports. See utils/trialUsers.
+    const trialIds = trialIdsOf(course);
 
     // Each student's exam session for this test (made when they click Start),
     // read once for the whole list: Manage Users' Not Started / In Progress /
@@ -7346,6 +7351,7 @@ exports.getEnrolledStudentsForExercise = async (req, res) => {
           enrolledAt: enrolledAt,
           lastAccessed: userCourse?.lastAccessed,
           batches: batchesOf.get(String(user._id)) || [],
+          isTrial: trialIds.has(String(user._id)),
 
           // Started / submitted / still inside the test, and when this
           // student's window closes — Manage Users' status column.

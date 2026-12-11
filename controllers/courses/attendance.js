@@ -139,6 +139,7 @@ const isStudentUser = async (user) => {
 // a date.
 const ProgramCalendar = require("../../models/Courses/ProgramCalendarModel");
 const { calendarKeysFor } = require("../../utils/calendarGroups");
+const { trialIdsOf } = require("../../utils/trialUsers");
 const InstituteHolidayCalendar = require("../../models/InstituteHolidayCalendarModel");
 const {
   SCHEDULE_COURSE_FIELDS,
@@ -960,13 +961,15 @@ exports.getAttendanceOverview = async (req, res) => {
       const windowForBatch = (batchId) =>
         windowOf(calendarsForKeys(courseCalendars, [...calendarKeysFor(c, batchId).filter(Boolean), ""]));
 
+      // Trial participants are left out of attendance (utils/trialUsers).
+      const trialIds = trialIdsOf(c);
       let batches = (c.batchAndParticipants || []).map((b) => {
         const bw = windowForBatch(String(b._id));
         return {
         _id: b._id,
         batchName: b.batchName || "",
         studentCount: (b.users || []).filter((u) =>
-          isStudentId(u?.user?._id || u?.user)
+          isStudentId(u?.user?._id || u?.user) && !trialIds.has(String(u?.user?._id || u?.user || ""))
         ).length,
         markedToday: (marked.get(`${c._id}::${b._id}`) || 0) > 0,
         mine: memberOfBatch(b, uid),

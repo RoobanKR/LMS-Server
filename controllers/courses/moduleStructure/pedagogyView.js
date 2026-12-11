@@ -64,6 +64,7 @@ const {
   resolveViewerBatchId,
 } = require('../../../utils/batchResources');
 const { resolvePedagogyScope } = require('../../../utils/pedagogyScope');
+const { withoutTrialParticipants, trialIdsOf } = require('../../../utils/trialUsers');
 const { isStudentRequester, isExerciseStudentVisible, isExerciseHiddenFromStudents } = require('../../../utils/approvalWorkflow');
 // Topic-completion aggregator — server is authoritative for the sidebar tick.
 // Called after pedagogy filtering (approval + batch scoping) so its counts
@@ -2149,9 +2150,18 @@ exports.studentDashboardAnalyticsOptimized = async (req, res) => {
     });
 
     // Organize participants by course (flattened across all batches)
+    // Trial participants (utils/trialUsers) are left out of these counts and
+    // lists — except the caller's own entry, which their own dashboard reads.
+    const viewerIdStr = String(req.user?._id || '');
     allParticipants.forEach(course => {
+      const trialIds = trialIdsOf(course);
       participantsByCourse[course._id.toString()] = (course.batchAndParticipants || [])
-        .flatMap(batch => batch.users || []);
+        .flatMap(batch => batch.users || [])
+        .filter(p => {
+          if (!trialIds.size) return true;
+          const id = String((p && p.user && (p.user._id || p.user)) || '');
+          return !trialIds.has(id) || id === viewerIdStr;
+        });
       batchCourseById[course._id.toString()] = course;
     });
 
@@ -2330,8 +2340,9 @@ exports.staffStudentAnalytics = async (req, res) => {
     const { institution } = req.user;
     const staffId = req.user._id;
 
-    // Get all courses with participants
-    const courses = await CourseStructure.find({ institution })
+    // Get all courses with participants. Trial participants are left out of
+    // every figure this builds (utils/trialUsers).
+    const courses = (await CourseStructure.find({ institution })
       // batchResources + the batch-name fields feed Resources by Batch, which
       // decides each student's progress denominator (their batch's exercises
       // versus the shared set). Without them every course reads as "no
@@ -2346,7 +2357,7 @@ exports.staffStudentAnalytics = async (req, res) => {
           model: 'Role'
         }
       })
-      .lean();
+      .lean()).map(withoutTrialParticipants);
 
     if (!courses || courses.length === 0) {
       return res.status(200).json({
