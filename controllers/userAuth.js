@@ -537,6 +537,44 @@ module.exports.verifyToken = async (req, res, next) => {
   }
 };
 
+// POST /user/refresh-token — a new login token for the signed-in caller.
+//
+// A token lives 48 h from login (the LMS-token TTL) and nothing renewed it, so
+// a student who signed in two days before a test was signed out in the middle
+// of it: on 11 Dec 2026 (Janatics Technical Assessment 02) five students'
+// answers after that moment were refused with 401 and never stored. The client
+// now asks for a fresh token while the app is open (Client/src/lib/tokenKeeper.ts).
+// The old token is left to expire on its own — other tabs and open sockets may
+// still be using it. Refused, like the login, for an account that is not active.
+module.exports.RefreshToken = async (req, res) => {
+  try {
+    if (req.user.status && req.user.status !== "active") {
+      return res.status(403).json({
+        message: [{ key: "error", value: "Account is not active" }],
+      });
+    }
+    const token = createSecretToken(req.user._id);
+    try {
+      await tokenModal.create({ token });
+    } catch (e) {
+      // Same user, same second → the same JWT, already stored: nothing to add.
+      if (e?.code !== 11000) throw e;
+    }
+    res.cookie("token", token, {
+      httpOnly: true,
+      secure: process.env.NODE_ENV === "production",
+      sameSite: "none",
+      maxAge: 2 * 24 * 60 * 60 * 1000,
+    });
+    return res.status(200).json({ token });
+  } catch (error) {
+    console.error("RefreshToken:", error);
+    return res.status(500).json({
+      message: [{ key: "error", value: "Could not renew the login" }],
+    });
+  }
+};
+
 module.exports.UserLogout = async (req, res) => {
   try {
     const token = req.cookies.token || req.headers.authorization?.split(" ")[1];

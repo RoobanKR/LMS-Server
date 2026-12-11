@@ -15,6 +15,7 @@ const {
   SetMyCodingPlatform,
   DeleteUser,
   UserLogout,
+  RefreshToken,
   UserLogoutAll,
   getAllTokens,
   toggleUserStatus,
@@ -43,6 +44,8 @@ router.post('/user/verify-token', verifyToken, (req, res) => {
   res.status(200).json({ valid: true, user: req.user });
 });
 
+// A fresh login token while the app is open (see RefreshToken).
+router.post('/user/refresh-token', userAuth, RefreshToken);
 router.post('/logout',userAuth, UserLogout);
 router.post('/logout-all',userAuth, UserLogoutAll);
 router.get('/getById/userAccess/:id',userAuth, getUserAccessById);
