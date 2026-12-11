@@ -319,87 +319,95 @@ feedbackSchema.index({ courseId: 1, isActive: 1 });
 feedbackSchema.index({ courseId: 1, isPublished: 1 });
 feedbackSchema.index({ 'studentResponses.studentId': 1, courseId: 1 });
 
+// The statistics a set of responses gives: response count, overall average
+// rating and per-question stats. Used when saving, and by the feedback reports
+// to recount without trial participants (controllers/feedback.js).
+// `averageRating` is null when no response carries an overall rating.
+function computeFeedbackStatistics(studentResponses, questions) {
+    const responsesList = studentResponses || [];
+    const questionList = questions || [];
+    const ratings = responsesList
+        .map(r => r.overallRating)
+        .filter(r => r !== undefined && r !== null);
+    const averageRating = ratings.length > 0
+        ? Number((ratings.reduce((a, b) => a + b, 0) / ratings.length).toFixed(1))
+        : null;
+
+    // Calculate question statistics
+    const questionStatsMap = new Map();
+
+    responsesList.forEach(response => {
+        (response.answers || []).forEach(answer => {
+            if (!questionStatsMap.has(answer.questionText)) {
+                const question = questionList.find(q => q.questionText === answer.questionText);
+                questionStatsMap.set(answer.questionText, {
+                    questionText: answer.questionText,
+                    questionType: answer.questionType || question?.questionType || 'text',
+                    totalResponses: 0,
+                    responses: [],
+                    averageRating: null,
+                    ratingDistribution: new Map(),
+                    wordCount: 0,
+                    averageWordCount: 0
+                });
+            }
+
+            const stats = questionStatsMap.get(answer.questionText);
+            stats.totalResponses++;
+            stats.responses.push(answer.answer);
+
+            // Handle rating questions
+            if (answer.questionType === 'rating' || stats.questionType === 'rating') {
+                const rating = parseFloat(answer.answer);
+                if (!isNaN(rating)) {
+                    const count = stats.ratingDistribution.get(rating.toString()) || 0;
+                    stats.ratingDistribution.set(rating.toString(), count + 1);
+
+                    const sum = stats.responses.reduce((acc, val) => acc + parseFloat(val), 0);
+                    stats.averageRating = Number((sum / stats.responses.length).toFixed(1));
+                }
+            }
+
+            // Handle text questions
+            if (answer.questionType === 'text' || stats.questionType === 'text') {
+                if (typeof answer.answer === 'string') {
+                    const words = answer.answer.trim().split(/\s+/).length;
+                    stats.wordCount += words;
+                    stats.averageWordCount = Math.round(stats.wordCount / stats.totalResponses);
+                }
+            }
+        });
+    });
+
+    const questionStats = Array.from(questionStatsMap.values()).map(stats => ({
+        questionText: stats.questionText,
+        questionType: stats.questionType,
+        totalResponses: stats.totalResponses,
+        responses: stats.responses,
+        averageRating: stats.averageRating,
+        ratingDistribution: Object.fromEntries(stats.ratingDistribution),
+        wordCount: stats.wordCount,
+        averageWordCount: stats.averageWordCount
+    }));
+
+    return { totalStudents: responsesList.length, averageRating, questionStats };
+}
+feedbackSchema.statics.computeStatistics = computeFeedbackStatistics;
+
 // Pre-save middleware to update statistics
 feedbackSchema.pre('save', function(next) {
     this.updatedAt = Date.now();
-    
+
     if (this.studentResponses && this.studentResponses.length > 0) {
-        this.statistics.totalStudents = this.studentResponses.length;
-        
-        // Calculate overall average rating
-        const ratings = this.studentResponses
-            .map(r => r.overallRating)
-            .filter(r => r !== undefined && r !== null);
-        
-        if (ratings.length > 0) {
-            this.statistics.averageRating = Number(
-                (ratings.reduce((a, b) => a + b, 0) / ratings.length).toFixed(1)
-            );
+        const computed = computeFeedbackStatistics(this.studentResponses, this.questions);
+        this.statistics.totalStudents = computed.totalStudents;
+        // As before: an average is only written when some response rated.
+        if (computed.averageRating !== null) {
+            this.statistics.averageRating = computed.averageRating;
         }
-        
-        // Calculate question statistics
-        const questionStatsMap = new Map();
-        
-        this.studentResponses.forEach(response => {
-            response.answers.forEach(answer => {
-                if (!questionStatsMap.has(answer.questionText)) {
-                    const question = this.questions.find(q => q.questionText === answer.questionText);
-                    questionStatsMap.set(answer.questionText, {
-                        questionText: answer.questionText,
-                        questionType: answer.questionType || question?.questionType || 'text',
-                        totalResponses: 0,
-                        responses: [],
-                        averageRating: null,
-                        ratingDistribution: new Map(),
-                        wordCount: 0,
-                        averageWordCount: 0
-                    });
-                }
-                
-                const stats = questionStatsMap.get(answer.questionText);
-                stats.totalResponses++;
-                stats.responses.push(answer.answer);
-                
-                // Handle rating questions
-                if (answer.questionType === 'rating' || stats.questionType === 'rating') {
-                    const rating = parseFloat(answer.answer);
-                    if (!isNaN(rating)) {
-                        const count = stats.ratingDistribution.get(rating.toString()) || 0;
-                        stats.ratingDistribution.set(rating.toString(), count + 1);
-                        
-                        const sum = stats.responses.reduce((acc, val) => acc + parseFloat(val), 0);
-                        stats.averageRating = Number((sum / stats.responses.length).toFixed(1));
-                    }
-                }
-                
-                // Handle text questions
-                if (answer.questionType === 'text' || stats.questionType === 'text') {
-                    if (typeof answer.answer === 'string') {
-                        const words = answer.answer.trim().split(/\s+/).length;
-                        stats.wordCount += words;
-                        stats.averageWordCount = Math.round(stats.wordCount / stats.totalResponses);
-                    }
-                }
-            });
-        });
-        
-        const questionStatsArray = Array.from(questionStatsMap.values()).map(stats => {
-            const statsObj = {
-                questionText: stats.questionText,
-                questionType: stats.questionType,
-                totalResponses: stats.totalResponses,
-                responses: stats.responses,
-                averageRating: stats.averageRating,
-                ratingDistribution: Object.fromEntries(stats.ratingDistribution),
-                wordCount: stats.wordCount,
-                averageWordCount: stats.averageWordCount
-            };
-            return statsObj;
-        });
-        
-        this.statistics.questionStats = questionStatsArray;
+        this.statistics.questionStats = computed.questionStats;
     }
-    
+
     next();
 });
 

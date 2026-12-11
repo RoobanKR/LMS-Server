@@ -11,6 +11,7 @@ const {
   deleteAddParticipants,
   deleteMultipleParticipants,
   updateParticipantEnrollment,
+  setTrialParticipants,
   getCourseBatches,
   updateBatch,
   deleteBatch,
@@ -35,6 +36,7 @@ router.post("/add-participants/:courseId", scoped, guardCourseWrite(), batchAddP
 router.delete("/delete/participant/:courseId/:userId", scoped, guardCourseWrite(), deleteAddParticipants);
 router.delete("/delete-participants/multiple/:courseId", scoped, guardCourseWrite(), deleteMultipleParticipants);
 router.put('/update-enrollment/:courseId/:participantId', scoped, guardCourseWrite(), updateParticipantEnrollment);
+router.put('/courses/:courseId/trial-participants', scoped, guardCourseWrite(), setTrialParticipants);
 
 router.get("/courses/:courseId/batches", scoped, getCourseBatches);
 router.put("/courses/:courseId/batches/:batchId", scoped, guardCourseWrite(), updateBatch);

@@ -48,6 +48,8 @@ const { cleanLanguageVersions } = require("../../../services/codeJudge");
 // Tests read out with their node's current skills (Python → Java follows the module).
 const { applySkillsToExercise, skillsForNode } = require("../../../utils/nodeSkills");
 const { isStaffUser } = require("../../../utils/staffAccess");
+const { attemptFacts } = require("../../../utils/attemptState");
+const { trialIdsOf } = require('../../../utils/trialUsers');
 
 // Code Setup (Starter/Solution) — Programming and Database questions store a
 // single code string; Frontend stores { html, css, javascript }. Accept
@@ -7192,6 +7194,41 @@ exports.getEnrolledStudentsForExercise = async (req, res) => {
     // cached, so users processed in parallel share the same read.
     const roleDocCache = new Map();
 
+    // Each student's batch names, off the course roster (the same batches the
+    // list above was built from) — Manage Users' Batch filter.
+    const batchesOf = new Map();
+    for (const b of course.batchAndParticipants || []) {
+      if (b?.archivedBySync) continue;
+      const name = String(b?.batchName || '').trim();
+      if (!name) continue;
+      for (const m of b.users || []) {
+        const id = String(m?.user?._id || m?.user || '');
+        if (!id) continue;
+        const list = batchesOf.get(id) || [];
+        if (!list.includes(name)) list.push(name);
+        batchesOf.set(id, list);
+      }
+    }
+    // Trial participants stay listed here (they can still be unlocked and
+    // messaged) and carry `isTrial`, so the page labels them and leaves them
+    // out of its reports. See utils/trialUsers.
+    const trialIds = trialIdsOf(course);
+
+    // Each student's exam session for this test (made when they click Start),
+    // read once for the whole list: Manage Users' Not Started / In Progress /
+    // Completed comes from it (utils/attemptState.js).
+    const sessionByStudent = new Map();
+    if (includeProgress === 'true') {
+      try {
+        const sessions = await ExamSession.find({ assessmentId: String(exerciseId) })
+          .select('studentId status submittedAt inProgress isOnline lastActivityAt startedAt joinedAt createdAt')
+          .lean();
+        for (const s of sessions) sessionByStudent.set(String(s.studentId), s);
+      } catch (e) {
+        console.error('exam sessions for student list failed:', e.message);
+      }
+    }
+
     // 4. Process each user to find their exercise progress with Pass/Fail
     const studentsWithProgress = await Promise.all(
       enrolledInCourse.map(async (user) => {
@@ -7337,6 +7374,14 @@ exports.getEnrolledStudentsForExercise = async (req, res) => {
           role: roleName,
           enrolledAt: enrolledAt,
           lastAccessed: userCourse?.lastAccessed,
+          batches: batchesOf.get(String(user._id)) || [],
+          isTrial: trialIds.has(String(user._id)),
+
+          // Started / submitted / still inside the test, and when this
+          // student's window closes — Manage Users' status column.
+          attempt: includeProgress === 'true'
+            ? attemptFacts(exerciseProgress, sessionByStudent.get(String(user._id)) || null, exerciseDetails.availabilityPeriod)
+            : null,
 
           // Exercise-specific progress with Pass/Fail
           exerciseProgress: includeProgress === 'true' ? {

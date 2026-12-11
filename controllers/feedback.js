@@ -2,6 +2,37 @@ const mongoose = require("mongoose");
 const Feedback = require("../models/FeedbackModal");
 const CourseStructure = require("../models/Courses/courseStructureModal");
 const { isStudentUser } = require("../utils/batchResources");
+const { trialIdsByCourse } = require("../utils/trialUsers");
+
+// Trial participants (utils/trialUsers) answer feedback like anyone else, but
+// their responses stay out of every feedback report, export, print and average.
+// Takes the loaded feedback documents (one or a list) and, IN MEMORY only,
+// drops those responses and recounts the statistics — read paths never save,
+// so nothing stored changes. `viewerId`'s own response is always kept, so a
+// trial learner still sees that they have answered.
+async function hideTrialResponses(feedbacks, viewerId) {
+    const list = (Array.isArray(feedbacks) ? feedbacks : [feedbacks]).filter(Boolean);
+    const withResponses = list.filter((f) => Array.isArray(f.studentResponses) && f.studentResponses.length);
+    if (!withResponses.length) return;
+    const byCourse = await trialIdsByCourse(withResponses.map((f) => String(f.courseId || '')));
+    if (!byCourse.size) return;
+    const viewer = String(viewerId || '');
+    for (const f of withResponses) {
+        const trial = byCourse.get(String(f.courseId || ''));
+        if (!trial) continue;
+        const kept = f.studentResponses.filter((r) => {
+            const sid = String((r && r.studentId) || '');
+            return !trial.has(sid) || sid === viewer;
+        });
+        if (kept.length === f.studentResponses.length) continue;
+        f.studentResponses = kept;
+        const stats = Feedback.computeStatistics(kept, f.questions);
+        if (!f.statistics) f.statistics = {};
+        f.statistics.totalStudents = stats.totalStudents;
+        f.statistics.averageRating = stats.averageRating === null ? 0 : stats.averageRating;
+        f.statistics.questionStats = stats.questionStats;
+    }
+}
 
 // One cohort key: the (phase, batch) pair a feedback form belongs to. The pair,
 // not the batch alone — a phased course repeats its batch names, so "Batch 1"
@@ -300,6 +331,7 @@ exports.getAllFeedback = async (req, res) => {
         const query = Feedback.find(filter).sort({ createdAt: -1 });
         if (summary) query.select('-studentResponses -questions -statistics');
         const feedbacks = await query;
+        if (!summary) await hideTrialResponses(feedbacks, req.user?._id);
 
         // A STUDENT sees only the forms written for their own cohort.
         //
@@ -348,6 +380,7 @@ exports.getFeedbackById = async (req, res) => {
                 message: [{ key: "error", value: "Feedback not found" }] 
             });
         }
+        await hideTrialResponses(feedback, req.user?._id);
 
         return res.status(200).json({
             message: [{ key: "success", value: "Feedback retrieved successfully" }],
@@ -370,6 +403,7 @@ exports.getFeedbackByCourse = async (req, res) => {
             courseId, 
             isActive: true 
         }).sort({ createdAt: -1 });
+        await hideTrialResponses(feedbacks, req.user?._id);
 
         return res.status(200).json({
             message: [{ key: "success", value: "Course feedback retrieved successfully" }],
@@ -628,6 +662,7 @@ exports.getAllStudentResponses = async (req, res) => {
                 message: [{ key: "error", value: "Feedback not found" }] 
             });
         }
+        await hideTrialResponses(feedback, req.user?._id);
 
         return res.status(200).json({
             message: [{ key: "success", value: "All student responses retrieved successfully" }],
@@ -667,6 +702,7 @@ exports.getFeedbackStatistics = async (req, res) => {
                 message: [{ key: "error", value: "Feedback not found" }] 
             });
         }
+        await hideTrialResponses(feedback, req.user?._id);
 
         // Get detailed statistics
         const statistics = {
@@ -717,6 +753,7 @@ exports.getQuestionResponses = async (req, res) => {
                 message: [{ key: "error", value: "Feedback not found" }] 
             });
         }
+        await hideTrialResponses(feedback, req.user?._id);
 
         const responses = feedback.getQuestionResponses(questionText);
 
@@ -774,6 +811,7 @@ exports.getAllStudentResponsesByCourse = async (req, res) => {
             courseId, 
             isActive: true 
         });
+        await hideTrialResponses(feedbacks, req.user?._id);
 
         let allResponses = [];
         let totalResponses = 0;

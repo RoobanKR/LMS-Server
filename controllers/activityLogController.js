@@ -1,6 +1,7 @@
 const ActivityLog = require('../models/ActivityLog');
 const User = require('../models/UserModel');
 const mongoose = require('mongoose');
+const { trialIdsForCourse } = require('../utils/trialUsers');
 const config = require('config');
 const jwt = require('jsonwebtoken');
 const JWT_TOKEN_KEY = config.get('JWT_TOKEN_KEY');
@@ -275,12 +276,14 @@ exports.getCourseActivityLogs = async (req, res) => {
     }
 
     // ── Part A: ActivityLog events for this course ────────────────────────────
-    const logs = await ActivityLog.find({
+    // Trial participants stay out of the course's activity (utils/trialUsers).
+    const trialIds = await trialIdsForCourse(courseId);
+    const logs = (await ActivityLog.find({
       courseId: new mongoose.Types.ObjectId(courseId),
       action: { $in: ['node_visit', 'resource_open', 'method_select', 'activity_select'] },
     })
       .sort({ createdAt: 1 })
-      .lean();
+      .lean()).filter((l) => !trialIds.has(String(l.userId)));
 
     // Group activity logs by userId
     const logsByUser = {};
@@ -322,10 +325,10 @@ exports.getCourseActivityLogs = async (req, res) => {
     }
 
     // ── Part B: Exercise submissions from UserModel answers ───────────────────
-    const users = await User.find(
+    const users = (await User.find(
       { 'courses.courseId': new mongoose.Types.ObjectId(courseId) },
       { firstName: 1, lastName: 1, email: 1, courses: 1 }
-    ).lean();
+    ).lean()).filter((u) => !trialIds.has(String(u._id)));
 
     const studentMap = {};
 
@@ -426,10 +429,15 @@ exports.getCourseActivityLogs = async (req, res) => {
 const REPORT_ACTIONS = ['resource_open', 'exercise_start'];
 const REPORT_SELECT = 'userId userName userEmail action details createdAt';
 
-const reportBase = (courseId) => ({
+// `excluded`: the course's trial participants (utils/trialUsers), whose
+// activity stays out of the report, its export, print and figures.
+const reportBase = (courseId, excluded) => ({
   courseId: new mongoose.Types.ObjectId(courseId),
   action: { $in: REPORT_ACTIONS },
   'details.duration': { $ne: null }, // only completed, measured items
+  ...(excluded && excluded.size
+    ? { userId: { $nin: [...excluded].filter((id) => mongoose.Types.ObjectId.isValid(id)).map((id) => new mongoose.Types.ObjectId(id)) } }
+    : {}),
 });
 
 const RES_TYPE_LABEL = {
@@ -562,8 +570,8 @@ const DURATION_EXPR = { $cond: [{ $isNumber: '$details.duration' }, '$details.du
  * and sending absolute instants keeps the selection identical whatever timezone
  * the server runs in.
  */
-const buildReportFilter = (courseId, query) => {
-  const filter = reportBase(courseId);
+const buildReportFilter = (courseId, query, excluded) => {
+  const filter = reportBase(courseId, excluded);
 
   // aggregate() does NOT cast a filter the way find() does, so the ids are
   // built here and this object is safe to hand to either.
@@ -641,6 +649,8 @@ exports.getCourseReport = async (req, res) => {
     if (!mongoose.Types.ObjectId.isValid(courseId)) {
       return res.status(400).json({ success: false, message: 'Invalid courseId' });
     }
+    // Trial participants' activity stays out of this report (utils/trialUsers).
+    const trialIds = await trialIdsForCourse(courseId);
 
     const wantsPage = req.query.page !== undefined;
     const wantsExport = req.query.export === '1' || req.query.export === 'true';
@@ -649,7 +659,7 @@ exports.getCourseReport = async (req, res) => {
 
     // ── Legacy: the whole course, untouched ──────────────────────────────────
     if (!wantsPage && !wantsExport && !wantsFacets && !wantsStats) {
-      const logs = await ActivityLog.find(reportBase(courseId))
+      const logs = await ActivityLog.find(reportBase(courseId, trialIds))
         .select(REPORT_SELECT)
         .sort({ createdAt: -1 })
         .lean();
@@ -663,7 +673,7 @@ exports.getCourseReport = async (req, res) => {
     // hid them could never be undone.
     if (wantsFacets) {
       const [out] = await ActivityLog.aggregate([
-        { $match: reportBase(courseId) },
+        { $match: reportBase(courseId, trialIds) },
         // $first inside $group takes the first row it sees, so ordering here is
         // what makes the dropdowns list students in the order the page did:
         // most recently active first.
@@ -706,7 +716,7 @@ exports.getCourseReport = async (req, res) => {
       });
     }
 
-    const filter = buildReportFilter(courseId, req.query);
+    const filter = buildReportFilter(courseId, req.query, trialIds);
     const search = searchStages(req.query.search);
 
     // ── Stats: the report's aggregates, over the whole selection ─────────────
@@ -828,7 +838,7 @@ exports.getCourseReport = async (req, res) => {
     // it is what tells the page apart "this course has no measured activity"
     // from "this filter matched none of it", and a filtered count would make
     // the first message appear whenever the second was true.
-    const unfilteredTotal = await ActivityLog.countDocuments(reportBase(courseId));
+    const unfilteredTotal = await ActivityLog.countDocuments(reportBase(courseId, trialIds));
 
     return res.status(200).json({
       success: true,

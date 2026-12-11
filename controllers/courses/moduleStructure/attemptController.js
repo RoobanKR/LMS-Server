@@ -36,6 +36,17 @@ const User = require('../../../models/UserModel');
 const QuestionDraft = require('../../../models/QuestionDraftModel');
 const socketIO = require('../../../utils/socket');
 const { enforceYouDoStartTime } = require('../../../utils/youDoStartGate');
+const { enforceYouDoEndTime, findRetestWindow } = require('../../../utils/youDoWindowGate');
+
+// The caller's own unlock window for the instructions page, or null.
+async function ownRetestWindow(userId, exerciseId, courseId) {
+  try {
+    const w = await findRetestWindow(userId, exerciseId, courseId);
+    return w ? { startDate: w.startDate, endDate: w.endDate } : null;
+  } catch {
+    return null;
+  }
+}
 const attemptClock = require('../../../utils/attemptClock');
 const { timerSnapshot } = require('../../../utils/liveDashboardTiming');
 const { attemptsAllowedOf } = require('../../../utils/attemptLimit');
@@ -321,6 +332,12 @@ exports.startAttempt = async (req, res) => {
     }
 
     // ── First-time start ────────────────────────────────────────────────────
+    // After the test's window has closed, only a student the trainer unlocked
+    // starts it, inside their own start/end (utils/youDoWindowGate.js); an
+    // attempt already running (resume, above) is never cut off here.
+    const closed = await enforceYouDoEndTime({ user: req.user, category, subcategory, nodeId, nodeType, exerciseId, courseId });
+    if (closed) return res.status(closed.status).json(closed.body);
+
     let durationMinutes = await resolveExerciseDuration({ exerciseId, nodeId, nodeType, subcategory, category });
     if (durationMinutes == null) {
       const hint = Number(durationMinutesHint);
@@ -389,10 +406,13 @@ exports.getAttemptState = async (req, res) => {
     if (!exerciseId) return res.status(400).json({ success: false, message: 'exerciseId is required' });
 
     const session = await ExamSession.findOne({ assessmentId: String(exerciseId), studentId: userId });
+    // The caller's own start/end from a trainer's Unlock — the instructions
+    // page opens Start inside it. Another user's request finds none.
+    const retestWindow = await ownRetestWindow(userId, exerciseId, courseId);
     if (!session) {
       return res.json({
         success: true, attempt: null, savedAnswers: [], questionStatuses: [],
-        canResume: false, requiresApproval: false, serverNow: new Date(),
+        canResume: false, requiresApproval: false, retestWindow, serverNow: new Date(),
       });
     }
 
@@ -418,6 +438,7 @@ exports.getAttemptState = async (req, res) => {
       canResume: session.status === 'active',
       // No approval gate: attempt/start always lets an active attempt back in.
       requiresApproval: false,
+      retestWindow,
       serverNow: new Date(),
     });
   } catch (err) {
@@ -511,6 +532,27 @@ exports.finaliseAttempt = async (req, res) => {
     session.lastSubmittedAt = now;
     await session.save();
     broadcastTimer(session);
+
+    // Tell the trainer pages (Live Dashboard, Manage Users) at once. Every
+    // test page submits through here, but only some also send the socket
+    // "student:submitted" — the Programming, DB-query and frontend editors
+    // don't — so without this their submits showed only after a refresh.
+    // Same shape as liveDashboardSocket's student:submitted broadcast.
+    try {
+      const io = socketIO.getIO && socketIO.getIO();
+      const begun = session.joinedAt || session.startedAt;
+      const sec = begun ? Math.round((now.getTime() - new Date(begun).getTime()) / 1000) : NaN;
+      io.to(`assessment_${session.assessmentId}_teachers`).emit('dashboard:student_update', {
+        studentId: session.studentId,
+        inProgress: false,
+        submitted: true,
+        attemptStatus: 'submitted',
+        terminationReason: session.terminationReason,
+        durationSeconds: Number.isFinite(sec) && sec >= 0 ? sec : null,
+      });
+    } catch (e) {
+      console.error('[attempt.finalise] broadcast failed:', e && e.message ? e.message : e);
+    }
 
     return res.json({ success: true, attempt: serialiseAttempt(session), alreadyFinal: false });
   } catch (err) {

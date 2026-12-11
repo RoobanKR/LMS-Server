@@ -62,6 +62,9 @@ const batchUserSchema = new mongoose.Schema({
   department: { type: String, default: "" },
   section: { type: String, default: "" },
   semester: { type: String, default: "" },
+  // A trial / test enrolment: the person can take every activity, but is left
+  // out of every report, export, print and attendance list (utils/trialUsers).
+  isTrial: { type: Boolean, default: false },
 
   joinedAt: {
     type: Date,
