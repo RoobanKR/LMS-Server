@@ -150,9 +150,15 @@ app.use(cors({
   origin: CORS_ORIGINS,
   methods: ["GET", "POST", "PUT", "DELETE","PATCH"],
   credentials: true,
-  exposedHeaders: ["Content-Length", "Authorization"],
+  exposedHeaders: ["Content-Length", "Authorization", "X-Payload-Error"],
 }));
 app.use(cookieParser());
+// Encrypted request bodies: the public key the browser seals them with, and
+// the step that opens them before any route reads req.body. Plain bodies pass
+// through untouched (middlewares/decryptPayload.js).
+const { decryptPayload, payloadKeyRoute } = require("./middlewares/decryptPayload");
+app.get("/api/payload-key", payloadKeyRoute);
+app.use(decryptPayload);
 app.use(express.json());
 app.use(fileUpload({
   limits: { fileSize: 100 * 1024 * 1024 },

@@ -57,3 +57,5 @@ code-files/
 .env
 # Uploaded course content, avatars, recordings and print assets.
 uploads/storage/
+# The server's private key for encrypted request bodies (utils/payloadCrypto.js).
+keys/
