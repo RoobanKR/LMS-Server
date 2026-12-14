@@ -545,6 +545,11 @@ async function attemptLimitExceeded(entry, lookup, category) {
 const holdsOthersAnswer = (q) =>
   !!q && ((Array.isArray(q.othersFiles) && q.othersFiles.length > 0) || !!q.notionPages);
 
+// The MCQ pages (components/mcq.tsx, components/YouDo/mcq.tsx) send each pick
+// with the question's kind as nodeType and a wrong pick as status 'attempted'.
+// No other page sends these kinds.
+const MCQ_PICK_KINDS = new Set(['mcq', 'true_false', 'short_answer', 'essay', 'numeric', 'matching', 'ordering']);
+
 // Attempt settings for the "completed" mark on a Finish (submitAnswer): the
 // exercise's own (utils/attemptLimit — limit OFF → done at the first Finish),
 // the values the browser sent only when the exercise can't be read. 4d77fd2
@@ -977,16 +982,26 @@ exports.submitAnswer = async (req, res) => {
 
       if (existingQuestionIndex === -1) {
         existingExercise.questions.push(questionAnswer);
-      } else if (bringsNoAnswer && holdsOthersAnswer(existingExercise.questions[existingQuestionIndex])) {
-        // Kept as saved: OthersExam's Finish is a flag sent on the last
-        // question with no answer of its own (code '', no othersFiles), and
-        // replacing would drop that question's uploaded files / Notion pages.
+      } else if (bringsNoAnswer && (isTestSubmit || holdsOthersAnswer(existingExercise.questions[existingQuestionIndex]))) {
+        // Kept as saved. The Finish flag (Submit and time-up of the MCQ test,
+        // the We Do MCQ, both combined pages, OthersExam) is sent on the last
+        // question with code '' / score 0 and no answer of its own; it only
+        // closes the test (the exercise fields below). Replacing the question
+        // wiped the student's own saved answer to it: 14 Dec 2026, 54 MCQ
+        // picks lost in two Janatics tests ("Not answered", 0). An Other
+        // answer (uploaded files / Notion pages) is kept on any request that
+        // brings no answer, flag or not.
       } else {
         const existingQuestion = existingExercise.questions[existingQuestionIndex];
         // A navigation/skip save ('attempted'/'skipped') must never downgrade an
         // already-earned score or a 'solved' status. Preserve the prior score and
         // keep a solved question solved, while still saving the latest code.
-        const isNavSave = status === 'attempted' || status === 'skipped';
+        // An MCQ pick is not a navigation save: it is the student's answer as it
+        // stands, so a changed pick replaces the earlier one, mark included.
+        // 14 Dec 2026: picks changed from the right option to a wrong one kept
+        // the mark (Janatics TA02 / TA03).
+        const isMcqPick = MCQ_PICK_KINDS.has(String(nodeType));
+        const isNavSave = !isMcqPick && (status === 'attempted' || status === 'skipped');
         const preservedScore = isNavSave
           ? Math.max(Number(existingQuestion.score) || 0, Number(score) || 0)
           : score;
