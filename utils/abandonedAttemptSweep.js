@@ -81,6 +81,15 @@ const ms = (d) => {
   const t = d ? new Date(d).getTime() : NaN;
   return Number.isFinite(t) ? t : null;
 };
+const sleep = (msec) => new Promise((resolve) => setTimeout(resolve, msec));
+
+// The open working-time log of a student's You Do test (Daily Report).
+const openLogQuery = (userId, exerciseId) => ({
+  userId, action: 'exercise_start', 'details.method': 'You_Do',
+  'details.exerciseId': exerciseId, 'details.duration': null,
+});
+// How long to wait for the log a hand-in opens (it is written after the reply).
+const LOG_WAIT = { tries: 20, ms: 250 };
 
 /** When the student was last on the test: its last heartbeat, answer or move. */
 function leftAt(session) {
@@ -388,9 +397,14 @@ async function handInAttempt({ session, place, decision, now, dryRun, log }) {
   if (!claimed) return { action: 'skip', reason: 'changed' };
 
   // ── Hand in the code (as the student, through the normal hand-in) ──
+  // When no working-time log is open, the hand-in opens one itself, but writes
+  // it after its reply (answer.js trackAssignmentDuration is not awaited): the
+  // log step below then waits for it.
+  let logPending = false;
   if (handIn) {
     const { files, folders } = draftToProject(draft);
     const qRaw = handIn.q.raw || {};
+    const openBefore = await d.ActivityLog.findOne(openLogQuery(user._id, exerciseId)).select('_id').lean();
     const result = await callHandler(d.submitMultipleFiles, {
       user,
       headers: {},
@@ -417,6 +431,7 @@ async function handInAttempt({ session, place, decision, now, dryRun, log }) {
     else clock.$unset = { usedSeconds: 1 };
     await d.ExamSession.updateOne({ _id: session._id, status: 'active' }, clock);
     const ok = result.status === 200 && result.body && result.body.success !== false;
+    logPending = ok && !openBefore;
     const breakdown = ok && result.body.data ? result.body.data.evaluationBreakdown : null;
     const judged = !handIn.expectsJudging || !!(breakdown && breakdown.method);
     if (!ok || !judged) {
@@ -462,10 +477,14 @@ async function handInAttempt({ session, place, decision, now, dryRun, log }) {
   // they had none, the one the hand-in above opened: that one is dated back to
   // the attempt's start so it doesn't count as work done today.
   try {
-    const open = plan.handedInBefore ? null : await d.ActivityLog.findOne({
-      userId: user._id, action: 'exercise_start', 'details.method': 'You_Do',
-      'details.exerciseId': exerciseId, 'details.duration': null,
-    }).sort({ createdAt: -1 });
+    const q = openLogQuery(user._id, exerciseId);
+    let open = plan.handedInBefore ? null : await d.ActivityLog.findOne(q).sort({ createdAt: -1 });
+    const wait = d.logWait || LOG_WAIT;
+    for (let i = 0; !open && logPending && i < wait.tries; i++) {
+      await sleep(wait.ms);
+      open = await d.ActivityLog.findOne(q).sort({ createdAt: -1 });
+    }
+    if (!open && logPending) log.warn(`[attempt.abandoned] ${exerciseId}/${studentId}: the hand-in's working-time log did not show up`);
     if (open) {
       const created = ms(open.createdAt);
       const begun = created != null && created <= left ? created : (ms(session.startedAt) ?? ms(session.joinedAt) ?? left);
