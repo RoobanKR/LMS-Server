@@ -48,4 +48,12 @@ superAdminUserSchema.pre("save", async function (next) {
   }
 });
 
+// Never sent to a browser: the password hash (see models/UserModel.js).
+superAdminUserSchema.set("toJSON", {
+  transform(doc, ret) {
+    delete ret.password;
+    return ret;
+  },
+});
+
 module.exports = mongoose.model("SuperAdmin-User", superAdminUserSchema);

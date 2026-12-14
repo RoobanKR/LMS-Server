@@ -1,5 +1,6 @@
-// Request-body decryption: the server half of the client's
-// src/lib/payloadCrypto.ts, which seals every JSON body the browser sends.
+// Request and reply encryption: the server half of the client's
+// src/lib/payloadCrypto.ts. The browser seals every JSON body it sends (opened
+// here) and asks for every JSON reply sealed (see "Replies" below).
 //
 // Scheme (v1), ECIES over X25519: the browser makes a fresh X25519 key pair
 // per request, derives an AES-256 key from its shared secret with OUR key pair
@@ -106,4 +107,66 @@ function decryptEnvelope(envelope) {
   }
 }
 
-module.exports = { ENCRYPTED_CONTENT_TYPE, PayloadError, loadKey, publicKeyInfo, decryptEnvelope, KEY_FILE };
+// ── Replies ─────────────────────────────────────────────────────────────────
+// A page asks for sealed replies with X-Payload-Key: "<kid>.<its public key>",
+// one X25519 key pair per page load. Both sides derive the same reply key
+// (HKDF-SHA256 over the shared secret, info "lms-response-v1"); each reply is
+// deflated (so it stays small — sealed bytes don't compress) and sealed with
+// ChaCha20-Poly1305 under a fresh random nonce: { v: 1, z?: 1, iv, ct }.
+
+const RESPONSE_INFO = Buffer.from("lms-response-v1");
+const COMPRESS_FROM = 1024;
+/** responseKeyFor(): the header names a key this server no longer holds. */
+const STALE = Symbol("stale-key");
+
+// One page sends the same header on every request: derive its key once.
+const replyKeys = new Map();
+const REPLY_KEYS_MAX = 5000;
+
+/** The reply key for an X-Payload-Key header; null when the header is unusable, STALE for an old key. */
+function responseKeyFor(header) {
+  const [kid, pub, extra] = String(header || "").split(".");
+  if (!kid || !pub || extra !== undefined) return null;
+  const key = loadKey();
+  if (kid !== key.kid) return STALE;
+  const cacheKey = `${key.kid}.${pub}`;
+  const known = replyKeys.get(cacheKey);
+  if (known) return known;
+  const epk = b64(pub);
+  if (!epk || epk.length !== 32) return null;
+  let replyKey;
+  try {
+    const peer = crypto.createPublicKey({
+      key: { kty: "OKP", crv: "X25519", x: epk.toString("base64url") },
+      format: "jwk",
+    });
+    const shared = crypto.diffieHellman({ privateKey: key.privateKey, publicKey: peer });
+    replyKey = Buffer.from(crypto.hkdfSync("sha256", shared, Buffer.concat([epk, key.publicKeyRaw]), RESPONSE_INFO, 32));
+  } catch {
+    return null;
+  }
+  if (replyKeys.size >= REPLY_KEYS_MAX) replyKeys.clear();
+  replyKeys.set(cacheKey, replyKey);
+  return replyKey;
+}
+
+const deflateRaw = require("util").promisify(require("zlib").deflateRaw);
+
+/** Seal one JSON reply for the page that holds `replyKey`. Resolves to the envelope text. */
+async function sealResponse(text, replyKey) {
+  const plain = Buffer.from(text, "utf8");
+  const compressed = plain.length >= COMPRESS_FROM;
+  // Off the main thread (zlib's pool), like compression() itself.
+  const data = compressed ? await deflateRaw(plain) : plain;
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("chacha20-poly1305", replyKey, iv, { authTagLength: TAG_BYTES });
+  const ct = Buffer.concat([cipher.update(data), cipher.final(), cipher.getAuthTag()]);
+  return JSON.stringify(compressed
+    ? { v: 1, z: 1, iv: iv.toString("base64"), ct: ct.toString("base64") }
+    : { v: 1, iv: iv.toString("base64"), ct: ct.toString("base64") });
+}
+
+module.exports = {
+  ENCRYPTED_CONTENT_TYPE, PayloadError, loadKey, publicKeyInfo, decryptEnvelope, KEY_FILE,
+  STALE, responseKeyFor, sealResponse,
+};

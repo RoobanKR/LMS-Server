@@ -153,11 +153,15 @@ app.use(cors({
   exposedHeaders: ["Content-Length", "Authorization", "X-Payload-Error"],
 }));
 app.use(cookieParser());
-// Encrypted request bodies: the public key the browser seals them with, and
-// the step that opens them before any route reads req.body. Plain bodies pass
-// through untouched (middlewares/decryptPayload.js).
+// Encrypted requests and replies: the public key the browser seals with; the
+// step that seals every JSON reply for the page that asked (and drops password
+// hashes from all of them); and the step that opens a sealed body before any
+// route reads req.body. Plain requests pass through untouched
+// (middlewares/encryptResponse.js, middlewares/decryptPayload.js).
 const { decryptPayload, payloadKeyRoute } = require("./middlewares/decryptPayload");
+const { encryptResponse } = require("./middlewares/encryptResponse");
 app.get("/api/payload-key", payloadKeyRoute);
+app.use(encryptResponse);
 app.use(decryptPayload);
 app.use(express.json());
 app.use(fileUpload({
