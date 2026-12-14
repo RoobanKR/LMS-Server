@@ -4147,6 +4147,12 @@ if (isUpdate === 'true' && updateFileId) {
     // Add optional fields if they exist
     if (file.mcqQuestions) updatedFile.mcqQuestions = file.mcqQuestions;
 
+    // The content is unchanged, so everything else the stored file has stays —
+    // its group above all (a renamed file used to leave its group).
+    for (const [key, value] of Object.entries(storedFileFields(file))) {
+      if (!(key in updatedFile) && value !== undefined) updatedFile[key] = value;
+    }
+
     filesArray[fileIndex] = updatedFile;
 
     if (location === 'folder') {
@@ -4209,6 +4215,7 @@ if (isUpdate === 'true' && updateFileId) {
           availableResolutions: ['base'],
           fileDescription: fileDescriptionValue,
           tags: parsedTags.length > 0 ? parsedTags : (file.tags || []),
+          ...groupFieldsOf(file), // a new version stays in the file's group
           fileSettings: {
             showToStudents: showToStudentsValue,
             allowDownload: allowDownloadValue,
@@ -4312,6 +4319,7 @@ if (isUpdate === 'true' && updateFileId) {
           isVideo: false,
           fileDescription: fileDescriptionValue,
           tags: parsedTags.length > 0 ? parsedTags : (file.tags || []),
+          ...groupFieldsOf(file), // a new version stays in the file's group
           fileSettings: {
             showToStudents: showToStudentsValue,
             allowDownload: allowDownloadValue,
@@ -4445,6 +4453,60 @@ if (isUpdate === 'true' && updateFileId) {
 
     // FOLDER UPDATE
    // FOLDER UPDATE
+// GROUP RENAME — a group is the files and pages that share a groupId, plus the
+// folders whose parentGroupId is that id, anywhere in this tab. Each one holds
+// the group's name, so a rename sets it on all of them. A sub-group (its own
+// groupId, with parentGroupId = this group) keeps its own name.
+if (action === 'updateGroup') {
+  const gid = String(groupId || '').trim();
+  const newGroupName = String(groupName || '').trim();
+  if (!gid || !newGroupName) {
+    return res.status(400).json({
+      message: [{ key: "error", value: "groupId and groupName are required to rename a group" }]
+    });
+  }
+
+  // Top-level rows are subdocuments (get/set reach strict:false fields too);
+  // rows inside subfolders are plain objects.
+  const readField = (item, key) => (item && typeof item.get === 'function' ? item.get(key) : item?.[key]);
+  const writeField = (item, key, value) => {
+    if (typeof item.set === 'function') item.set(key, value); else item[key] = value;
+  };
+  let renamedCount = 0;
+  const renameRows = (holder) => {
+    for (const row of [...(readField(holder, 'files') || []), ...(readField(holder, 'pages') || [])]) {
+      if (row && readField(row, 'groupId') === gid) { writeField(row, 'groupName', newGroupName); renamedCount++; }
+    }
+  };
+  const renameInFolders = (folders) => {
+    for (const folder of folders || []) {
+      if (!folder) continue;
+      if (readField(folder, 'parentGroupId') === gid) { writeField(folder, 'groupName', newGroupName); renamedCount++; }
+      renameRows(folder);
+      renameInFolders(readField(folder, 'subfolders'));
+    }
+  };
+  renameRows(pedagogyElement);
+  renameInFolders(pedagogyElement.folders);
+
+  if (renamedCount === 0) {
+    return res.status(404).json({ message: [{ key: "error", value: "Group not found" }] });
+  }
+
+  entity.markModified(`${pedagogyPath}.${section}.${name}.files`);
+  entity.markModified(`${pedagogyPath}.${section}.${name}.folders`);
+  entity.markModified(`${pedagogyPath}.${section}.${name}.pages`);
+  entity.updatedBy = req.user?.email || entity.updatedBy;
+  entity.updatedAt = new Date();
+
+  const updatedEntity = await entity.save();
+
+  return res.status(200).json({
+    message: [{ key: "success", value: `Group renamed to '${newGroupName}'` }],
+    data: updatedEntity,
+  });
+}
+
 if (action === 'updateFolder' && folderName) {
   const pathParts = folderPath ? (Array.isArray(folderPath) ? folderPath : folderPath.split("/").filter(p => p)) : [];
   const originalFolderName = req.body.originalFolderName;
@@ -4989,6 +5051,22 @@ if (action === 'updateFolder' && folderName) {
 };
 
 // Helper function to find file in pedagogy structure
+// ── What a file edit must carry over ─────────────────────────────────────────
+// A file edit rebuilds the stored row from a fixed list of fields. Group
+// membership (groupId / groupName / parentGroupId) was not on that list, so a
+// renamed file — or a new version of it — left its group. Files at the top of
+// a tab or of a folder are subdocuments; fileSchema is strict:false, so their
+// extra fields are only in toObject(). Files deeper down are plain objects.
+const storedFileFields = (file) =>
+  (file && typeof file.toObject === 'function' ? file.toObject() : file) || {};
+const GROUP_FIELDS = ['groupId', 'groupName', 'parentGroupId'];
+const groupFieldsOf = (file) => {
+  const stored = storedFileFields(file);
+  const out = {};
+  for (const key of GROUP_FIELDS) if (stored[key] !== undefined) out[key] = stored[key];
+  return out;
+};
+
 const findFileInPedagogyStructureSafe = (pedagogyElement, fileId) => {
   // Search in root files
   const rootFiles = Array.isArray(pedagogyElement.files) ? pedagogyElement.files : [];
