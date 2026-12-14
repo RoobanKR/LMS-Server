@@ -15,10 +15,15 @@
 //   long as the attempt is still active. A violation, time-up or submit makes
 //   it terminal, and a terminal attempt never reopens. The trainer's Reject
 //   (`rejected`) still keeps a student out until Approve.
+//   After the test's window has closed, an attempt under way can be reopened
+//   for one test-length more (2026-12-14, utils/youDoWindowGate.js
+//   enforceYouDoResumeTime): a student the network cut off near the end still
+//   gets the minutes they had left. A reload of an open page always gets in.
 //
 // Endpoints:
 //   POST  /courses/attempt/start              — idempotent; resumes an active attempt
 //   GET   /courses/attempt/state              — full resume payload (answers, timer, position)
+//   GET   /courses/attempt/open               — the caller's attempts under way (assessment list)
 //   PATCH /courses/attempt/current-question   — debounced position tracking
 //   PATCH /courses/attempt/heartbeat          — the open page's 15 s heartbeat (drives the clock)
 //   POST  /courses/attempt/submit             — terminal, idempotent
@@ -36,7 +41,7 @@ const User = require('../../../models/UserModel');
 const QuestionDraft = require('../../../models/QuestionDraftModel');
 const socketIO = require('../../../utils/socket');
 const { enforceYouDoStartTime } = require('../../../utils/youDoStartGate');
-const { enforceYouDoEndTime, findRetestWindow } = require('../../../utils/youDoWindowGate');
+const { enforceYouDoEndTime, enforceYouDoResumeTime, findRetestWindow } = require('../../../utils/youDoWindowGate');
 
 // The caller's own unlock window for the instructions page, or null.
 async function ownRetestWindow(userId, exerciseId, courseId) {
@@ -306,6 +311,15 @@ exports.startAttempt = async (req, res) => {
         });
       }
 
+      // ── Too late to come back ───────────────────────────────────────────
+      // After the window closed, the attempt reopens for one test-length more
+      // (utils/youDoWindowGate.js); a page open on it right now always gets in.
+      // Refused without writing anything.
+      const late = await enforceYouDoResumeTime({
+        user: req.user, category, subcategory, nodeId, nodeType, exerciseId, courseId, session: existing,
+      });
+      if (late) return res.status(late.status).json(late.body);
+
       // ── Resume ──────────────────────────────────────────────────────────
       // Closing and reopening the test resumes it straight away (2026-12-06),
       // with the time left when it was closed. No approval state keeps a
@@ -444,6 +458,43 @@ exports.getAttemptState = async (req, res) => {
   } catch (err) {
     console.error('[attempt.state] error:', err);
     return res.status(500).json({ success: false, message: 'Failed to load attempt state' });
+  }
+};
+
+// ─── GET /courses/attempt/open?exerciseIds=a,b,c ───────────────────────────
+// The caller's attempts still under way among these tests, with their clock:
+// the student's assessment list offers "Resume Assessment" for them on any
+// computer (and, for one test-length, after the end time — the same rule as
+// enforceYouDoResumeTime). Read-only; only the caller's own sessions.
+const OPEN_LIST_MAX = 200;
+exports.listOpenAttempts = async (req, res) => {
+  try {
+    const userId = String(req.user?._id || '');
+    if (!userId) return res.status(401).json({ success: false, message: 'Unauthenticated' });
+    const ids = [...new Set(String(req.query?.exerciseIds || '')
+      .split(',').map((s) => s.trim()).filter(Boolean))].slice(0, OPEN_LIST_MAX);
+    const now = new Date();
+    const attempts = {};
+    if (ids.length) {
+      const sessions = await ExamSession.find({
+        studentId: userId, assessmentId: { $in: ids }, status: 'active',
+      }).select('assessmentId startedAt joinedAt totalDurationSeconds usedSeconds activeSince lastBeatAt lastSubmittedAt serverExpiresAt currentQuestionId').lean();
+      for (const s of sessions) {
+        const total = Number(s.totalDurationSeconds);
+        attempts[String(s.assessmentId)] = {
+          remainingSeconds: attemptClock.remainingSeconds(s, now.getTime()),
+          elapsedSeconds: attemptClock.elapsedSeconds(s, now.getTime()),
+          totalDurationSeconds: Number.isFinite(total) && total > 0 ? total : null,
+          currentQuestionId: s.currentQuestionId || null,
+          startedAt: s.startedAt || s.joinedAt || null,
+          openNow: attemptClock.isOpenNow(s, now.getTime()),
+        };
+      }
+    }
+    return res.json({ success: true, attempts, serverNow: now });
+  } catch (err) {
+    console.error('[attempt.open] error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to load open attempts' });
   }
 };
 

@@ -13,6 +13,7 @@ const {
 const {
   startAttempt,
   getAttemptState,
+  listOpenAttempts,
   setCurrentQuestion,
   heartbeatAttempt,
   finaliseAttempt,
@@ -33,6 +34,8 @@ router.post("/courses/answers/submit", userAuth, submitAnswer);
 // Idempotent attempt lifecycle. See attemptController.js for the contract.
 router.post("/courses/attempt/start", userAuth, startAttempt);
 router.get("/courses/attempt/state", userAuth, getAttemptState);
+// The caller's attempts under way, for the assessment list's "Resume".
+router.get("/courses/attempt/open", userAuth, listOpenAttempts);
 router.patch("/courses/attempt/current-question", userAuth, setCurrentQuestion);
 // The open test page's heartbeat: the clock runs while the test is open.
 router.patch("/courses/attempt/heartbeat", userAuth, heartbeatAttempt);

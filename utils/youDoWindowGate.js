@@ -8,10 +8,19 @@
 // attempt already running is never cut off here. Staff may still start.
 // Fails open, like youDoStartGate.js: a test it cannot find, a copy with no
 // end date, or a lookup error never blocks anyone. Practice is never gated.
+//
+// Coming back to an attempt already under way (enforceYouDoResumeTime): a
+// student the network or a closed browser cut off may reopen it after the
+// close for one test-length more (its duration), and goes on with the time it
+// had left. Past that the attempt can't be reopened (a trainer's Unlock can
+// still give a new one). A page open on the attempt right now (a reload) is
+// never turned away. The student's list offers "Resume Assessment" by the
+// same rule (client resumeDeadline in assessments.tsx / the instructions page).
 
 const User = require('../models/UserModel');
 const { findYouDoExercises, isStaffUser } = require('./youDoStartGate');
 const { isPractice } = require('./activityKind');
+const attemptClock = require('./attemptClock');
 
 const ms = (d) => {
   const t = d ? new Date(d).getTime() : NaN;
@@ -124,4 +133,50 @@ async function enforceYouDoEndTime({ user, category = 'You_Do', subcategory, nod
   }
 }
 
-module.exports = { enforceYouDoEndTime, findRetestWindow, windowDecision, classCloseTime };
+/**
+ * Until when an attempt already under way may be opened again once the window
+ * has closed at `closesAt` (ms): one test-length after it, so a student who
+ * started in time can still use the minutes they had left. An untimed attempt
+ * gets no extra time. null = no limit (the window never closes).
+ */
+function resumeDeadline(closesAt, totalDurationSeconds) {
+  if (closesAt == null) return null;
+  const total = Number(totalDurationSeconds);
+  return Number.isFinite(total) && total > 0 ? closesAt + total * 1000 : closesAt;
+}
+
+/**
+ * `{ status: 403, body }` when this student may no longer reopen their attempt
+ * `session` (still active) because the window closed too long ago, else null.
+ * The close is the class's (end, grace, cut-off), or the student's own unlock
+ * end when later.
+ */
+async function enforceYouDoResumeTime({ user, category = 'You_Do', subcategory, nodeId, nodeType, exerciseId, courseId, session }) {
+  if (category !== 'You_Do' || isPractice(category, subcategory)) return null;
+  try {
+    if (!exerciseId || !nodeId || !session) return null;
+    const now = Date.now();
+    // A page open on the attempt right now is reloading: never cut it off.
+    if (attemptClock.isOpenNow(session, now)) return null;
+    const classClose = classCloseTime(await findYouDoExercises({ nodeId, nodeType, exerciseId }));
+    if (classClose == null || now <= classClose) return null;
+    if (await isStaffUser(user)) return null;
+    const win = await findRetestWindow(String(user?._id || ''), exerciseId, courseId);
+    const ownEnd = win ? ms(win.endDate) : null;
+    const closesAt = ownEnd != null && ownEnd > classClose ? ownEnd : classClose;
+    const until = resumeDeadline(closesAt, session.totalDurationSeconds);
+    if (until == null || now <= until) return null;
+    return {
+      status: 403,
+      body: {
+        success: false, code: 'expired', message: 'This assessment has expired.',
+        closedAt: new Date(until).toISOString(), serverNow: new Date(now).toISOString(),
+      },
+    };
+  } catch (err) {
+    console.error('[youDoWindowGate] resume check failed, allowing:', err?.message || err);
+    return null;
+  }
+}
+
+module.exports = { enforceYouDoEndTime, enforceYouDoResumeTime, resumeDeadline, findRetestWindow, windowDecision, classCloseTime };

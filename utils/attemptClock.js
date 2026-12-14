@@ -88,6 +88,15 @@ function closeStretch(session, now = Date.now()) {
   session.activeSince = null;
 }
 
+// True while a test page is open on the attempt right now: its stretch is
+// open and the last heartbeat is inside the grace. A reload of that page
+// counts as open; a closed test (or one cut off by the network) does not.
+function isOpenNow(session, now = Date.now()) {
+  if (!session || !session.activeSince) return false;
+  const beat = ms(session.lastBeatAt);
+  return Number.isFinite(beat) && now - beat <= BEAT_GRACE_MS;
+}
+
 // Seconds past the limit a write is still accepted: the auto-submit at 0:00
 // travels after the clock ran out, and must still save the answers.
 const WRITE_GRACE_SECONDS = 90;
@@ -110,5 +119,6 @@ module.exports = {
   openStretch,
   beat,
   closeStretch,
+  isOpenNow,
   isExpired,
 };
