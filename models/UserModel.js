@@ -940,4 +940,17 @@ userSchema.index({ institution: 1, status: 1, createdAt: -1, _id: -1 });
 // Serves the role multi-select filter and the bucketed role sort.
 userSchema.index({ institution: 1, role: 1, createdAt: -1, _id: -1 });
 
+// Never sent to a browser: the password hash and the stored login tokens.
+// Applies wherever a user document becomes JSON — res.json(user), a user
+// populated inside another document, a socket emit. The document itself keeps
+// both, so sign-in and token checks read them as before. Replies from .lean()
+// reads are covered by middlewares/encryptResponse.js.
+userSchema.set("toJSON", {
+  transform(doc, ret) {
+    delete ret.password;
+    delete ret.tokens;
+    return ret;
+  },
+});
+
 module.exports = mongoose.model("LMS-User", userSchema);

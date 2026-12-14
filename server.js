@@ -150,9 +150,19 @@ app.use(cors({
   origin: CORS_ORIGINS,
   methods: ["GET", "POST", "PUT", "DELETE","PATCH"],
   credentials: true,
-  exposedHeaders: ["Content-Length", "Authorization"],
+  exposedHeaders: ["Content-Length", "Authorization", "X-Payload-Error"],
 }));
 app.use(cookieParser());
+// Encrypted requests and replies: the public key the browser seals with; the
+// step that seals every JSON reply for the page that asked (and drops password
+// hashes from all of them); and the step that opens a sealed body before any
+// route reads req.body. Plain requests pass through untouched
+// (middlewares/encryptResponse.js, middlewares/decryptPayload.js).
+const { decryptPayload, payloadKeyRoute } = require("./middlewares/decryptPayload");
+const { encryptResponse } = require("./middlewares/encryptResponse");
+app.get("/api/payload-key", payloadKeyRoute);
+app.use(encryptResponse);
+app.use(decryptPayload);
 app.use(express.json());
 app.use(fileUpload({
   limits: { fileSize: 100 * 1024 * 1024 },
