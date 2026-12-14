@@ -732,6 +732,16 @@ exports.getAllCoursesData = async (req, res) => {
     // `.lean()` matches the full path below, which is also lean — so the two
     // serialise the same way.
     if (req.query.roster === '1' || req.query.roster === 'true') {
+      // Staff screens only (Enrollment, attendance, feedback, reports, the
+      // Enrolled people list). A signed-in student got every classmate's
+      // phone number here until 2026-12-14; no student screen reads the
+      // roster, so students are refused (same rule as refuseStudents).
+      if (await isStudentRequester(req.user)) {
+        return res.status(403).json({
+          success: false,
+          message: "Not available to students"
+        });
+      }
       const rosterCourse = await CourseStructure.findById(courseId)
         .populate({
           path: 'batchAndParticipants.users.user',
@@ -768,14 +778,16 @@ exports.getAllCoursesData = async (req, res) => {
     // Students get classmates as names only and their own full record, read
     // the way the populate reads it (lean, role populated) — not req.user:
     // its toObject() keeps the answers' Maps, which JSON sends as {}.
-    // Staff and anonymous callers keep the full roster.
+    // Staff keep the full roster, minus the password hash and the stored login
+    // tokens, which no screen reads. Anonymous callers never reach this: the
+    // route requires a signed-in user (requireUser, 2026-12-14).
     const studentCaller = !pedagogyOnly && !!req.user && await isStudentRequester(req.user);
 
     const course = pedagogyOnly
       ? await CourseStructure.findById(courseId).lean()
       : await CourseStructure.findById(courseId).lean().populate({
           path: "batchAndParticipants.users.user",
-          ...(studentCaller ? { select: "firstName lastName email role" } : {}),
+          select: studentCaller ? "firstName lastName email role" : "-password -tokens",
           populate: {
             path: "role", // Then populate role inside user
             model: "Role" // Make sure to specify the model name if different
@@ -784,7 +796,7 @@ exports.getAllCoursesData = async (req, res) => {
 
     if (studentCaller && course) {
       const me = await User.findById(req.user._id)
-        .select("-password")
+        .select("-password -tokens")
         .populate({ path: "role", model: "Role" })
         .lean();
       const myId = String(req.user._id);

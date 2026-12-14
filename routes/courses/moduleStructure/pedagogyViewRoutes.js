@@ -1,10 +1,14 @@
 const express = require("express");
 const router = express.Router();
-// `userAuthOptional` identifies the caller WITHOUT rejecting anonymous ones.
-// The courses-data reads below have always been open, but Resources by Batch
-// needs to know whether the viewer is a student (and which batch they are in)
-// to narrow what comes back. Anonymous callers keep the course-level view.
-const { userAuth, userAuthOptional } = require("../../../middlewares/userAuth");
+// The courses-data reads use `userAuthOptional` (identifies the caller with
+// the role populated, which Resources by Batch needs to tell a student and
+// their batch from staff) followed by `requireUser`, which refuses anyone it
+// could not identify. They used to be open: a request with no token got the
+// course with every enrolled user's full record (found 2026-12-14).
+// `refuseStudents` keeps students off the reads that carry their classmates'
+// records (review, without-ai-notes; the roster checks the same in the
+// controller): no student screen uses them.
+const { userAuth, userAuthOptional, requireUser, refuseStudents } = require("../../../middlewares/userAuth");
 const {
 
   createPedagogyView,
@@ -51,12 +55,15 @@ router.post("/pedagogy-view/create", userAuth, createPedagogyView);
 router.get("/pedagogy-view/getAll", userAuth, getAllPedagogyViews);
 router.get("/pedagogy-view/getByid/:id", userAuth, getPedagogyViewById);
 router.put("/pedagogy-view/update/:id", userAuth, updatePedagogyView);
+// Both deletes had no auth at all, so anyone could remove modules, topics and
+// pedagogy items by id (2026-12-14). Their only callers (lib/http) send the token.
 router.delete(
   "/pedagogy-view/delete/:activityType/:itemId",
+  userAuth,
   deletePedagogyView
 );
 
-router.delete("/delete/:model/:id", deleteDocument);
+router.delete("/delete/:model/:id", userAuth, deleteDocument);
 
 // common data fetch for course related data
 //
@@ -66,8 +73,8 @@ router.delete("/delete/:model/:id", deleteDocument);
 //   wildcard `/getAll/courses-data/:courseId`, otherwise the wildcard
 //   swallows the request with `courseId === "light"`. The lightweight
 //   routes therefore come first.
-router.get("/getAll/courses-data/light/:courseId", userAuthOptional, getAllCoursesDataLight);
-router.get("/getAll/courses-data/node-pedagogy/:type/:id", userAuthOptional, getNodePedagogy);
+router.get("/getAll/courses-data/light/:courseId", userAuthOptional, requireUser, getAllCoursesDataLight);
+router.get("/getAll/courses-data/node-pedagogy/:type/:id", userAuthOptional, requireUser, getNodePedagogy);
 // Both read pedagogy, so both need `req.user` for batch scoping — without it
 // the resolver sees an unidentified caller and returns the shared,
 // course-level set, which on a batch-wise course means the grading screen
@@ -75,16 +82,18 @@ router.get("/getAll/courses-data/node-pedagogy/:type/:id", userAuthOptional, get
 router.get(
   "/getAll/courses-data/without-ai-notes/:courseId/:exerciseId",
   userAuthOptional,
+  requireUser,
+  refuseStudents,
   getAllCoursesDataWithoutAINotes
 );
-router.get("/getAll/courses-data/review/:courseId", userAuthOptional, getCoursesDataForReview);
+router.get("/getAll/courses-data/review/:courseId", userAuthOptional, requireUser, refuseStudents, getCoursesDataForReview);
 // Generic catch-all comes LAST.
-router.get("/getAll/courses-data/:courseId", userAuthOptional, getAllCoursesData);
+router.get("/getAll/courses-data/:courseId", userAuthOptional, requireUser, getAllCoursesData);
 
 // Resources-by-Batch context on its own — mode, batch list, the caller's batch.
 // Pages that need to decide whether to render the batch strip (and with which
 // names) can ask for just this instead of pulling a whole course payload.
-router.get("/resource-batches/:courseId", userAuthOptional, getResourceBatchContext);
+router.get("/resource-batches/:courseId", userAuthOptional, requireUser, getResourceBatchContext);
 
 router.get(
   "/student-Dashboard/courses-data/analytics",

@@ -72,15 +72,14 @@ module.exports.userAuth = async (req, res, next) => {
 // Populates req.user WHEN a valid token is present, and simply continues when
 // it isn't.
 //
-// The `/getAll/courses-data/*` reads have always been open — one caller
-// (summary-chat) fetches them with no Authorization header at all — so
-// bolting `userAuth` onto them to identify the viewer would 401 that caller.
-// Resources-by-batch needs the viewer's identity to pick a student's batch,
-// but only to NARROW what comes back; an anonymous caller keeps the
-// pre-existing course-level view. Hence optional rather than required.
-//
 // `role` is populated (plain `userAuth` leaves it an ObjectId) because batch
 // scoping has to tell a student from staff.
+//
+// The `/getAll/courses-data/*` reads used this alone and so answered anyone:
+// a request with no token got the course with every enrolled user's full
+// record (2026-12-14). They now pair it with `requireUser` below, so only a
+// signed-in caller gets past; this half still identifies the viewer the way
+// batch scoping needs (populated role).
 module.exports.userAuthOptional = async (req, res, next) => {
   try {
     const bearerHeader = req.headers["authorization"];
@@ -110,6 +109,43 @@ module.exports.userAuthOptional = async (req, res, next) => {
     // not take down a read that used to work without any auth at all.
     console.error("userAuthOptional: ignoring auth failure —", error.message);
     return next();
+  }
+};
+
+// After `userAuthOptional`: refuses a caller it could not identify (no token,
+// unknown or expired token, deleted user) with the same 401 `userAuth` sends,
+// so the client's sign-in-again handling treats it the same way.
+module.exports.requireUser = (req, res, next) => {
+  if (req.user) return next();
+  return res.status(401).json({
+    message: [{ key: 'error', value: 'User is not logged in' }]
+  });
+};
+
+// After `requireUser`: refuses a STUDENT caller (403). For reads that carry
+// other users' records: the grading console's course read (every
+// participant's answers) and the per-exercise participants read. Until
+// 2026-12-14 a signed-in student could call them directly and get their
+// classmates' answers; no student screen uses them. The roster (`?roster=1`
+// on the catch-all courses-data route) makes the same check in the
+// controller, because that route also serves the student's own course read.
+module.exports.refuseStudents = async (req, res, next) => {
+  try {
+    // Required here rather than at the top: approvalWorkflow pulls in models
+    // and mail, and this module is loaded by every route file.
+    const { isStudentRequester } = require("../utils/approvalWorkflow");
+    if (await isStudentRequester(req.user)) {
+      return res.status(403).json({
+        success: false,
+        message: "Not available to students"
+      });
+    }
+    return next();
+  } catch (error) {
+    console.error("refuseStudents:", error.message);
+    return res.status(500).json({
+      message: [{ key: 'error', value: 'Internal server error' }]
+    });
   }
 };
 
