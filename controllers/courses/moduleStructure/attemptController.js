@@ -283,9 +283,19 @@ exports.startAttempt = async (req, res) => {
     }
 
     // ── Resume path ─────────────────────────────────────────────────────────
+    // Where the test lives (utils/abandonedAttemptSweep.js reads it).
+    const place = {
+      courseId: String(courseId),
+      nodeId: nodeId ? String(nodeId) : null,
+      nodeType: nodeType ? String(nodeType) : null,
+      category: String(category || 'You_Do'),
+      subcategory: subcategory ? String(subcategory) : null,
+    };
+
     if (existing) {
       // Late backfill for pre-existing rows.
       if (!existing.startedAt) existing.startedAt = existing.joinedAt || now;
+      if (!existing.nodeId && place.nodeId) Object.assign(existing, place);
       if (!existing.status) existing.status = existing.submittedAt ? 'submitted' : 'active';
       if (existing.resumeState == null) existing.resumeState = 'active';
       // Backfill totalDurationSeconds from the exercise for older rows so the
@@ -378,6 +388,7 @@ exports.startAttempt = async (req, res) => {
       usedSeconds: 0,
       activeSince: now,
       lastBeatAt: now,
+      ...place,
     });
     broadcastTimer(created);
 

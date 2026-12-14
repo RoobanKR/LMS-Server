@@ -89,6 +89,19 @@ const examSessionSchema = new mongoose.Schema(
     // current question the student is viewing (for the details view)
     currentQuestionId: { type: String, default: null },
 
+    // Where the test lives, as the start request named it: lets the server
+    // hand in an attempt nobody came back to (utils/abandonedAttemptSweep.js).
+    courseId:    { type: String, default: null },
+    nodeId:      { type: String, default: null },
+    nodeType:    { type: String, default: null },
+    category:    { type: String, default: null },
+    subcategory: { type: String, default: null },
+    // When the server handed the attempt in because the student never came
+    // back to it before the test closed (null = handed in by the student),
+    // and when it first tried (a failing judge is retried for 6 hours).
+    autoClosedAt:  { type: Date, default: null },
+    handInTriedAt: { type: Date, default: null },
+
     // Live socket-presence flag — true while the student's browser tab is
     // connected. The 30 s grace timer in liveDashboardSocket.js flips this
     // to false on disconnect. This is NOT the attempt-lifecycle signal —

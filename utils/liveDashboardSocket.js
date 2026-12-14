@@ -244,12 +244,27 @@ function startExpirySweep(io) {
   setInterval(sweep, SWEEP_MS);
 }
 
+// Attempts nobody came back to are handed in once the test has closed
+// (utils/abandonedAttemptSweep.js). Tried once; a failure there is logged and
+// never stops a socket's dashboard handlers below.
+let abandonedSweepTried = false;
+function startAbandonedSweepOnce() {
+  if (abandonedSweepTried) return;
+  abandonedSweepTried = true;
+  try {
+    require("./abandonedAttemptSweep").startAbandonedAttemptSweep();
+  } catch (e) {
+    console.error("[abandonedAttemptSweep] not started:", e && e.message);
+  }
+}
+
 function registerLiveDashboardHandlers(io, socket) {
   // Kick off the expiry sweep on the first socket registration — this is the
   // first place we have a reference to `io`. Guarded by expirySweepStarted so
   // subsequent connections don't stack intervals.
   startExpirySweep(io);
   startAssignmentPresenceSweep(io);
+  startAbandonedSweepOnce();
 
   // ── Teacher rooms ──────────────────────────────────────────────────────────
   socket.on("teacher:join_dashboard", ({ assessmentId }) => {
