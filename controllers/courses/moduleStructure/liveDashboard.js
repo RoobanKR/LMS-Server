@@ -341,13 +341,19 @@ exports.getLiveDashboard = async (req, res) => {
     const visibleBatches = batchScoped ? trainerBatches : allBatches;
 
     // Trial participants take the test but stay out of this report, its
-    // counts, exports and prints (utils/trialUsers).
+    // counts, exports and prints (utils/trialUsers). The Live Dashboard page
+    // asks for them with `withTrial=1`: it lists them, marked `isTrial`, and
+    // leaves them out of its counts, question analysis and Export report
+    // itself. Every other caller (the Manage Users report, the trainer
+    // dashboard) gets the list without them, as before. `totalStudents`
+    // counts real learners either way.
     const trialIds = trialIdsOf(course);
+    const withTrial = ["1", "true", "yes"].includes(String(req.query.withTrial || "").toLowerCase());
     const flatUsers = visibleBatches
       .flatMap((batch) => batch.users || [])
       .map((p) => p.user)
       .filter((u) => u && u._id)
-      .filter((u) => !trialIds.has(String(u._id)))
+      .filter((u) => withTrial || !trialIds.has(String(u._id)))
       .filter(isStudentParticipant);
     // A user may sit in several batches — list them once only.
     const participants = Array.from(
@@ -434,6 +440,7 @@ exports.getLiveDashboard = async (req, res) => {
     id,
     studentName: name,
     email: u.email || "",
+    ...(trialIds.has(id) ? { isTrial: true } : {}),
     profile: u.profile || null,
     // Prefer trainer-entered rollNumber; fall back to the auto-generated
     // per-institution userId series (PSG0001 etc.) so the Reg. No. column
@@ -567,7 +574,7 @@ exports.getLiveDashboard = async (req, res) => {
       startDate,
       endDate,
       serverNow: new Date(nowMs),
-      totalStudents: students.length,
+      totalStudents: students.filter((s) => !s.isTrial).length,
       students,
       // True when the list is narrowed to this trainer's batches — the page
       // then ignores live "joined" events for learners outside the list.
@@ -576,8 +583,10 @@ exports.getLiveDashboard = async (req, res) => {
         ? trainerBatches.map((b) => String(b?.batchName || "").trim()).filter(Boolean)
         : [],
       // Left out of the list above; the page also ignores their live events,
-      // so starting the test does not add them back.
-      excludedIds: [...trialIds],
+      // so starting the test does not add them back. Empty with `withTrial`,
+      // which lists them instead and names them in `trialIds`.
+      excludedIds: withTrial ? [] : [...trialIds],
+      trialIds: withTrial ? [...trialIds] : [],
     });
   } catch (err) {
     console.error("getLiveDashboard error:", err);
