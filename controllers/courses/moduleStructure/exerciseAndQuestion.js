@@ -50,6 +50,7 @@ const { applySkillsToExercise, skillsForNode } = require("../../../utils/nodeSki
 const { isStaffUser } = require("../../../utils/staffAccess");
 const { attemptFacts } = require("../../../utils/attemptState");
 const { trialIdsOf } = require('../../../utils/trialUsers');
+const { othersDescriptionFields } = require('../../../utils/othersDescription');
 
 // Code Setup (Starter/Solution) — Programming and Database questions store a
 // single code string; Frontend stores { html, css, javascript }. Accept
@@ -3644,6 +3645,16 @@ exports.addQuestion = async (req, res) => {
           }
         }
 
+        // The editor's content blocks (its HTML: tables, lists, spacing) and
+        // that HTML in othersDescription — what the student page shows. Without
+        // them a new question kept only the plain text (utils/othersDescription.js).
+        const sentDescription = othersDescriptionFields(questionData);
+        if (sentDescription) {
+          othersDescription.html = sentDescription.html;
+          othersDescription.text = sentDescription.text;
+          if (sentDescription.images.length) othersDescription.images = sentDescription.images;
+        }
+
         // Process attachments from root level and add to othersDescription
         if (Array.isArray(questionData.attachments) && questionData.attachments.length > 0) {
           for (const att of questionData.attachments) {
@@ -3689,6 +3700,9 @@ exports.addQuestion = async (req, res) => {
         Object.assign(newQuestion, {
           title: typeof questionData.title === 'string' ? questionData.title.trim() : '',
           othersDescription: othersDescription,
+          ...(sentDescription
+            ? { questionContent: sentDescription.questionContent, description: sentDescription.text }
+            : {}),
           difficulty: questionData.difficulty || 'medium',
           score: questionData.score || 0,
           isRequired: questionData.isRequired !== undefined ? questionData.isRequired : true,
@@ -4564,6 +4578,22 @@ if (updateData.source) {
       }
       if (updateData.description !== undefined) {
         updatedQuestion.description = updateData.description;
+      }
+      // The editor's content blocks and their HTML, as on the first save.
+      // Attachments follow the edit too, so one taken off is gone for students.
+      const sentDescription = othersDescriptionFields(updateData);
+      if (sentDescription) {
+        const before = updatedQuestion.othersDescription && typeof updatedQuestion.othersDescription === 'object'
+          ? updatedQuestion.othersDescription
+          : {};
+        updatedQuestion.questionContent = sentDescription.questionContent;
+        updatedQuestion.othersDescription = {
+          ...before,
+          text: sentDescription.text,
+          html: sentDescription.html,
+          images: sentDescription.images,
+          attachments: Array.isArray(updateData.attachments) ? updateData.attachments : (before.attachments || []),
+        };
       }
       if (updateData.difficulty !== undefined) {
         updatedQuestion.difficulty = updateData.difficulty;
