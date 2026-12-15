@@ -455,6 +455,17 @@ const courseStructureSchema = new mongoose.Schema({
     // Students may message the other students of their own batch.
     peers: { type: Boolean, default: false },
   },
+  // Course Setup › Student view: what a student sees of their own work once
+  // it is handed in. A course saved before this existed has no field, and the
+  // pages read a missing switch as on (they read .lean() copies, which carry
+  // no defaults).
+  studentView: {
+    // Marks: View Result, View submission / View feedback, the Grades page
+    // and the marks and test results shown after Submit.
+    viewGrade: { type: Boolean, default: true },
+    // "Review my answers": the student's own submitted code, choices, uploads.
+    reviewAnswers: { type: Boolean, default: true },
+  },
  
   // Skill Set Configuration
   testConfiguration: {

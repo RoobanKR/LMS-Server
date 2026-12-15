@@ -121,6 +121,23 @@ const parseChatSettings = (value) => {
   }
 };
 
+// Course Setup's Student view section — two switches, on unless turned off.
+// Same contract as chatSettings: undefined when absent or unparseable, so an
+// older client's update leaves the stored switches alone.
+const parseStudentView = (value) => {
+  try {
+    if (value === undefined || value === null || value === "") return undefined;
+    const parsed = typeof value === "string" ? JSON.parse(value) : value;
+    if (!parsed || typeof parsed !== "object") return undefined;
+    return {
+      viewGrade: parsed.viewGrade !== false,
+      reviewAnswers: parsed.reviewAnswers !== false,
+    };
+  } catch {
+    return undefined;
+  }
+};
+
 // Degree Program groups snapshot — [{ section, batches[] }], JSON over the
 // multipart form like the two configs above. undefined when absent or
 // unparseable, so an update from an older client leaves the stored one alone.
@@ -790,6 +807,7 @@ exports.createCourseStructure = async (req, res) => {
       courseLevel,
       aiChatGlobal: aiChatGlobal === 'true' || aiChatGlobal === true,
       chatSettings: parseChatSettings(req.body.chatSettings) || { enabled: false, direct: true, group: true, groupTrainerOnly: false, peers: false },
+      studentView: parseStudentView(req.body.studentView) || { viewGrade: true, reviewAnswers: true },
       studentType: studentType || "",
       batch: batch || "",
       degree: degree || "",
@@ -1428,6 +1446,8 @@ exports.updateCourseStructure = async (req, res) => {
       aiChatGlobal: aiChatGlobal === 'true' || aiChatGlobal === true,
       // undefined when not sent → stripped below, keeping the stored switches.
       chatSettings: parseChatSettings(req.body.chatSettings),
+      // Same only-when-sent rule for the Student view switches.
+      studentView: parseStudentView(req.body.studentView),
       studentType: studentType || "",
       batch: batch || "",
       degree: degree || "",
