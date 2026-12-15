@@ -749,6 +749,7 @@ exports.submitAnswer = async (req, res) => {
             input: typeof t?.input === 'string' ? t.input.slice(0, 2000) : '',
             expectedOutput: typeof t?.expectedOutput === 'string' ? t.expectedOutput.slice(0, 2000) : '',
             actualOutput: typeof t?.actualOutput === 'string' ? t.actualOutput.slice(0, 2000) : '',
+            ...(t?.notRun ? { notRun: true } : {}), // an earlier case failed first
           })),
         };
       }
@@ -871,6 +872,8 @@ exports.submitAnswer = async (req, res) => {
                   input: revealed ? c.input : '',
                   expectedOutput: revealed ? c.expectedOutput : '',
                   actualOutput: c.actualOutput,
+                  // Not run: an earlier case failed first (codeJudge step 5).
+                  ...(c.notRun ? { notRun: true } : {}),
                   // Function-based question: what the student's own code printed.
                   ...(c.printed ? { stdout: String(c.printed).slice(0, 2000) } : {}),
                 };
@@ -2123,6 +2126,7 @@ exports.submitMultipleFiles = async (req, res) => {
             input: typeof t?.input === 'string' ? t.input.slice(0, 2000) : '',
             expectedOutput: typeof t?.expectedOutput === 'string' ? t.expectedOutput.slice(0, 2000) : '',
             actualOutput: typeof t?.actualOutput === 'string' ? t.actualOutput.slice(0, 2000) : '',
+            ...(t?.notRun ? { notRun: true } : {}), // an earlier case failed first
           })),
         };
       }
@@ -2236,6 +2240,8 @@ exports.submitMultipleFiles = async (req, res) => {
                   input: revealed ? c.input : '',
                   expectedOutput: revealed ? c.expectedOutput : '',
                   actualOutput: c.actualOutput,
+                  // Not run: an earlier case failed first (codeJudge step 5).
+                  ...(c.notRun ? { notRun: true } : {}),
                   // Function-based question: what the student's own code printed.
                   ...(c.printed ? { stdout: String(c.printed).slice(0, 2000) } : {}),
                 };
@@ -3426,6 +3432,7 @@ exports.rerunSubmissions = async (req, res) => {
             input: typeof t?.input === 'string' ? t.input.slice(0, 2000) : '',
             expectedOutput: typeof t?.expectedOutput === 'string' ? t.expectedOutput.slice(0, 2000) : '',
             actualOutput: typeof t?.actualOutput === 'string' ? t.actualOutput.slice(0, 2000) : '',
+            ...(t?.notRun ? { notRun: true } : {}), // an earlier case failed first
           })),
         };
       }

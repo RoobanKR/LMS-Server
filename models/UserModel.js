@@ -119,6 +119,9 @@ const evaluationBreakdownTestCaseSchema = new mongoose.Schema({
   input: { type: String, default: '' },
   expectedOutput: { type: String, default: '' },
   actualOutput: { type: String, default: '' }, // what the student's code printed
+  // A case the judge didn't run: an earlier case failed first
+  // (services/codeJudge.js, step 5). Scores nothing.
+  notRun: { type: Boolean },
 }, { _id: false });
 
 const evaluationBreakdownSchema = new mongoose.Schema({

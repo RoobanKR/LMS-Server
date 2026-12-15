@@ -146,6 +146,9 @@ router.post('/run/judge', userAuth, async (req, res) => {
       run_timeout,
       version,
       queue_token, // this click's id, so the browser can ask GET /run/judge/position
+      // true: every case runs (no stop at the first failure). The Run button
+      // and the trainer's solution check; nothing here stores a mark.
+      all_cases,
     } = req.body || {};
 
     if (!language || !Array.isArray(files) || files.length === 0) {
@@ -170,6 +173,7 @@ router.post('/run/judge', userAuth, async (req, res) => {
       runTimeoutMs,
       version,
       queueToken: typeof queue_token === 'string' ? queue_token : null,
+      allCases: all_cases === true,
     });
     return res.json(result);
   } catch (e) {

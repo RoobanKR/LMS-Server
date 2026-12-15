@@ -23,6 +23,15 @@
 //      take — one Piston call per case.
 //   4. compare(stdout, tc.expectedOutput, { type: tc.expectedType }) →
 //      per-case pass/fail. Aggregate for score + status + breakdown.
+//   5. Cases are checked one by one (caseRunOrder: the visible cases, then
+//      the hidden ones), and the first case that fails ends the run: every
+//      case after it is not run (verdict 'NR', notRun: true) and scores
+//      nothing. So a hidden case runs only once every case before it passed,
+//      and code that fails the example can't collect marks from a hidden
+//      case it happens to match (a default `return false;` against a hidden
+//      "false" case). `allCases: true` runs every case instead — only for
+//      runs that show output and store no mark (the editor's Run button with
+//      the student's own input, the trainer's solution check).
 //
 // The breakdown shape matches what submitAnswer's sanitizer already expects
 // (method: 'testcase', testcase: { passed, total, cases: [...] }) so the
@@ -33,6 +42,12 @@ const crypto = require('crypto');
 const { compare, compareReturn } = require('./compare');
 const { decide } = require('./driverInjector');
 const { splitOutput } = require('./javaFunctionDriver');
+
+/** Run order: the visible cases, then the hidden ones, each in their order. */
+function caseRunOrder(testCases) {
+  const idx = testCases.map((_, i) => i);
+  return [...idx.filter((i) => !testCases[i].isHidden), ...idx.filter((i) => testCases[i].isHidden)];
+}
 
 // Default runtime per language — the versions every Piston install has.
 // Match pistonClient.ts's pinned runtime versions so a submission judged on
@@ -390,6 +405,7 @@ async function judgeOnCompilerService({ language, files, stdins, runTimeoutMs, q
  * @param {object} [opts.functionContract] the question's function contract ({ functionName, … })
  * @param {number} [opts.runTimeoutMs=5000]
  * @param {string} [opts.version]          Piston version the exercise picked (default when omitted)
+ * @param {boolean} [opts.allCases=false]  run every case — no stop at the first failure (step 5)
  *
  * @returns {object} {
  *   passed, total, score, maxMarks, status,           ← headline numbers
@@ -414,6 +430,7 @@ async function judge(opts) {
     version = null,
     // Run tests: the browser's id for this click (see judgeQueuePosition).
     queueToken = null,
+    allCases = false,
   } = opts || {};
 
   const log = [];
@@ -484,6 +501,10 @@ async function judge(opts) {
   const pistonFiles = buildPistonFiles();
   const perCase = [];
   let passed = 0;
+  // One by one (step 5 above): the label of the first case that failed;
+  // nothing after it runs.
+  let failedFirst = null;
+  let notRun = 0;
 
   push('system', `🧪 Running ${testCases.length} test case${testCases.length > 1 ? 's' : ''}…`);
 
@@ -498,11 +519,21 @@ async function judge(opts) {
     console.warn(`[codeJudge] compiler service could not judge ${normalizeLanguage(language)}, using Piston: ${e?.message || e}`);
   }
 
-  for (let i = 0; i < testCases.length; i++) {
+  for (const i of caseRunOrder(testCases)) {
     const tc = testCases[i];
     const label = tc.isHidden ? `Hidden test #${i + 1}` : `Test #${i + 1}`;
     const stdin = String(tc.input ?? '');
     const expected = String(tc.expectedOutput ?? '');
+
+    if (failedFirst) {
+      notRun++;
+      push('info', `○ ${label} not run — ${failedFirst} failed first`);
+      perCase.push({
+        index: i, passed: false, hidden: !!tc.isHidden, input: stdin, expectedOutput: expected,
+        actualOutput: '', timeMs: 0, verdict: 'NR', notRun: true,
+      });
+      continue;
+    }
 
     // No retry on SIGKILL: Piston calls are limited per language class
     // (pistonLimiter), so a timeout is the program's own.
@@ -624,19 +655,22 @@ async function judge(opts) {
       verdict,
       ...(printed !== undefined ? { printed } : {}),
     });
+    if (!ok && !allCases) failedFirst = label;
   }
+  perCase.sort((a, b) => a.index - b.index);
 
   const score = Math.round((passed / testCases.length) * maxMarks * 100) / 100;
   const status = passed === testCases.length ? 'solved' : 'submitted';
 
   push(
     passed === testCases.length ? 'success' : 'info',
-    `🏁 Passed ${passed}/${testCases.length} — Score: ${score}/${maxMarks}`,
+    `🏁 Passed ${passed}/${testCases.length}${notRun ? ` (${notRun} not run)` : ''} — Score: ${score}/${maxMarks}`,
   );
 
   return {
     passed,
     total: testCases.length,
+    notRun,
     score,
     maxMarks,
     status,
@@ -670,7 +704,7 @@ async function runOnce({ language, files = [], stdin = '', version = null, runTi
 }
 
 module.exports = {
-  judge, callPiston, pickEntryIndex, pistonFilename, PISTON_URL,
+  judge, caseRunOrder, callPiston, pickEntryIndex, pistonFilename, PISTON_URL,
   normalizeLanguage, versionFor, cleanLanguageVersions, listInstalledRuntimes,
   isRunnableLanguage, runOnce, pistonLimiterStats, judgeQueuePosition,
 };

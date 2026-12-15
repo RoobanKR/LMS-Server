@@ -7668,7 +7668,7 @@ exports.getEnrolledStudentsForExercise = async (req, res) => {
 // hidden test case keeps its pass / fail but not its input or expected output.
 const breakdownForViewer = (bd, viewerIsStudent) => {
   if (!bd || !viewerIsStudent) return bd || null;
-  const hideCase = (c) => (c && c.hidden ? { index: c.index, passed: !!c.passed, hidden: true } : c);
+  const hideCase = (c) => (c && c.hidden ? { index: c.index, passed: !!c.passed, hidden: true, ...(c.notRun ? { notRun: true } : {}) } : c);
   return {
     ...bd,
     ...(bd.testcase && { testcase: { ...bd.testcase, cases: (bd.testcase.cases || []).map(hideCase) } }),
