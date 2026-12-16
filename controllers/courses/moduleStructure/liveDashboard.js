@@ -497,6 +497,11 @@ exports.getLiveDashboard = async (req, res) => {
       terminationReason:
         session.terminationReason || null,
 
+      // Security › Prevent Tab Switching: how often the test tab was left.
+      tabSwitchCount: session.tabSwitchCount || 0,
+      tabSwitchLimit: session.tabSwitchLimit ?? null,
+      lastTabSwitchAt: session.lastTabSwitchAt || null,
+
       // Timer column: started time + the student's own clock right now.
       ...timerSnapshot(session, nowMs),
     };

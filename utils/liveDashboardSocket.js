@@ -452,6 +452,42 @@ function registerLiveDashboardHandlers(io, socket) {
     }
   });
 
+  // ── Tab switched (Security › Prevent Tab Switching) ─────────────────────────
+  // The test page hid (another tab, another window). Counted on the session
+  // and sent to the trainers' dashboards at once, so the row can flash.
+  socket.on("student:tab_switch", async (payload = {}) => {
+    try {
+      const assessmentId = String(payload.assessmentId || "");
+      const studentId = String(socket.userId || payload.studentId || "");
+      if (!assessmentId || !studentId) return;
+      rememberStudent(socket, assessmentId, studentId);
+      const now = new Date();
+      const limit = Number(payload.max);
+      const session = await ExamSession.findOneAndUpdate(
+        { assessmentId, studentId, submittedAt: null },
+        {
+          $inc: { tabSwitchCount: 1 },
+          $set: {
+            lastTabSwitchAt: now,
+            lastActivityAt: now,
+            ...(Number.isFinite(limit) && limit > 0 ? { tabSwitchLimit: limit } : {}),
+          },
+        },
+        { new: true }
+      ).lean();
+      // No open attempt (already handed in, or never joined): nothing to flag.
+      if (!session) return;
+      io.to(room(assessmentId)).emit("dashboard:student_tab_switch", {
+        studentId,
+        tabSwitchCount: session.tabSwitchCount || 1,
+        tabSwitchLimit: session.tabSwitchLimit ?? null,
+        lastTabSwitchAt: now.toISOString(),
+      });
+    } catch (e) {
+      console.error("student:tab_switch error:", e.message);
+    }
+  });
+
   // ── Submitted (guard duplicates) ─────────────────────────────────────────────
   socket.on("student:submitted", async ({ assessmentId, studentId }) => {
     try {

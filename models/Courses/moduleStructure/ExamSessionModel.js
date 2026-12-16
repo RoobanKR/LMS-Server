@@ -113,6 +113,14 @@ const examSessionSchema = new mongoose.Schema(
     // proctoring warnings/violations they have accumulated.
     isSharingScreen: { type: Boolean, default: false },
     warningCount:    { type: Number, default: 0 },
+
+    // ── Tab switches (Security › Prevent Tab Switching) ─────────────────────
+    // Every time the test tab is hidden. Counted here across reloads, so the
+    // trainer's live dashboard can flag the row (liveDashboardSocket.js
+    // `student:tab_switch`); the limit is the test's own "Allow up to".
+    tabSwitchCount:  { type: Number, default: 0 },
+    tabSwitchLimit:  { type: Number, default: null },
+    lastTabSwitchAt: { type: Date, default: null },
   },
   { timestamps: true }
 );
