@@ -19,6 +19,7 @@ function dashboardController() {
 // closing and reopening a test resumes it straight away.
 const attemptClock = require("./attemptClock");
 const { timerSnapshot } = require("./liveDashboardTiming");
+const securityEnd = require("./attemptSecurityEnd");
 
 const room = (assessmentId) => `assessment_${assessmentId}_teachers`;
 
@@ -236,6 +237,13 @@ function startExpirySweep(io) {
     } catch (e) {
       // Never let a sweep failure kill the interval — log and continue.
       console.error("[attempt.sweep] error:", e && e.message ? e.message : e);
+    }
+    // Tab-switch limit reached and the page never ended the attempt: ended
+    // here, as a security termination (utils/attemptSecurityEnd.js).
+    try {
+      await securityEnd.endDueTabLimitAttempts({ now: Date.now() });
+    } catch (e) {
+      console.error("[attempt.securityEnd] sweep error:", e && e.message ? e.message : e);
     }
   };
   // Fire once on boot then every SWEEP_MS after. The initial call catches any
@@ -477,6 +485,16 @@ function registerLiveDashboardHandlers(io, socket) {
       ).lean();
       // No open attempt (already handed in, or never joined): nothing to flag.
       if (!session) return;
+      // The allowance is used up: noted once. The page ends the test itself;
+      // if it is still under way a little later, the server ends it
+      // (utils/attemptSecurityEnd.js). Not while the page runs in test mode.
+      if (!payload.lockDisabled && (session.status || "active") === "active"
+        && !session.tabLimitReachedAt && securityEnd.tabLimitUsedUp(session)) {
+        await ExamSession.updateOne(
+          { _id: session._id, tabLimitReachedAt: null },
+          { $set: { tabLimitReachedAt: now } }
+        );
+      }
       io.to(room(assessmentId)).emit("dashboard:student_tab_switch", {
         studentId,
         tabSwitchCount: session.tabSwitchCount || 1,

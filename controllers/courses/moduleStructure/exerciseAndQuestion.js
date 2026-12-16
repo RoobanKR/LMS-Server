@@ -48,6 +48,7 @@ const { cleanLanguageVersions } = require("../../../services/codeJudge");
 // Tests read out with their node's current skills (Python → Java follows the module).
 const { applySkillsToExercise, skillsForNode } = require("../../../utils/nodeSkills");
 const { isStaffUser } = require("../../../utils/staffAccess");
+const { closeAttempt } = require("../../../utils/attemptSecurityEnd");
 const { attemptFacts } = require("../../../utils/attemptState");
 const { trialIdsOf } = require('../../../utils/trialUsers');
 const { othersDescriptionFields } = require('../../../utils/othersDescription');
@@ -2820,6 +2821,30 @@ exports.lockExercise = async (req, res) => {
 
     await user.save();
     console.log("✅ Exercise status updated successfully", updatedExercise);
+
+    // A You Do test ended by the page (a security limit, time-up): the
+    // attempt ends too, so the student's list never offers "Resume
+    // Assessment" for it and the Live Dashboard stops showing "Started"
+    // (utils/attemptSecurityEnd.js). Only the caller's own attempt, or a
+    // student's by staff. Never fails the lock.
+    const endsAttempt = categoryKey === 'You_Do'
+      && (status === 'terminated' || (status === 'completed' && _isAutoSubmit));
+    if (endsAttempt) {
+      try {
+        const own = String(userId) === String(req.user._id);
+        if (own || await isStaffUser(req.user)) {
+          await closeAttempt({
+            assessmentId: exerciseId,
+            studentId: userId,
+            terminationReason: /time|expired/i.test(String(reason || autoSubmitReason || '')) ? 'timer' : 'security',
+            reason: _autoReason,
+          });
+        }
+      } catch (e) {
+        console.error("Lock Exercise: closing the attempt failed:", e && e.message);
+      }
+    }
+
     return res.status(200).json({
       message: [{ key: "success", value: "Exercise status updated successfully" }],
       data: updatedExercise

@@ -53,6 +53,7 @@ async function ownRetestWindow(userId, exerciseId, courseId) {
   }
 }
 const attemptClock = require('../../../utils/attemptClock');
+const securityEnd = require('../../../utils/attemptSecurityEnd');
 const { timerSnapshot } = require('../../../utils/liveDashboardTiming');
 const { attemptsAllowedOf } = require('../../../utils/attemptLimit');
 
@@ -156,6 +157,10 @@ function serialiseAttempt(session) {
     resumeState: session.resumeState || 'active',
     resumeRequestedAt: session.resumeRequestedAt || null,
     resumeApprovedAt: session.resumeApprovedAt || null,
+    // Tab switches this attempt has used (Security › Prevent Tab Switching),
+    // counted by liveDashboardSocket.js `student:tab_switch` across reloads.
+    // A reopened test page carries on from here instead of from 0.
+    tabSwitchCount: Math.max(0, Math.floor(Number(session.tabSwitchCount) || 0)),
   };
 }
 
@@ -330,6 +335,24 @@ exports.startAttempt = async (req, res) => {
       });
       if (late) return res.status(late.status).json(late.body);
 
+      // ── Tab-switch allowance used up ────────────────────────────────────
+      // The page did not end it (utils/attemptSecurityEnd.js): it ends now,
+      // as a security termination, and is never reopened.
+      if (securityEnd.tabLimitDue(existing, now.getTime())) {
+        await existing.save();
+        const closed = await securityEnd.endTabLimitAttempt({
+          assessmentId: existing.assessmentId, studentId: existing.studentId, now: now.getTime(),
+        });
+        const ended = closed || await ExamSession.findById(existing._id);
+        return res.json({
+          success: true,
+          attempt: serialiseAttempt(ended || existing),
+          canResume: false,
+          requiresApproval: false,
+          serverNow: now,
+        });
+      }
+
       // ── Resume ──────────────────────────────────────────────────────────
       // Closing and reopening the test resumes it straight away (2026-12-06),
       // with the time left when it was closed. No approval state keeps a
@@ -489,8 +512,10 @@ exports.listOpenAttempts = async (req, res) => {
     if (ids.length) {
       const sessions = await ExamSession.find({
         studentId: userId, assessmentId: { $in: ids }, status: 'active',
-      }).select('assessmentId startedAt joinedAt totalDurationSeconds usedSeconds activeSince lastBeatAt lastSubmittedAt serverExpiresAt currentQuestionId').lean();
+      }).select('assessmentId startedAt joinedAt totalDurationSeconds usedSeconds activeSince lastBeatAt lastSubmittedAt serverExpiresAt currentQuestionId tabLimitReachedAt').lean();
       for (const s of sessions) {
+        // Its tab-switch allowance is used up: it is being ended, never resumed.
+        if (s.tabLimitReachedAt) continue;
         const total = Number(s.totalDurationSeconds);
         attempts[String(s.assessmentId)] = {
           remainingSeconds: attemptClock.remainingSeconds(s, now.getTime()),
@@ -546,7 +571,12 @@ exports.heartbeatAttempt = async (req, res) => {
     if (!exerciseId) return res.status(400).json({ success: false, message: 'exerciseId is required' });
     const session = await ExamSession.findOne({ assessmentId: String(exerciseId), studentId: userId });
     if (!session) return res.json({ success: true, ignored: 'no attempt' });
-    if (session.status !== 'active') return res.json({ success: true, ignored: 'terminal', attemptStatus: session.status });
+    if (session.status !== 'active') {
+      return res.json({
+        success: true, ignored: 'terminal', attemptStatus: session.status,
+        terminationReason: session.terminationReason || null,
+      });
+    }
     const now = new Date();
     attemptClock.beat(session, now);
     session.lastActivityAt = now;

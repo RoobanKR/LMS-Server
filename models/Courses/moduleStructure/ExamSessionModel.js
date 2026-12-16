@@ -121,6 +121,10 @@ const examSessionSchema = new mongoose.Schema(
     tabSwitchCount:  { type: Number, default: 0 },
     tabSwitchLimit:  { type: Number, default: null },
     lastTabSwitchAt: { type: Date, default: null },
+    // When the count reached the limit (not stamped while the page runs in
+    // test mode). An attempt still active a little later is ended by the
+    // server (utils/attemptSecurityEnd.js), and never offered as Resume.
+    tabLimitReachedAt: { type: Date, default: null },
   },
   { timestamps: true }
 );
