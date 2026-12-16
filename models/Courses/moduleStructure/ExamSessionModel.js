@@ -125,6 +125,15 @@ const examSessionSchema = new mongoose.Schema(
     // test mode). An attempt still active a little later is ended by the
     // server (utils/attemptSecurityEnd.js), and never offered as Resume.
     tabLimitReachedAt: { type: Date, default: null },
+
+    // ── Other security settings ──────────────────────────────────────────────
+    // Tries of what an enabled setting blocks (copy / paste, developer tools,
+    // print, refresh, Back, leaving fullscreen) and failed face checks, by
+    // kind, plus the latest one, so the trainer's live dashboard can flag the
+    // row (liveDashboardSocket.js `student:security_violation`).
+    securityViolations: { type: Map, of: Number, default: undefined },
+    lastViolationAt:    { type: Date, default: null },
+    lastViolationType:  { type: String, default: null },
   },
   { timestamps: true }
 );

@@ -23,6 +23,13 @@ const securityEnd = require("./attemptSecurityEnd");
 
 const room = (assessmentId) => `assessment_${assessmentId}_teachers`;
 
+// What the test page reports as `student:security_violation` (the client's
+// useAssessmentSecurity AssessmentViolationType). Anything else is ignored.
+const SECURITY_VIOLATION_TYPES = new Set([
+  "copyPaste", "devTools", "print", "refresh", "screenshot",
+  "backNavigation", "fullscreenExit", "multipleFaces", "noFace",
+]);
+
 // Pending "went offline" timers, so a quick reconnect cancels the offline mark.
 const offlineTimers = new Map(); // key: `${assessmentId}:${studentId}` → Timeout
 
@@ -503,6 +510,46 @@ function registerLiveDashboardHandlers(io, socket) {
       });
     } catch (e) {
       console.error("student:tab_switch error:", e.message);
+    }
+  });
+
+  // ── Another security setting (copy / paste, developer tools, print, refresh,
+  //    Back, fullscreen, face checks) ─────────────────────────────────────────
+  // The student tried what an enabled setting blocks, or a face check failed.
+  // Counted by kind on the session and sent to the trainers' dashboards at
+  // once, as a tab switch is. Only the page's own rules end the test.
+  socket.on("student:security_violation", async (payload = {}) => {
+    try {
+      const assessmentId = String(payload.assessmentId || "");
+      const studentId = String(socket.userId || payload.studentId || "");
+      const type = String(payload.type || "");
+      if (!assessmentId || !studentId || !SECURITY_VIOLATION_TYPES.has(type)) return;
+      rememberStudent(socket, assessmentId, studentId);
+      const now = new Date();
+      const session = await ExamSession.findOneAndUpdate(
+        { assessmentId, studentId, submittedAt: null },
+        {
+          $inc: { [`securityViolations.${type}`]: 1 },
+          $set: { lastViolationAt: now, lastViolationType: type, lastActivityAt: now },
+        },
+        { new: true }
+      ).lean();
+      // No open attempt (already handed in, or never joined): nothing to flag.
+      if (!session) return;
+      const counts = session.securityViolations || {};
+      const limit = Number(payload.limit);
+      io.to(room(assessmentId)).emit("dashboard:student_security_violation", {
+        studentId,
+        type,
+        count: Number(counts[type]) || 1,
+        // Face checks: the warnings allowed, and whether the page ends the test.
+        limit: Number.isFinite(limit) && limit > 0 ? limit : null,
+        ended: !!payload.ended,
+        securityViolations: counts,
+        lastViolationAt: now.toISOString(),
+      });
+    } catch (e) {
+      console.error("student:security_violation error:", e.message);
     }
   });
 

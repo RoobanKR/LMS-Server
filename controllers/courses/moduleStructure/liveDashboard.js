@@ -501,6 +501,10 @@ exports.getLiveDashboard = async (req, res) => {
       tabSwitchCount: session.tabSwitchCount || 0,
       tabSwitchLimit: session.tabSwitchLimit ?? null,
       lastTabSwitchAt: session.lastTabSwitchAt || null,
+      // Other security settings: tries by kind, and the latest one.
+      securityViolations: session.securityViolations || {},
+      lastViolationAt: session.lastViolationAt || null,
+      lastViolationType: session.lastViolationType || null,
 
       // Timer column: started time + the student's own clock right now.
       ...timerSnapshot(session, nowMs),
