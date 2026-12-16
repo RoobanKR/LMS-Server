@@ -2724,6 +2724,27 @@ exports.lockExercise = async (req, res) => {
       return res.status(400).json({ message: [{ key: "error", value: "Missing required fields" }] });
     }
 
+    // Who may change what. A student may only END their own test: status
+    // `terminated` or `completed`, never clearing `isLocked` (what the test
+    // pages send). Another user's record (`targetUserId`), or anything that
+    // re-opens a test (the Grading Console's Unlock: `in-progress` with
+    // `isLocked: false`), is staff-only. Without this a student could lock a
+    // classmate's test, or reopen their own after a security limit ended it.
+    let _callerStaff = null;
+    const callerIsStaff = async () => {
+      if (_callerStaff === null) _callerStaff = await isStaffUser(req.user);
+      return _callerStaff;
+    };
+    const ownRecord = String(userId) === String(req.user._id);
+    const endsTest = (status === 'terminated' || status === 'completed')
+      && (isLocked === undefined || isLocked === true || isLocked === 'true');
+    if (!ownRecord && !(await callerIsStaff())) {
+      return res.status(403).json({ message: [{ key: "error", value: "Not authorized to change another user's exercise status" }] });
+    }
+    if (!endsTest && !(await callerIsStaff())) {
+      return res.status(403).json({ message: [{ key: "error", value: "Only staff can unlock or reopen an exercise" }] });
+    }
+
     const user = await User.findById(userId);
     if (!user) return res.status(404).json({ message: [{ key: "error", value: "User not found" }] });
 
@@ -2747,6 +2768,14 @@ exports.lockExercise = async (req, res) => {
     // 3. Get Exercises Array
     let exercisesArray = categoryMap.get(subcategory) || [];
     if (exercisesArray.toObject) exercisesArray = exercisesArray.toObject();
+
+    // A terminated test stays terminated for a student: their own call may
+    // end it again, never rewrite it as `completed`. An Unlock or a retest
+    // (both staff) sets it back to `in-progress` first.
+    const _current = exercisesArray.find(ex => ex.exerciseId && ex.exerciseId.toString() === exerciseId);
+    if (_current && _current.status === 'terminated' && status !== 'terminated' && !(await callerIsStaff())) {
+      return res.status(403).json({ message: [{ key: "error", value: "This exercise was terminated; only staff can change it" }] });
+    }
 
     // 4. Handle Screen Recording Upload from Form-Data
     let screenRecordingUrl = null;
@@ -2831,8 +2860,7 @@ exports.lockExercise = async (req, res) => {
       && (status === 'terminated' || (status === 'completed' && _isAutoSubmit));
     if (endsAttempt) {
       try {
-        const own = String(userId) === String(req.user._id);
-        if (own || await isStaffUser(req.user)) {
+        if (ownRecord || await callerIsStaff()) {
           await closeAttempt({
             assessmentId: exerciseId,
             studentId: userId,
