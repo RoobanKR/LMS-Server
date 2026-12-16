@@ -509,6 +509,11 @@ const notificationSettingsSchema = new mongoose.Schema(
     notifyStudentChannels: { dashboard: Boolean, gmail: Boolean, whatsapp: Boolean },
     notifyGradersSubmissionsChannels: { dashboard: Boolean, gmail: Boolean, whatsapp: Boolean },
     notifyGradersLateSubmissionsChannels: { dashboard: Boolean, gmail: Boolean, whatsapp: Boolean },
+    // Notifications › Student settings: what a student may open from ⋮ once
+    // they have handed the exercise in. One of two: their answers (with the
+    // marks too when showMarks), or the marks alone. No defaults: an exercise
+    // saved before this existed reads as neither, so students get no button.
+    studentReview: { showAnswers: Boolean, showMarks: Boolean, marksOnly: Boolean },
   },
   { _id: false }
 );

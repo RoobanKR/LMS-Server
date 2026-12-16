@@ -170,6 +170,21 @@ const pickChannels = (incoming, existing) => ({
   whatsapp: incoming?.whatsapp ?? existing?.whatsapp ?? false,
 });
 
+// Notifications › Student settings ({ showAnswers, showMarks, marksOnly }):
+// what a student may open from ⋮ once they have handed the exercise in —
+// their answers (with the marks too when showMarks), or the marks alone. The
+// two never both hold; neither = no button. The incoming value when sent, else
+// the stored one, else neither.
+const pickStudentReview = (incoming, existing) => {
+  const src = incoming && typeof incoming === 'object' ? incoming : (existing || {});
+  const showAnswers = src.showAnswers === true;
+  return {
+    showAnswers,
+    showMarks: showAnswers && src.showMarks === true,
+    marksOnly: !showAnswers && src.marksOnly === true,
+  };
+};
+
 const normalizeHints = (hints, { keepIds = false } = {}) =>
   (Array.isArray(hints) ? hints : [])
     .map((h) => ({ h, text: hintTextOf(h) }))
@@ -1302,6 +1317,7 @@ exports.addExercise = async (req, res) => {
         gmail: notifSettings.notifyStudentChannels?.gmail ?? false,
         whatsapp: notifSettings.notifyStudentChannels?.whatsapp ?? false,
       },
+      studentReview: pickStudentReview(notifSettings.studentReview),
     };
 
     // ── Build gradeSettings with auto-computed values ──────────────────────
@@ -2046,6 +2062,7 @@ exports.updateExercise = async (req, res) => {
           gmail: parsedNotifSettings.notifyStudentChannels?.gmail ?? ex.notifyStudentChannels?.gmail ?? false,
           whatsapp: parsedNotifSettings.notifyStudentChannels?.whatsapp ?? ex.notifyStudentChannels?.whatsapp ?? false,
         },
+        studentReview: pickStudentReview(parsedNotifSettings.studentReview, ex.studentReview),
       };
 
       // Keep legacy field in sync
@@ -9766,6 +9783,7 @@ exports.addYouDoExercise = async (req, res) => {
       notifyStudentChannels: pickChannels(notifSettings.notifyStudentChannels),
       notifyGradersSubmissionsChannels: pickChannels(notifSettings.notifyGradersSubmissionsChannels),
       notifyGradersLateSubmissionsChannels: pickChannels(notifSettings.notifyGradersLateSubmissionsChannels),
+      studentReview: pickStudentReview(notifSettings.studentReview),
     };
 
     // ── Build gradeSettings ────────────────────────────────────────────────
@@ -10493,6 +10511,7 @@ exports.updateYouDoExercise = async (req, res) => {
         notifyStudentChannels: pickChannels(parsedNotifSettings.notifyStudentChannels, ex.notifyStudentChannels),
         notifyGradersSubmissionsChannels: pickChannels(parsedNotifSettings.notifyGradersSubmissionsChannels, ex.notifyGradersSubmissionsChannels),
         notifyGradersLateSubmissionsChannels: pickChannels(parsedNotifSettings.notifyGradersLateSubmissionsChannels, ex.notifyGradersLateSubmissionsChannels),
+        studentReview: pickStudentReview(parsedNotifSettings.studentReview, ex.studentReview),
       };
       updatedExercise.notificatonandGradeSettings = {
         notifyUsers: updatedExercise.notificationSettings.notifyUsers,
