@@ -6,6 +6,7 @@ const {
   getAttendanceOverview,
   getAttendanceWindow,
   getAttendanceSummary,
+  getAttendanceModuleSchedule,
 } = require("../../controllers/courses/attendance");
 const { userAuth } = require("../../middlewares/userAuth");
 const { attachPocScope, guardCourseWrite } = require("../../middlewares/pocScope");
@@ -21,6 +22,8 @@ router.get("/attendance/overview", getAttendanceOverview);
 router.get("/attendance/window/:courseId", getAttendanceWindow);
 router.get("/attendance/get/:courseId", getAttendance);
 router.get("/attendance/summary/:courseId", getAttendanceSummary);
+// Which module the Program Calendar teaches each day — the Module Wise sheet.
+router.get("/attendance/module-schedule/:courseId", getAttendanceModuleSchedule);
 router.post("/attendance/save/:courseId", guardCourseWrite(), bulkSaveAttendance);
 router.delete("/attendance/reset/:courseId", guardCourseWrite(), resetAttendance);
 

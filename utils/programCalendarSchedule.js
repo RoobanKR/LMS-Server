@@ -554,6 +554,35 @@ const scheduleWindow = (calendar, content, holidayMap) => {
   };
 };
 
+// Which modules one calendar teaches on each day, for one batch: the same actual
+// calendar endFor ends on (holidays, the all-batch cancelled days and the batch's
+// own left out; postponed hours where they ran). Map("YYYY-MM-DD" → [module names,
+// in the order taught that day]). Empty while the calendar has no schedule yet. A
+// course without modules names the topic instead.
+const teachingModulesByDay = (calendar, content, holidayMap, batchId) => {
+  const out = new Map();
+  if (!calendar || !calendar.startDate || !content) return out;
+  const holidays = [...(holidayMap || new Map())].map(([date, duration]) => ({ date, duration }));
+  const items = applyPostponements(contentItemsFor(content, calendar.phase), calendar.postponements);
+  const daySlots = (calendar.sessions || []).map((s) => ({ ...s }));
+  const teachingMins = daySlots.filter((s) => s.kind === "session").reduce((a, s) => a + durationMins(s.startTime, s.endTime), 0);
+  if (teachingMins <= 0 || !items.length) return out;
+  const id = batchId ? String(batchId) : "";
+  const cancelled = (calendar.deviations || [])
+    .filter((dv) => dv && dv.date && (!(dv.appliesTo && dv.appliesTo.length) || (id && dv.appliesTo.includes(id))))
+    .map((dv) => dv.date);
+  const all = [...holidays, ...cancelled.map((date) => ({ date, duration: "full" }))];
+  for (const row of generateCalendar(daySlots, items, { startDate: calendar.startDate, workingDays: WORKING_DAYS }, all)) {
+    const name = String(row.module || row.topic || "").trim();
+    if (!name || name === "-") continue;
+    const key = isoDate(row.date);
+    const names = out.get(key) || [];
+    if (!names.includes(name)) names.push(name);
+    out.set(key, names);
+  }
+  return out;
+};
+
 module.exports = {
   SCHEDULE_COURSE_FIELDS,
   WORKING_DAYS,
@@ -563,6 +592,7 @@ module.exports = {
   contentItemsFor,
   lastTeachingDay,
   scheduleWindow,
+  teachingModulesByDay,
   configuredPhaseNames,
   // the page's own functions, for the compare script and tests
   _page: { buildTableRows, getAffectedRowIds, isCellMerged, buildCourseHours, blockStarts, applyPostponements, buildContentItems, generateCalendar, isoDate },

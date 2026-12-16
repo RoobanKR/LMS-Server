@@ -145,6 +145,7 @@ const {
   SCHEDULE_COURSE_FIELDS,
   loadScheduleContent,
   scheduleWindow,
+  teachingModulesByDay,
 } = require("../../utils/programCalendarSchedule");
 
 const isoDay = (d) => d.toISOString().slice(0, 10);
@@ -618,6 +619,94 @@ exports.getAttendanceWindow = async (req, res) => {
     });
   } catch (err) {
     console.error("getAttendanceWindow error:", err);
+    return res
+      .status(500)
+      .json({ message: [{ key: "error", value: "Internal server error" }] });
+  }
+};
+
+// ── MODULE SCHEDULE — which module the Program Calendar teaches each day ───
+// GET /attendance/module-schedule/:courseId?batchIds=a,b
+//   → { modules: [name…] in teaching order,
+//       batches: [{ batchId, days: { "YYYY-MM-DD": [module…] } }] }
+// For the attendance workbook's Module Wise sheet. Each batch reads the
+// calendars its training window reads (its group's phase calendars, else the
+// common one), on the actual calendar: holidays and the batch's cancelled days
+// carry no module. batchIds narrows to those batches of the course (every batch
+// when absent); batchId "" is always added — the common calendar, for a student
+// in no batch. Read-only, nothing stored.
+exports.getAttendanceModuleSchedule = async (req, res) => {
+  try {
+    const { courseId } = req.params;
+    if (!okId(courseId)) {
+      return res
+        .status(400)
+        .json({ message: [{ key: "error", value: "Invalid courseId" }] });
+    }
+    if (!scopeHasCourse(req.pocScope, courseId)) {
+      return res
+        .status(403)
+        .json({ message: [{ key: "error", value: "Not authorized for this course" }] });
+    }
+    const course = await CourseStructure.findById(courseId)
+      .select("institution clientId batchAndParticipants programCalendarByBatch" + " " + SCHEDULE_COURSE_FIELDS)
+      .lean();
+    if (!course) {
+      return res
+        .status(404)
+        .json({ message: [{ key: "error", value: "Course not found" }] });
+    }
+
+    const courseBatchIds = (course.batchAndParticipants || [])
+      .map((b) => String((b && b._id) || ""))
+      .filter((id) => id && okId(id));
+    const asked = String(req.query.batchIds || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s) => s && courseBatchIds.includes(s));
+    const targets = [...new Set(asked.length ? asked : courseBatchIds), ""];
+
+    const calendars = await ProgramCalendar.find({ courseId }).lean();
+    const instituteId = String(course.institution || "");
+    const scopeIds = [instituteId];
+    if (course.clientId) scopeIds.push(`${instituteId}__client__${course.clientId}`);
+    const [contentByCourse, holidayDocs] = await Promise.all([
+      loadScheduleContent([course]),
+      instituteId ? InstituteHolidayCalendar.find({ instituteId: { $in: scopeIds } }).lean() : [],
+    ]);
+    const content = contentByCourse.get(String(course._id));
+    const holidays = holidayMapOf(holidayDocs);
+
+    // Module order: the day each is first taught (any batch), then first seen.
+    const firstSeen = new Map();
+    const batches = targets.map((batchId) => {
+      const chosen = calendarsForKeys(calendars, [...calendarKeysFor(course, batchId).filter(Boolean), ""])
+        .slice()
+        .sort((a, b) => String(a.startDate).localeCompare(String(b.startDate)));
+      const days = {};
+      for (const cal of chosen) {
+        for (const [day, names] of teachingModulesByDay(cal, content, holidays, batchId)) {
+          const list = days[day] || (days[day] = []);
+          for (const name of names) {
+            if (!list.includes(name)) list.push(name);
+            const seen = firstSeen.get(name);
+            if (!seen) firstSeen.set(name, { day, order: firstSeen.size });
+            else if (day < seen.day) seen.day = day;
+          }
+        }
+      }
+      return { batchId, days };
+    });
+    const modules = [...firstSeen.entries()]
+      .sort((a, b) => a[1].day.localeCompare(b[1].day) || a[1].order - b[1].order)
+      .map(([name]) => name);
+
+    return res.status(200).json({
+      message: [{ key: "success", value: "Module schedule" }],
+      data: { modules, batches },
+    });
+  } catch (err) {
+    console.error("getAttendanceModuleSchedule error:", err);
     return res
       .status(500)
       .json({ message: [{ key: "error", value: "Internal server error" }] });
