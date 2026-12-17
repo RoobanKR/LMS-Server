@@ -311,6 +311,14 @@ const feedbackSchema = new mongoose.Schema({
     updatedBy: {
         type: String,
         default: 'self'
+    },
+    // The one-time "feedback form open" notification to the form's batch
+    // (utils/feedbackStudentNotify.js). `sentAt` is the claim: null until the
+    // form is first open with questions, then never null again.
+    studentNotification: {
+        sentAt: { type: Date, default: null },
+        recipients: { type: Number, default: 0 },
+        delivered: { type: Number, default: 0 }
     }
 });
 
@@ -409,6 +417,13 @@ feedbackSchema.pre('save', function(next) {
     }
 
     next();
+});
+
+// A save that leaves the form open to students — created live, its questions
+// saved, switched back on — tells its batch, once. Fire-and-forget: the
+// notifier never throws, and the save has already succeeded.
+feedbackSchema.post('save', function(doc) {
+    require('../utils/feedbackStudentNotify').notifyFeedbackOpen(doc);
 });
 
 // Method to check if student has already responded
@@ -566,12 +581,17 @@ feedbackSchema.methods.applyAutoStatus = function() {
 feedbackSchema.statics.syncAllStatuses = async function() {
     const now = new Date();
 
-    // 1) Activate/publish feedbacks whose startDate has arrived and haven't ended
+    // 1) Activate/publish feedbacks whose startDate has arrived and haven't ended.
+    // Both conditions in one $and: as two `$or` keys of one object literal, the
+    // second silently replaced the first, so forms that had already ended were
+    // switched on here every minute (and off again by step 2).
     const activated = await this.updateMany(
         {
             startDate: { $lte: now },
-            $or: [{ endDate: null }, { endDate: { $exists: false } }, { endDate: { $gt: now } }],
-            $or: [{ isActive: false }, { isPublished: false }]
+            $and: [
+                { $or: [{ endDate: null }, { endDate: { $exists: false } }, { endDate: { $gt: now } }] },
+                { $or: [{ isActive: false }, { isPublished: false }] }
+            ]
         },
         { $set: { isActive: true, isPublished: true, updatedAt: now, updatedBy: 'auto-scheduler' } }
     );

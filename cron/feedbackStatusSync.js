@@ -1,5 +1,6 @@
 const cron = require('node-cron');
 const Feedback = require('../models/FeedbackModal');
+const { notifyDueFeedbacks } = require('../utils/feedbackStudentNotify');
 
 /**
  * Cron job to automatically sync feedback status based on dates
@@ -9,8 +10,15 @@ const syncFeedbackStatus = async () => {
     try {
         
         const result = await Feedback.syncAllStatuses();
-        
-        
+
+        // A form whose start date/time has just arrived is now open: tell
+        // its batch (once — see utils/feedbackStudentNotify.js).
+        try {
+            result.notifiedCount = await notifyDueFeedbacks();
+        } catch (err) {
+            console.error('❌ Error sending feedback notifications:', err);
+        }
+
         return result;
     } catch (error) {
         console.error('❌ Error syncing feedback status:', error);
