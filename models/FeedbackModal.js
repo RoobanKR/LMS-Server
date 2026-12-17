@@ -440,10 +440,13 @@ feedbackSchema.pre('save', function(next) {
 });
 
 // A save that leaves the form open to students — created live, its questions
-// saved, switched back on — tells its batch, once. Fire-and-forget: the
+// saved, switched back on — tells its batch, once. A form starting within the
+// next minute gets a timer for its exact start instead. Fire-and-forget: the
 // notifier never throws, and the save has already succeeded.
 feedbackSchema.post('save', function(doc) {
-    require('../utils/feedbackStudentNotify').notifyFeedbackOpen(doc);
+    const notify = require('../utils/feedbackStudentNotify');
+    notify.scheduleFeedbackStart(doc);
+    notify.notifyFeedbackOpen(doc);
 });
 
 // Method to check if student has already responded

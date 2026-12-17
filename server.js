@@ -189,6 +189,10 @@ socketIO.init(server);
 
 // ─── Attach auth middleware + room handlers to the SAME io instance ───────────
 const io = socketIO.getIO();
+// The notifiers that push live (utils/notificationRouting.js, the evaluation
+// notice in answer.js) look for the server here; it was never set, so their
+// bell rows only showed on the next poll.
+global.io = io;
 initCompiler(io);
 startStatusSyncCron();
 startCodeFilesCleanupCron();

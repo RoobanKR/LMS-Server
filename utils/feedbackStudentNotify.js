@@ -12,8 +12,10 @@
 // Two doors lead there, and both call notifyFeedbackOpen():
 //   - a save — the form created, edited, its questions saved, or switched
 //     back on (the post-save hook in FeedbackModal);
-//   - the clock — the every-minute status cron (cron/feedbackStatusSync.js),
-//     for a form whose start date/time arrives with nobody saving it.
+//   - the clock — a timer set for the form's start date/time (see "Right on
+//     time" below), with the every-minute status cron
+//     (cron/feedbackStatusSync.js) as the safety net, for a form whose start
+//     arrives with nobody saving it.
 // The form is stamped `studentNotification.sentAt` by an atomic claim before
 // anything is sent, so the two doors, two servers or two racing saves send it
 // once. Unpublishing and publishing again does not send it a second time.
@@ -24,8 +26,16 @@
 // suspended / dropped enrolments are skipped. A student who has already
 // answered it is not told about it.
 //
+// LIVE. Besides the bell row saved on each student, the send is pushed over
+// the socket to each student's own room (user-<id>, joined on connect in
+// server.js): "new-notification" (the bell row — the app shows it at the top
+// of whatever page is open) and "feedback:available" (so the Feedback list
+// and the course's Feedback button appear without a refresh).
+//
 // Forms that were already open before this shipped are not announced: only a
 // form created, or starting, at or after FEEDBACK_NOTIFY_SINCE is.
+
+const mongoose = require("mongoose");
 
 const FEEDBACK_NOTIFY_SINCE = Date.parse(process.env.FEEDBACK_NOTIFY_SINCE || "2026-12-17T00:00:00+05:30");
 
@@ -137,6 +147,40 @@ const buildFeedbackNotification = (fb, courseName, now = new Date()) => {
   };
 };
 
+// ─── Live push ──────────────────────────────────────────────────────────────
+/**
+ * The send, pushed to the students who are online now: the bell row, and the
+ * form's ids so their Feedback list / button refresh. Students who are
+ * offline see the bell row next time. Never throws.
+ */
+function pushLive(recipients, notification, fb) {
+  try {
+    let io = null;
+    try { io = require("./socket").getIO(); } catch { io = global.io || null; }
+    if (!io || !recipients.length) return 0;
+    const rooms = recipients.map((id) => `user-${id}`);
+    io.to(rooms).emit("new-notification", {
+      ...notification,
+      _id: String(notification._id),
+      relatedEntityId: String(notification.relatedEntityId || ""),
+      createdAt: new Date(notification.createdAt).toISOString(),
+      updatedAt: new Date(notification.updatedAt).toISOString(),
+      expiresAt: new Date(notification.expiresAt).toISOString(),
+    });
+    io.to(rooms).emit("feedback:available", {
+      feedbackId: String(fb._id),
+      courseId: String(fb.courseId),
+      phase: String(fb.phase || ""),
+      batchName: String(fb.batchName || ""),
+      title: fb.feedbackTitle || "Feedback",
+    });
+    return rooms.length;
+  } catch (err) {
+    console.warn("[feedback-notify] live push failed:", err.message);
+    return 0;
+  }
+}
+
 // ─── Send ───────────────────────────────────────────────────────────────────
 /**
  * Announce `fb` to its batch if it is due. Safe to call on every save and
@@ -169,13 +213,15 @@ async function notifyFeedbackOpen(fb) {
     const { courseName, recipients } = await resolveFeedbackRecipients(claimed);
     let delivered = 0;
     if (recipients.length) {
-      const notification = buildFeedbackNotification(claimed, courseName, now);
+      // Its id made here, so the live copy names the same row the bell lists.
+      const notification = { _id: new mongoose.Types.ObjectId(), ...buildFeedbackNotification(claimed, courseName, now) };
       // One write for the whole batch, newest first — as addNotification does.
       const res = await User.updateMany(
         { _id: { $in: recipients } },
         { $push: { notifications: { $each: [notification], $position: 0 } }, $inc: { unreadNotificationCount: 1 } }
       );
       delivered = res.modifiedCount || 0;
+      pushLive(recipients, notification, claimed);
     }
 
     await Feedback.updateOne(
@@ -222,6 +268,90 @@ async function notifyDueFeedbacks() {
   return sent;
 }
 
+// ─── Right on time ──────────────────────────────────────────────────────────
+// The cron ticks once a minute, so on its own a form opens up to a minute
+// late. A form starting within the next LOOKAHEAD_MS gets a timer for its
+// exact start date/time instead: set when it is saved, and by each cron tick
+// for the forms about to start. At that moment the form is switched on (the
+// same rule syncAllStatuses applies) and announced. The cron still covers
+// whatever a timer missed — a restart, another server — and the one-time
+// claim keeps the two from sending twice.
+const LOOKAHEAD_MS = 70 * 1000;
+const startTimers = new Map(); // feedbackId -> { at, handle }
+
+/** Set (or move, or drop) the start timer for `fb`. Never throws. */
+function scheduleFeedbackStart(fb) {
+  try {
+    const id = String(fb?._id || "");
+    if (!id) return false;
+    const at = time(fb.startDate);
+    const existing = startTimers.get(id);
+    if (existing && existing.at === at) return true;
+    if (existing) {
+      clearTimeout(existing.handle);
+      startTimers.delete(id);
+    }
+    if (fb.studentNotification?.sentAt) return false;
+    const delay = at - Date.now();
+    if (!Number.isFinite(at) || delay <= 0 || delay > LOOKAHEAD_MS) return false;
+    // A hair after the start: a timer can fire a millisecond early, and the
+    // form must already count as started when it is switched on.
+    const handle = setTimeout(() => {
+      startTimers.delete(id);
+      openFeedbackNow(id);
+    }, delay + 50);
+    if (typeof handle.unref === "function") handle.unref();
+    startTimers.set(id, { at, handle });
+    return true;
+  } catch (err) {
+    console.warn("[feedback-notify] could not set start timer:", err.message);
+    return false;
+  }
+}
+
+/** The start time has come: switch the form on, then announce it. */
+async function openFeedbackNow(id) {
+  try {
+    const Feedback = require("../models/FeedbackModal");
+    const now = new Date();
+    await Feedback.updateOne(
+      {
+        _id: id,
+        startDate: { $lte: now },
+        $and: [
+          { $or: [{ endDate: null }, { endDate: { $exists: false } }, { endDate: { $gt: now } }] },
+          { $or: [{ isActive: false }, { isPublished: false }] },
+        ],
+      },
+      { $set: { isActive: true, isPublished: true, updatedAt: now, updatedBy: "auto-scheduler" } }
+    );
+    const fb = await Feedback.findById(id)
+      .select("courseId feedbackTitle phase batchName isActive isPublished startDate endDate createdAt questions._id studentNotification")
+      .lean();
+    return fb ? await notifyFeedbackOpen(fb) : null;
+  } catch (err) {
+    console.warn("[feedback-notify] opening on time failed:", err.message);
+    return null;
+  }
+}
+
+/** The cron's look ahead: timers for the forms starting before its next tick. */
+async function scheduleUpcomingFeedbackStarts() {
+  const Feedback = require("../models/FeedbackModal");
+  const now = Date.now();
+  const soon = await Feedback.find({
+    "studentNotification.sentAt": null,
+    startDate: { $gt: new Date(now), $lte: new Date(now + LOOKAHEAD_MS) },
+    $or: [{ endDate: null }, { endDate: { $gt: new Date(now) } }],
+  })
+    .select("_id startDate studentNotification")
+    .limit(200)
+    .lean();
+  let set = 0;
+  for (const fb of soon) if (scheduleFeedbackStart(fb)) set += 1;
+  return set;
+}
+
 module.exports = {
   FEEDBACK_NOTIFY_SINCE,
   feedbackNotifyBlocker,
@@ -229,4 +359,8 @@ module.exports = {
   buildFeedbackNotification,
   notifyFeedbackOpen,
   notifyDueFeedbacks,
+  pushLive,
+  scheduleFeedbackStart,
+  openFeedbackNow,
+  scheduleUpcomingFeedbackStarts,
 };
