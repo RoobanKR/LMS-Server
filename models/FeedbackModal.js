@@ -53,6 +53,13 @@ const studentResponseSchema = new mongoose.Schema({
         type: Date,
         default: Date.now
     },
+    // How many times this student has submitted. A form allows `maxAttempts`
+    // submissions; a repeat attempt replaces the answers above (one response
+    // per student, so reports count each student once) and bumps this.
+    attemptCount: {
+        type: Number,
+        default: 1
+    },
     ipAddress: String,
     userAgent: String
 });
@@ -296,6 +303,19 @@ const feedbackSchema = new mongoose.Schema({
         type: String,
         default: ''
     },
+    // Every trainer the form is about — a batch can be taught by several.
+    // The three single fields above stay what existing readers use: the first
+    // trainer's id and email, and all the names joined ("Asha K, Ravi M").
+    // Older forms have an empty list and only the single fields.
+    trainers: {
+        type: [{
+            _id: false,
+            trainerId: { type: mongoose.Schema.Types.ObjectId, default: null },
+            trainerName: { type: String, default: '' },
+            trainerEmail: { type: String, default: '' }
+        }],
+        default: []
+    },
     createdAt: {
         type: Date,
         default: Date.now
@@ -433,12 +453,10 @@ feedbackSchema.methods.hasStudentResponded = function(studentId) {
     );
 };
 
-// Method to add student response with validation
-feedbackSchema.methods.addStudentResponse = function(studentId, studentName, studentEmail, answers, isAnonymous = false, overallReason = '') {
-    if (this.hasStudentResponded(studentId)) {
-        throw new Error('Student has already submitted feedback for this course');
-    }
-    
+// Validate a submission and build the response to store — without storing
+// it. addStudentResponse pushes a first one; a repeat attempt (see
+// submitStudentResponse) writes it over the student's previous response.
+feedbackSchema.methods.buildStudentResponse = function(studentId, studentName, studentEmail, answers, isAnonymous = false, overallReason = '') {
     // Validate required questions
     const requiredQuestions = this.questions.filter(q => q.isRequired);
     const answeredQuestionTexts = new Set(answers.map(a => a.questionText));
@@ -502,7 +520,15 @@ feedbackSchema.methods.addStudentResponse = function(studentId, studentName, stu
         isAnonymous,
         submittedAt: new Date()
     };
-    
+    return studentResponse;
+};
+
+// Method to add student response with validation
+feedbackSchema.methods.addStudentResponse = function(studentId, studentName, studentEmail, answers, isAnonymous = false, overallReason = '') {
+    if (this.hasStudentResponded(studentId)) {
+        throw new Error('Student has already submitted feedback for this course');
+    }
+    const studentResponse = this.buildStudentResponse(studentId, studentName, studentEmail, answers, isAnonymous, overallReason);
     this.studentResponses.push(studentResponse);
     return studentResponse;
 };

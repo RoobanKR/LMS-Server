@@ -84,6 +84,32 @@ const scopeFeedbackToStudent = async (feedbacks, courseId, userId) => {
     }
 };
 
+// A form can be about several trainers of its batch. `trainers` is that list
+// (deduplicated, ids only that parse); the single trainerId / trainerName /
+// trainerEmail fields every existing reader uses are derived from it — the
+// first trainer's id and email, and every name joined.
+const normalizeTrainers = (list) => {
+    if (!Array.isArray(list)) return null;
+    const seen = new Set();
+    const out = [];
+    for (const t of list) {
+        const id = t?.trainerId || t?._id;
+        if (!id || !mongoose.Types.ObjectId.isValid(id) || seen.has(String(id))) continue;
+        seen.add(String(id));
+        out.push({
+            trainerId: id,
+            trainerName: String(t.trainerName || '').trim(),
+            trainerEmail: String(t.trainerEmail || '').trim()
+        });
+    }
+    return out;
+};
+const singleTrainerFields = (trainers) => ({
+    trainerId: trainers[0]?.trainerId || null,
+    trainerName: trainers.map((t) => t.trainerName).filter(Boolean).join(', '),
+    trainerEmail: trainers[0]?.trainerEmail || ''
+});
+
 // ==================== CREATE FEEDBACK ====================
 exports.createFeedback = async (req, res) => {
     try {
@@ -103,10 +129,21 @@ exports.createFeedback = async (req, res) => {
             batchName,
             trainerId,
             trainerName,
-            trainerEmail
+            trainerEmail,
+            trainers
         } = req.body;
 
         const createdBy = req?.user?.email || req?.user?.id || 'system';
+
+        // Several trainers when the client sends the list; otherwise the one
+        // trainer of the single fields (an older client), kept as a list of one.
+        const trainerList = normalizeTrainers(trainers)
+            ?? (mongoose.Types.ObjectId.isValid(trainerId)
+                ? [{ trainerId, trainerName: trainerName || '', trainerEmail: trainerEmail || '' }]
+                : []);
+        const trainerFields = Array.isArray(trainers)
+            ? singleTrainerFields(trainerList)
+            : { trainerId: trainerId || null, trainerName: trainerName || '', trainerEmail: trainerEmail || '' };
 
         // Validate required fields
         if (!courseId) {
@@ -161,9 +198,8 @@ exports.createFeedback = async (req, res) => {
             phase: String(phase || '').trim(),
             batchId: mongoose.Types.ObjectId.isValid(batchId) ? batchId : null,
             batchName: String(batchName).trim(),
-            trainerId: trainerId || null,
-            trainerName: trainerName || '',
-            trainerEmail: trainerEmail || '',
+            ...trainerFields,
+            trainers: trainerList,
             createdBy,
             updatedBy: createdBy
         });
@@ -205,7 +241,8 @@ exports.updateFeedback = async (req, res) => {
             batchName,
             trainerId,
             trainerName,
-            trainerEmail
+            trainerEmail,
+            trainers
         } = req.body;
 
         const updatedBy = req?.user?.email || req?.user?.id || 'system';
@@ -258,6 +295,19 @@ exports.updateFeedback = async (req, res) => {
         if (trainerId !== undefined) feedback.trainerId = trainerId || null;
         if (trainerName !== undefined) feedback.trainerName = trainerName || '';
         if (trainerEmail !== undefined) feedback.trainerEmail = trainerEmail || '';
+
+        // The trainer list, when sent, is the source of truth and rewrites the
+        // single fields. An older client sending only trainerId gets a list of
+        // that one trainer, so the two never disagree.
+        const trainerList = normalizeTrainers(trainers);
+        if (trainerList) {
+            feedback.trainers = trainerList;
+            Object.assign(feedback, singleTrainerFields(trainerList));
+        } else if (trainerId !== undefined) {
+            feedback.trainers = mongoose.Types.ObjectId.isValid(trainerId)
+                ? [{ trainerId, trainerName: feedback.trainerName, trainerEmail: feedback.trainerEmail }]
+                : [];
+        }
 
         // Handle manual status overrides (if provided)
         if (isPublished !== undefined) {
@@ -563,28 +613,54 @@ exports.submitStudentResponse = async (req, res) => {
             });
         }
 
-        // Check if student has already responded
-        if (feedback.hasStudentResponded(studentId)) {
-            return res.status(400).json({ 
-                message: [{ key: "error", value: "You have already submitted feedback for this" }] 
+        // Attempts: the form's Max Attempts (1 unless set) is how many times a
+        // student may submit. They keep ONE response — a repeat attempt
+        // replaces their previous answers, so reports and response rates
+        // still count each student once — and attemptCount says how many
+        // times they have submitted.
+        const maxAttempts = Math.max(1, Number(feedback.maxAttempts) || 1);
+        const existing = feedback.studentResponses.find(
+            (r) => String(r.studentId) === String(studentId)
+        );
+        const used = existing ? Math.max(1, Number(existing.attemptCount) || 1) : 0;
+        if (used >= maxAttempts) {
+            return res.status(400).json({
+                message: [{
+                    key: "error",
+                    value: maxAttempts === 1
+                        ? "You have already submitted feedback for this"
+                        : `You have used all ${maxAttempts} attempts for this feedback`
+                }],
+                attemptsUsed: used,
+                maxAttempts
             });
         }
 
-        // Add student response - Pass overallReason to the method
-        const studentResponse = feedback.addStudentResponse(
-            studentId,
-            studentName,
-            studentEmail,
-            answers,
-            isAnonymous || false,
-            overallReason || '' // ← Pass overallReason here
-        );
+        let studentResponse;
+        if (existing) {
+            const next = feedback.buildStudentResponse(
+                studentId, studentName, studentEmail, answers, isAnonymous || false, overallReason || ''
+            );
+            existing.set({ ...next, attemptCount: used + 1 });
+            studentResponse = existing;
+        } else {
+            studentResponse = feedback.addStudentResponse(
+                studentId,
+                studentName,
+                studentEmail,
+                answers,
+                isAnonymous || false,
+                overallReason || ''
+            );
+        }
 
         await feedback.save();
 
         return res.status(201).json({
             message: [{ key: "success", value: "Feedback submitted successfully" }],
-            data: studentResponse
+            data: studentResponse,
+            attemptsUsed: used + 1,
+            maxAttempts
         });
     } catch (error) {
         console.error("Error submitting student response:", error);
