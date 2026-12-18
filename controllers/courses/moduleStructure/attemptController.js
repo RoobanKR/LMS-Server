@@ -941,3 +941,141 @@ exports.stampLastSubmittedAt = async (assessmentId, studentId, when = new Date()
     console.error('[attempt.stampLastSubmittedAt] error:', err);
   }
 };
+
+// ─── Is this test over for the student? ────────────────────────────────────
+// Read before a test page opens (examDeviceLockController: device-claim and
+// device-locks), so a test handed in on one system says "already submitted"
+// on every other one instead of opening — by the rule the student's
+// assessment list uses (client assessments.tsx, getTestSubmissions and
+// limitReached), so the page never disagrees with the list:
+//   • the attempt was handed in or ended (ExamSession submitted / terminated;
+//     /start never reopens it);
+//   • the answer record says handed in (testSubmissions, or status completed /
+//     submitted / solved / terminated);
+//   • a question of it was submitted: the list then shows "Submitted" with no
+//     Resume. `handedIn: false` on the answer, so the caller can let the same
+//     tab that had the test open carry on after a reload mid-test.
+// A Mock test is over once handed in (its Retest resets the record first); a
+// Final once its attempts are used. A coordinator Unlock (retestWindow.
+// unlockedAt) makes everything before it not count. You Do only — never
+// Practice, which works like a We Do assignment (submit again any time).
+// Returns null (the test can open) or { reason: 'submitted' | 'ended',
+// handedIn, mock, message }. Never throws: an error is null.
+const SUBMITTED_QUESTION = new Set(['solved', 'submitted', 'evaluated', 'completed']);
+const HANDED_IN_STATUS = new Set(['completed', 'submitted', 'solved', 'terminated']);
+const ASSESSMENT_KEYS = new Set(['assessment', 'assessments', 'assesment', 'assesments']);
+const subKey = (v) => String(v || '').trim().toLowerCase().replace(/\s+/g, '_');
+const isYouDo = (v) => /^you[\s_-]?do$/i.test(String(v || ''));
+
+// The student's You Do answer record for the test (the course named first),
+// and the bucket holding it; `weDo` when it sits under We Do instead.
+function findYouDoEntry(userDoc, exerciseId, courseId) {
+  const target = String(exerciseId);
+  const courses = (userDoc?.courses || []).filter((c) => c && c.courseId);
+  const ordered = courseId
+    ? [...courses.filter((c) => String(c.courseId) === String(courseId)), ...courses.filter((c) => String(c.courseId) !== String(courseId))]
+    : courses;
+  let weDo = false;
+  for (const course of ordered) {
+    for (const cat of ['You_Do', 'We_Do']) {
+      const buckets = course?.answers?.[cat];
+      if (!buckets) continue;
+      const pairs = typeof buckets.entries === 'function' ? Array.from(buckets.entries()) : Object.entries(buckets);
+      for (const [bucketKey, arr] of pairs) {
+        if (!Array.isArray(arr)) continue;
+        const entry = arr.find((e) => e?.exerciseId && String(e.exerciseId) === target);
+        if (!entry) continue;
+        if (cat === 'You_Do') return { entry, bucketKey, courseId: String(course.courseId) };
+        weDo = true;
+      }
+    }
+  }
+  return { entry: null, bucketKey: null, courseId: null, weDo };
+}
+
+function doneMessage(reason, mock) {
+  if (reason === 'ended') {
+    return mock
+      ? 'This attempt has ended. Take the mock test again with Retest on the assessment list.'
+      : 'This test has ended for you.';
+  }
+  return mock
+    ? 'You have already submitted this mock test. Take it again with Retest on the assessment list.'
+    : 'You have already submitted this test.';
+}
+
+async function testDoneFor({ userId, exerciseId, courseId, nodeId, nodeType, subcategory, category, userDoc } = {}) {
+  try {
+    if (!userId || !exerciseId) return null;
+    if (category && !isYouDo(category)) return null;
+    const [session, user] = await Promise.all([
+      ExamSession.findOne({ assessmentId: String(exerciseId), studentId: String(userId) }).lean(),
+      userDoc ? Promise.resolve(userDoc) : User.findById(userId).select('courses').lean(),
+    ]);
+    const found = findYouDoEntry(user, exerciseId, courseId);
+    // Not a You Do test of this student's: nothing to say (We Do, or a test
+    // never opened).
+    if (!found.entry && (found.weDo || !session || (session.category && !isYouDo(session.category)))) return null;
+    const bucket = subcategory || session?.subcategory || found.bucketKey || '';
+    if (subKey(bucket) === 'practice') return null;
+
+    const entry = found.entry;
+    const unlockedAt = entry?.retestWindow?.unlockedAt ? new Date(entry.retestWindow.unlockedAt) : null;
+
+    // The exercise: whether it is a Mock, and how many attempts a Final has.
+    const place = {
+      nodeId: nodeId || session?.nodeId || null,
+      nodeType: nodeType || session?.nodeType || null,
+      subcategory: bucket,
+    };
+    let exercisePromise = null;
+    const exercise = () => {
+      if (!exercisePromise) {
+        exercisePromise = place.nodeId && place.nodeType && place.subcategory
+          ? findExerciseOnNode({ exerciseId, ...place, category: 'You_Do', anyBucket: true }).catch(() => null)
+          : Promise.resolve(null);
+      }
+      return exercisePromise;
+    };
+    const isMock = async () => {
+      const ex = await exercise();
+      return ASSESSMENT_KEYS.has(subKey(bucket)) && String(ex?.exerciseInformation?.testType || '').toLowerCase() !== 'final';
+    };
+
+    // 1. The attempt itself is closed, and no Unlock came after it.
+    if (session && session.status && session.status !== 'active') {
+      const endedAt = session.submittedAt || session.updatedAt || null;
+      const retaken = unlockedAt && (!endedAt || unlockedAt > new Date(endedAt));
+      if (!retaken) {
+        const reason = session.status === 'terminated' && session.terminationReason !== 'timer' && session.terminationReason !== 'submit'
+          ? 'ended' : 'submitted';
+        const mock = await isMock();
+        return { reason, handedIn: true, mock, message: doneMessage(reason, mock) };
+      }
+    }
+    if (!entry) return null;
+
+    // 2. The answer record (an Unlock resets its counters and status).
+    const counter = Math.max(0, Number(entry.testSubmissions) || 0);
+    const status = String(entry.status || '').toLowerCase();
+    const handedIn = counter > 0 || HANDED_IN_STATUS.has(status);
+    const questionSubmitted = !handedIn && (entry.questions || []).some((q) => {
+      if (!SUBMITTED_QUESTION.has(String(q?.status || '').toLowerCase())) return false;
+      if (!unlockedAt) return true;
+      const at = new Date(q?.submittedAt || q?.updatedAt || 0);
+      return at > unlockedAt;
+    });
+    if (!handedIn && !questionSubmitted) return null;
+
+    const mock = await isMock();
+    const submissions = handedIn ? Math.max(1, counter) : 1;
+    // A Final is over once its attempts are used (one with the limit off).
+    if (!mock && submissions < attemptsAllowedOf(await exercise())) return null;
+    const reason = status === 'terminated' ? 'ended' : 'submitted';
+    return { reason, handedIn, mock, message: doneMessage(reason, mock) };
+  } catch (err) {
+    console.error('[attempt.testDoneFor] error:', err);
+    return null;
+  }
+}
+exports.testDoneFor = testDoneFor;
