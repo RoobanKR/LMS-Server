@@ -72,6 +72,8 @@ function loadDeps() {
     getIO: () => {
       try { const s = require('./socket'); return s.getIO ? s.getIO() : null; } catch { return null; }
     },
+    // The Live Dashboard's Activity log (never throws).
+    recordActivity: (entry) => require('./assessmentActivityLog').record(entry),
   };
 }
 const getDeps = () => deps || (deps = loadDeps());
@@ -537,6 +539,13 @@ async function handInAttempt({
     { new: true },
   );
   if (!closed) return { action: 'skip', reason: 'closed_meanwhile', ...plan };
+
+  if (typeof d.recordActivity === 'function') {
+    Promise.resolve(d.recordActivity({
+      assessmentId: closed.assessmentId, studentId: closed.studentId, courseId: closed.courseId,
+      type: 'handed_in', at: new Date(now), detail: String(autoReason || ''),
+    })).catch(() => {});
+  }
 
   try {
     const io = d.getIO();

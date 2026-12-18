@@ -22,6 +22,7 @@ const {
 // Loaded on first use: the attempt controller reads the node models when it
 // loads, so it must come after the app has registered them.
 const testDoneFor = (args) => require('./attemptController').testDoneFor(args);
+const activityLog = require('../../../utils/assessmentActivityLog');
 const DONE_LIST_MAX = 20;
 const doneBody = (done) => ({
   success: false,
@@ -63,6 +64,13 @@ exports.claimExamDevice = async (req, res) => {
       const continuing = req.body?.continuing === true || req.body?.continuing === 'true';
       if (done && !continuing) {
         const holder = await examDeviceHolder({ studentId, exerciseId, deviceId, now });
+        if (holder) {
+          void activityLog.record({
+            assessmentId: exerciseId, studentId, courseId: contextOf(req.body).courseId,
+            type: 'blocked_other_system', at: now,
+            detail: holder.deviceLabel ? `Open on ${String(holder.deviceLabel)}` : '',
+          });
+        }
         return res.status(409).json(holder ? lockedBody(holder, now) : doneBody(done));
       }
     }
@@ -70,7 +78,18 @@ exports.claimExamDevice = async (req, res) => {
     const result = await claimExamDevice({
       studentId, exerciseId, deviceId, deviceLabel: req.body?.deviceLabel, now,
     });
-    if (!result.ok) return res.status(409).json(lockedBody(result.holder, now));
+    if (!result.ok) {
+      // Opening the test here was refused: the Activity log says so (not each
+      // renewal of an open page).
+      if (req.body?.first === true || req.body?.first === 'true') {
+        void activityLog.record({
+          assessmentId: exerciseId, studentId, courseId: contextOf(req.body).courseId,
+          type: 'blocked_other_system', at: now,
+          detail: result.holder && result.holder.deviceLabel ? `Open on ${String(result.holder.deviceLabel)}` : '',
+        });
+      }
+      return res.status(409).json(lockedBody(result.holder, now));
+    }
     return res.json({ success: true, enforced: true, serverNow: now });
   } catch (err) {
     console.error('[attempt.device-claim] error:', err);

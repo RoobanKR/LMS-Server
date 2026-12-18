@@ -126,6 +126,7 @@ async function resetStudentCourse({ M, user, course, index, commit = false, keep
     ["Test attempts (ExamSession)", "ExamSession", { studentId, $or: [{ assessmentId: { $in: ids } }, { courseId }] }],
     ["Per-question activity", "StudentQuestionActivity", { studentId, assessmentId: { $in: ids } }],
     ["Screen violations", "ScreenViolation", { studentId, assessmentId: { $in: ids } }],
+    ["Test activity log (Live Dashboard)", "AssessmentActivityLog", { studentId, assessmentId: { $in: ids } }],
     ["Proctor messages", "ProctorMessage", { studentId, assessmentId: { $in: ids } }],
     ["Security agreements", "AssessmentAcknowledgement", { studentId, assessmentId: { $in: ids } }],
     ["One-system locks", "ExamDeviceLock", { studentId, exerciseId: { $in: ids } }],
@@ -183,6 +184,7 @@ async function main() {
   const { collectExerciseIdStrings } = require("../utils/cascadeDeleteCourses");
   require("../models/Courses/moduleStructure/AssessmentAcknowledgementModel");
   require("../models/Courses/moduleStructure/ExamDeviceLockModel");
+  require("../models/Courses/moduleStructure/AssessmentActivityLogModel");
   const M = (name) => mongoose.model(name);
 
   if (!process.env.MONGOURI) {

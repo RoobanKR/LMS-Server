@@ -60,6 +60,7 @@ const Compiler = require("../models/CompilerModel");
 const ExamSession = require("../models/Courses/moduleStructure/ExamSessionModel");
 const ProctorMessage = require("../models/Courses/moduleStructure/ProctorMessageModel");
 const ScreenViolation = require("../models/Courses/moduleStructure/ScreenViolationModel");
+const AssessmentActivityLog = require("../models/Courses/moduleStructure/AssessmentActivityLogModel");
 const StudentQuestionActivity = require("../models/Courses/moduleStructure/StudentQuestionActivityModel");
 const StudentResponse = require("../models/Courses/moduleStructure/StudentResponseSchema");
 const QuestionDraft = require("../models/QuestionDraftModel");
@@ -233,6 +234,7 @@ function buildDeleteOperations(scope) {
   add("examSessions", ExamSession, { studentId: { $in: userIdStrings } }, userIds);
   add("proctorMessages", ProctorMessage, { studentId: { $in: userIdStrings } }, userIds);
   add("screenViolations", ScreenViolation, { studentId: { $in: userIdStrings } }, userIds);
+  add("testActivityLogs", AssessmentActivityLog, { studentId: { $in: userIdStrings } }, userIds);
   add("questionActivity", StudentQuestionActivity, { studentId: { $in: userIdStrings } }, userIds);
   add("studentResponses", StudentResponse, { student: { $in: userIds } }, userIds);
   add("questionDrafts", QuestionDraft, { userId: { $in: userIds } }, userIds);

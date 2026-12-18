@@ -61,6 +61,7 @@ const C = {
   questionActivities: "studentquestionactivities",
   screenViolations: "screenviolations",
   proctorMessages: "proctormessages",
+  testActivityLogs: "assessmentactivitylogs",
   questionDrafts: "questiondrafts",
   retestRequests: "retestrequests",
   programCalendars: "program-calendars",
@@ -299,6 +300,7 @@ async function buildCourseSteps(courseIds, institution) {
     push(C.questionActivities, byAssessment);
     push(C.screenViolations, byAssessment);
     push(C.proctorMessages, byAssessment);
+    push(C.testActivityLogs, byAssessment);
     push(C.questionDrafts, { exerciseId: { $in: ids.exerciseIds } });
   }
 

@@ -40,6 +40,8 @@ const StudentQuestionActivity = require('../../../models/Courses/moduleStructure
 const User = require('../../../models/UserModel');
 const QuestionDraft = require('../../../models/QuestionDraftModel');
 const socketIO = require('../../../utils/socket');
+// The Live Dashboard's Activity log (best effort, never fails a request).
+const activityLog = require('../../../utils/assessmentActivityLog');
 const { enforceYouDoStartTime } = require('../../../utils/youDoStartGate');
 const { enforceYouDoEndTime, enforceYouDoResumeTime, findRetestWindow } = require('../../../utils/youDoWindowGate');
 const examDeviceLock = require('../../../utils/examDeviceLock');
@@ -386,6 +388,9 @@ exports.startAttempt = async (req, res) => {
       await existing.save();
       if (wasGated) broadcastResumeStateChange(existing);
       broadcastTimer(existing);
+      void activityLog.record({
+        assessmentId: String(exerciseId), studentId: userId, courseId, type: 'attempt_resumed', at: now,
+      });
       return res.json({
         success: true,
         attempt: serialiseAttempt(existing),
@@ -431,6 +436,9 @@ exports.startAttempt = async (req, res) => {
       ...place,
     });
     broadcastTimer(created);
+    void activityLog.record({
+      assessmentId: String(exerciseId), studentId: userId, courseId, type: 'attempt_started', at: now,
+    });
 
     return res.json({
       success: true,
@@ -614,7 +622,7 @@ exports.heartbeatAttempt = async (req, res) => {
 exports.finaliseAttempt = async (req, res) => {
   try {
     const userId = String(req.user?._id || '');
-    const { exerciseId, terminationReason = 'submit' } = req.body || {};
+    const { exerciseId, terminationReason = 'submit', autoReason } = req.body || {};
     if (!userId) return res.status(401).json({ success: false, message: 'Unauthenticated' });
     if (!exerciseId) return res.status(400).json({ success: false, message: 'exerciseId is required' });
 
@@ -641,6 +649,14 @@ exports.finaliseAttempt = async (req, res) => {
     session.lastSubmittedAt = now;
     await session.save();
     broadcastTimer(session);
+    // `autoReason`: what ended it on its own (time up, a security limit).
+    void activityLog.record({
+      assessmentId: session.assessmentId, studentId: userId, courseId: session.courseId,
+      type: 'test_finished', at: now,
+      detail: session.terminationReason === 'submit'
+        ? ''
+        : (typeof autoReason === 'string' && autoReason.trim() ? autoReason.trim() : 'Submitted automatically'),
+    });
 
     // Tell the trainer pages (Live Dashboard, Manage Users) at once. Every
     // test page submits through here, but only some also send the socket

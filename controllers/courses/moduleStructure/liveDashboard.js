@@ -18,6 +18,7 @@ const { trialIdsOf } = require("../../../utils/trialUsers");
 const AssessmentAcknowledgement = require("../../../models/Courses/moduleStructure/AssessmentAcknowledgementModel");
 const { timerSnapshot, countedAcknowledgement } = require("../../../utils/liveDashboardTiming");
 const socketIO = require("../../../utils/socket");
+const activityLog = require("../../../utils/assessmentActivityLog");
 
 // A batch's `users[]` is NOT a student list. Enrolling staff there is
 // deliberate — a trainer serves several batches and attendance's role
@@ -710,6 +711,7 @@ exports.acknowledgeAssessment = async (req, res) => {
       if (!e || e.code !== 11000) throw e;
       doc = await AssessmentAcknowledgement.findOneAndUpdate(filter, { $set: update.$set }, { new: true }).lean();
     }
+    void activityLog.record({ assessmentId: id, studentId, courseId, type: "instructions_ack", at: now });
     const win = await exerciseWindow(id, nodeType, nodeId, category);
     const at = countedAcknowledgement(doc, win.startDate, win.endDate);
     if (at) {

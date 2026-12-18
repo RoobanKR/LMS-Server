@@ -20,6 +20,8 @@ function dashboardController() {
 const attemptClock = require("./attemptClock");
 const { timerSnapshot } = require("./liveDashboardTiming");
 const securityEnd = require("./attemptSecurityEnd");
+// The Activity log (best effort, never throws).
+const activityLog = require("./assessmentActivityLog");
 
 const room = (assessmentId) => `assessment_${assessmentId}_teachers`;
 
@@ -64,6 +66,7 @@ async function scheduleOfflineFlip(io, assessmentId, studentId) {
   );
 
   const key = `${assessmentId}:${studentId}`;
+  const wentAt = new Date();
   if (offlineTimers.has(key)) clearTimeout(offlineTimers.get(key));
   const timer = setTimeout(async () => {
     offlineTimers.delete(key);
@@ -71,6 +74,12 @@ async function scheduleOfflineFlip(io, assessmentId, studentId) {
     if (session && !session.isOnline && !session.submittedAt) {
       session.inProgress = false;
       await session.save();
+      if ((session.status || "active") === "active") {
+        void activityLog.record({
+          assessmentId, studentId, courseId: session.courseId, type: "connection_lost",
+          at: wentAt, detail: "No connection from the test for 30 s",
+        });
+      }
       // No resume gate any more (2026-12-06): closing and reopening the test
       // resumes it straight away, with the time it had left when it closed.
       io.to(room(assessmentId)).emit("dashboard:student_update", {
@@ -400,6 +409,11 @@ function registerLiveDashboardHandlers(io, socket) {
       const session = await getOrCreateSession(assessmentId, studentId, {
         isOnline: true, inProgress: true, lastActivityAt: new Date(), currentQuestionId: toQuestionId || null,
       });
+      if (toQuestionId && (session.status || "active") === "active" && !session.submittedAt) {
+        void activityLog.record({
+          assessmentId, studentId, courseId: session.courseId, type: "question_opened", questionId: String(toQuestionId),
+        });
+      }
 
       // Mark the question the student moved TO as in-progress (unless already submitted).
       if (toQuestionId) {
@@ -492,6 +506,10 @@ function registerLiveDashboardHandlers(io, socket) {
       ).lean();
       // No open attempt (already handed in, or never joined): nothing to flag.
       if (!session) return;
+      void activityLog.record({
+        assessmentId, studentId, courseId: session.courseId, type: "tab_switch", at: now,
+        count: session.tabSwitchCount || 1, limit: session.tabSwitchLimit ?? null,
+      });
       // The allowance is used up: noted once. The page ends the test itself;
       // if it is still under way a little later, the server ends it
       // (utils/attemptSecurityEnd.js). Not while the page runs in test mode.
@@ -538,6 +556,11 @@ function registerLiveDashboardHandlers(io, socket) {
       if (!session) return;
       const counts = session.securityViolations || {};
       const limit = Number(payload.limit);
+      void activityLog.record({
+        assessmentId, studentId, courseId: session.courseId, type: "violation", kind: type, at: now,
+        count: Number(counts[type]) || 1, limit: Number.isFinite(limit) && limit > 0 ? limit : null,
+        detail: payload.ended ? "The test was ended at the limit" : "",
+      });
       io.to(room(assessmentId)).emit("dashboard:student_security_violation", {
         studentId,
         type,
@@ -624,6 +647,9 @@ function registerLiveDashboardHandlers(io, socket) {
 
       const session = await ExamSession.findOne({ assessmentId, studentId });
       if (!session) return;
+      if (!session.isOnline && (session.status || "active") === "active" && !session.submittedAt) {
+        void activityLog.record({ assessmentId, studentId, courseId: session.courseId, type: "connection_back" });
+      }
       session.isOnline = true;
       if (!session.submittedAt) session.inProgress = true;
       session.lastActivityAt = new Date();
