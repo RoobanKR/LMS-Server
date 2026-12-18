@@ -10,6 +10,12 @@
 // Every write is best effort: logging never fails or slows the request it
 // rides on. Each entry is also sent at once to the trainers watching the
 // assessment ("dashboard:activity"), so an open log grows live.
+//
+// Each entry also keeps the system (browser) it came from and the IP address
+// it reached the server from, so a student who opened the test on two or
+// three systems shows each system's IP in the log (18 Dec 2026). The page's
+// own id for its browser (the lms_device_id cookie, the one-system lock's id)
+// is never stored as it is, only a short hash.
 
 let _model = null;
 function Log() {
@@ -21,6 +27,74 @@ function io() {
   try {
     if (!_socket) _socket = require("./socket");
     return _socket.getIO ? _socket.getIO() : null;
+  } catch {
+    return null;
+  }
+}
+
+// ── The system an entry came from ───────────────────────────────────────────
+const crypto = require("crypto");
+
+/** The stored id of a system: a short hash of the page's own id, or null. */
+function systemKey(rawId) {
+  const s = String(rawId ?? "").trim();
+  if (!s || s.length > 100) return null;
+  return crypto.createHash("sha256").update(s).digest("hex").slice(0, 16);
+}
+
+/** "Chrome on Windows" from a User-Agent (as the page's getDeviceLabel). */
+function labelFromUserAgent(ua) {
+  const s = String(ua || "");
+  if (!s) return "";
+  const browser =
+    /Edg\//.test(s) ? "Edge"
+    : /OPR\/|Opera/.test(s) ? "Opera"
+    : /Firefox\//.test(s) ? "Firefox"
+    : /Chrome\//.test(s) ? "Chrome"
+    : /Safari\//.test(s) ? "Safari"
+    : "Browser";
+  const os =
+    /Android/.test(s) ? "Android"
+    : /iPhone|iPad|iPod/.test(s) ? "iOS"
+    : /Windows/.test(s) ? "Windows"
+    : /Mac OS X|Macintosh/.test(s) ? "macOS"
+    : /CrOS/.test(s) ? "ChromeOS"
+    : /Linux/.test(s) ? "Linux"
+    : "";
+  return os ? `${browser} on ${os}` : browser;
+}
+
+/**
+ * The IP address a request (or socket) came from: the proxy's
+ * x-forwarded-for first hop, else the connection's own address (as the login
+ * log reads it). Systems on one network (a lab, one Wi-Fi) share it.
+ */
+function ipOf(headers, remoteAddress) {
+  const fwd = String((headers && (headers["x-forwarded-for"] || headers["x-real-ip"])) || "").split(",")[0].trim();
+  let ip = (fwd || String(remoteAddress || "").trim()).replace(/^::ffff:/i, "");
+  if (ip === "::1") ip = "127.0.0.1";
+  return ip.slice(0, 64);
+}
+
+/** What a request says about its system, to spread into record(). */
+function systemOf(req) {
+  return {
+    deviceId: (req && req.body && req.body.deviceId) || undefined,
+    userAgent: req && req.headers ? req.headers["user-agent"] : undefined,
+    ip: req ? ipOf(req.headers, (req.socket && req.socket.remoteAddress) || req.ip) : undefined,
+  };
+}
+
+// The system holding the student's test (the one-system lock), for an entry
+// whose request didn't say which system sent it (an answer submit, a page
+// opened before this shipped). { systemId, systemLabel } or null.
+async function lockedSystem(studentId, assessmentId) {
+  try {
+    const Lock = require("../models/Courses/moduleStructure/ExamDeviceLockModel");
+    const lock = await Lock.findOne({ studentId: String(studentId), exerciseId: String(assessmentId) })
+      .select("deviceId deviceLabel").lean();
+    const id = lock && systemKey(lock.deviceId);
+    return id ? { systemId: id, systemLabel: String(lock.deviceLabel || "").slice(0, 80) } : null;
   } catch {
     return null;
   }
@@ -81,6 +155,9 @@ function serialise(doc) {
     limit: doc.limit ?? null,
     seconds: doc.seconds ?? null,
     source: doc.source,
+    systemId: doc.systemId || null,
+    systemLabel: doc.systemLabel || "",
+    ip: doc.ip || "",
     at: doc.at,
   };
 }
@@ -106,6 +183,10 @@ function clean(e, { assessmentId, studentId, courseId, source, at }) {
     limit: num(e.limit),
     seconds: num(e.seconds),
     source,
+    // Worked out by record() / recordClientBatch(), never taken as sent.
+    systemId: e.systemId || null,
+    systemLabel: e.systemId ? String(e.systemLabel || "").slice(0, 80) : "",
+    ip: String(e.ip || "").slice(0, 64),
     at,
     ...(source === "client" && e.id ? { clientEventId: String(e.id).slice(0, 80) } : {}),
   };
@@ -124,12 +205,23 @@ function broadcast(docs) {
 /**
  * Record what the server saw. Never throws; resolves to the entry or null.
  * `entry`: { assessmentId, studentId, courseId?, type, kind?, questionId?,
- *            detail?, count?, limit?, seconds?, at? }
+ *            detail?, count?, limit?, seconds?, at?,
+ *            deviceId?, deviceLabel?, userAgent?, ip? }
+ * The system: `deviceId` (the page's own id; `...systemOf(req)`), else the
+ * one holding the test's one-system lock. `deviceId: null` — the server's
+ * own doing (a hand-in), from no system.
  */
 async function record(entry) {
   try {
     const at = entry && entry.at ? new Date(entry.at) : new Date();
-    const doc = clean(entry, {
+    let sys = { systemId: null, systemLabel: "" };
+    if (entry && entry.deviceId !== null) {
+      const key = systemKey(entry.deviceId);
+      sys = key
+        ? { systemId: key, systemLabel: entry.deviceLabel || labelFromUserAgent(entry.userAgent) }
+        : (entry.studentId && entry.assessmentId && (await lockedSystem(entry.studentId, entry.assessmentId))) || sys;
+    }
+    const doc = clean(entry && { ...entry, ...sys }, {
       assessmentId: entry && entry.assessmentId,
       studentId: entry && entry.studentId,
       courseId: entry && entry.courseId,
@@ -150,9 +242,12 @@ async function record(entry) {
  * Store what a test page sent: up to 50 entries of the client types, each
  * with its own id and time. `sentAt` is the page's clock when it sent them:
  * the difference to ours corrects every time (an entry queued while offline
- * keeps when it happened). Resolves to the count stored.
+ * keeps when it happened). Each entry's `deviceId` names its system (the
+ * label comes from the request's User-Agent, the IP from the request).
+ * Resolves to the count stored.
  */
-async function recordClientBatch({ assessmentId, studentId, courseId, events, sentAt }) {
+async function recordClientBatch({ assessmentId, studentId, courseId, events, sentAt, userAgent, ip }) {
+  const label = labelFromUserAgent(userAgent);
   const now = Date.now();
   const sent = Number(new Date(sentAt).getTime());
   const skew = Number.isFinite(sent) ? now - sent : 0;
@@ -161,7 +256,10 @@ async function recordClientBatch({ assessmentId, studentId, courseId, events, se
     const t = Number(new Date(e && e.at).getTime());
     let at = Number.isFinite(t) ? t + skew : now;
     at = Math.min(now, Math.max(now - MAX_BACKDATE_MS, at));
-    const doc = clean(e, { assessmentId, studentId, courseId, source: "client", at: new Date(at) });
+    const key = systemKey(e && e.deviceId);
+    const doc = clean(e && { ...e, systemId: key, systemLabel: key ? label : "", ip: ip || "" }, {
+      assessmentId, studentId, courseId, source: "client", at: new Date(at),
+    });
     if (doc) docs.push(doc);
   }
   if (!docs.length) return 0;
@@ -184,10 +282,11 @@ async function recordClientBatch({ assessmentId, studentId, courseId, events, se
  * A page of the log, newest first. `before`: an entry's id the page ends
  * after (the last one shown). Resolves to { events, hasMore }.
  */
-async function readLog({ assessmentId, studentId, categories, kinds, types, before, limit = 100 }) {
+async function readLog({ assessmentId, studentId, systemId, categories, kinds, types, before, limit = 100 }) {
   const lim = Math.min(Math.max(Number(limit) || 100, 1), 300);
   const q = { assessmentId: String(assessmentId) };
   if (studentId) q.studentId = String(studentId);
+  if (systemId) q.systemId = String(systemId);
   const or = [];
   if (categories && categories.length) or.push({ category: { $in: categories } });
   if (kinds && kinds.length) or.push({ kind: { $in: kinds } });
@@ -204,4 +303,34 @@ async function readLog({ assessmentId, studentId, categories, kinds, types, befo
   return { events: rows.slice(0, lim).map(serialise), hasMore: rows.length > lim };
 }
 
-module.exports = { EVENTS, SECURITY_KINDS, record, recordClientBatch, readLog, serialise };
+/**
+ * The systems each student used in the assessment, in the order they first
+ * appeared: { [studentId]: [{ id, label, ip, firstAt }] } — `ip`: the latest
+ * the system came from. The log shows them only for a student with more
+ * than one.
+ */
+async function readSystems({ assessmentId, studentId }) {
+  const match = { assessmentId: String(assessmentId), systemId: { $type: "string" } };
+  if (studentId) match.studentId = String(studentId);
+  const rows = await Log().aggregate([
+    { $match: match },
+    { $sort: { at: 1, _id: 1 } },
+    {
+      $group: {
+        _id: { s: "$studentId", d: "$systemId" },
+        firstAt: { $min: "$at" }, label: { $max: "$systemLabel" }, ip: { $last: "$ip" },
+      },
+    },
+    { $sort: { firstAt: 1, "_id.d": 1 } },
+  ]);
+  const out = {};
+  for (const r of rows) {
+    (out[r._id.s] = out[r._id.s] || []).push({ id: r._id.d, label: r.label || "", ip: r.ip || "", firstAt: r.firstAt });
+  }
+  return out;
+}
+
+module.exports = {
+  EVENTS, SECURITY_KINDS, record, recordClientBatch, readLog, readSystems, serialise,
+  systemKey, systemOf, labelFromUserAgent, ipOf,
+};

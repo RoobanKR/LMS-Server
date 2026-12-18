@@ -69,6 +69,8 @@ exports.claimExamDevice = async (req, res) => {
             assessmentId: exerciseId, studentId, courseId: contextOf(req.body).courseId,
             type: 'blocked_other_system', at: now,
             detail: holder.deviceLabel ? `Open on ${String(holder.deviceLabel)}` : '',
+            // The system that was refused (not the one holding the test).
+            ...activityLog.systemOf(req), deviceLabel: req.body?.deviceLabel || undefined,
           });
         }
         return res.status(409).json(holder ? lockedBody(holder, now) : doneBody(done));
@@ -86,6 +88,7 @@ exports.claimExamDevice = async (req, res) => {
           assessmentId: exerciseId, studentId, courseId: contextOf(req.body).courseId,
           type: 'blocked_other_system', at: now,
           detail: result.holder && result.holder.deviceLabel ? `Open on ${String(result.holder.deviceLabel)}` : '',
+          ...activityLog.systemOf(req), deviceLabel: req.body?.deviceLabel || undefined,
         });
       }
       return res.status(409).json(lockedBody(result.holder, now));

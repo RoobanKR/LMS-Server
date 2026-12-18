@@ -49,16 +49,36 @@ function fmtActivity(d) {
 // Stash the (assessmentId, studentId) this socket represents, so the native
 // `disconnect` handler can run the same offline-cleanup as the cooperative
 // `student:disconnected` event when the tab is killed without a clean emit.
-function rememberStudent(socket, assessmentId, studentId) {
+function rememberStudent(socket, assessmentId, studentId, deviceId) {
   if (!socket || !assessmentId || !studentId) return;
   socket.data = socket.data || {};
   socket.data.studentContext = { assessmentId, studentId };
+  rememberSystem(socket, deviceId);
+}
+
+// The page's own system id, sent with its events: the Activity log tells a
+// student's systems apart by it (System 1, 2…).
+function rememberSystem(socket, deviceId) {
+  if (!socket || typeof deviceId !== "string" || !deviceId) return;
+  socket.data = socket.data || {};
+  socket.data.deviceId = deviceId;
+}
+
+// What this socket says about its system (and its IP address), to spread
+// into activityLog.record().
+function socketSystem(socket) {
+  const hs = socket && socket.handshake;
+  return {
+    deviceId: (socket && socket.data && socket.data.deviceId) || undefined,
+    userAgent: hs && hs.headers ? hs.headers["user-agent"] : undefined,
+    ip: hs ? activityLog.ipOf(hs.headers, hs.address) : undefined,
+  };
 }
 
 // Mark the student offline and schedule the 30s grace before flipping
 // inProgress → false. Shared by `student:disconnected` and the native
 // `disconnect` handler so both paths self-heal identically.
-async function scheduleOfflineFlip(io, assessmentId, studentId) {
+async function scheduleOfflineFlip(io, assessmentId, studentId, system = {}) {
   if (!assessmentId || !studentId) return;
   await ExamSession.updateOne(
     { assessmentId, studentId },
@@ -77,7 +97,7 @@ async function scheduleOfflineFlip(io, assessmentId, studentId) {
       if ((session.status || "active") === "active") {
         void activityLog.record({
           assessmentId, studentId, courseId: session.courseId, type: "connection_lost",
-          at: wentAt, detail: "No connection from the test for 30 s",
+          at: wentAt, detail: "No connection from the test for 30 s", ...system,
         });
       }
       // No resume gate any more (2026-12-06): closing and reopening the test
@@ -314,10 +334,10 @@ function registerLiveDashboardHandlers(io, socket) {
   });
 
   // ── Student joined ───────────────────────────────────────────────────────────
-  socket.on("student:joined", async ({ assessmentId, studentId, totalQuestions }) => {
+  socket.on("student:joined", async ({ assessmentId, studentId, totalQuestions, deviceId }) => {
     try {
       if (!assessmentId || !studentId) return;
-      rememberStudent(socket, assessmentId, studentId);
+      rememberStudent(socket, assessmentId, studentId, deviceId);
       // totalQuestions may arrive from a single section (smaller) or the whole
       // assessment (larger) — keep the largest so % is computed against the full set.
       const existing = await ExamSession.findOne({ assessmentId, studentId }).lean();
@@ -402,16 +422,17 @@ function registerLiveDashboardHandlers(io, socket) {
   });
 
   // ── Question changed (navigation) ────────────────────────────────────────────
-  socket.on("student:question_changed", async ({ assessmentId, studentId, toQuestionId }) => {
+  socket.on("student:question_changed", async ({ assessmentId, studentId, toQuestionId, deviceId }) => {
     try {
       if (!assessmentId || !studentId) return;
-      rememberStudent(socket, assessmentId, studentId);
+      rememberStudent(socket, assessmentId, studentId, deviceId);
       const session = await getOrCreateSession(assessmentId, studentId, {
         isOnline: true, inProgress: true, lastActivityAt: new Date(), currentQuestionId: toQuestionId || null,
       });
       if (toQuestionId && (session.status || "active") === "active" && !session.submittedAt) {
         void activityLog.record({
           assessmentId, studentId, courseId: session.courseId, type: "question_opened", questionId: String(toQuestionId),
+          ...socketSystem(socket),
         });
       }
 
@@ -489,7 +510,7 @@ function registerLiveDashboardHandlers(io, socket) {
       const assessmentId = String(payload.assessmentId || "");
       const studentId = String(socket.userId || payload.studentId || "");
       if (!assessmentId || !studentId) return;
-      rememberStudent(socket, assessmentId, studentId);
+      rememberStudent(socket, assessmentId, studentId, payload.deviceId);
       const now = new Date();
       const limit = Number(payload.max);
       const session = await ExamSession.findOneAndUpdate(
@@ -509,6 +530,7 @@ function registerLiveDashboardHandlers(io, socket) {
       void activityLog.record({
         assessmentId, studentId, courseId: session.courseId, type: "tab_switch", at: now,
         count: session.tabSwitchCount || 1, limit: session.tabSwitchLimit ?? null,
+        ...socketSystem(socket),
       });
       // The allowance is used up: noted once. The page ends the test itself;
       // if it is still under way a little later, the server ends it
@@ -542,7 +564,7 @@ function registerLiveDashboardHandlers(io, socket) {
       const studentId = String(socket.userId || payload.studentId || "");
       const type = String(payload.type || "");
       if (!assessmentId || !studentId || !SECURITY_VIOLATION_TYPES.has(type)) return;
-      rememberStudent(socket, assessmentId, studentId);
+      rememberStudent(socket, assessmentId, studentId, payload.deviceId);
       const now = new Date();
       const session = await ExamSession.findOneAndUpdate(
         { assessmentId, studentId, submittedAt: null },
@@ -560,6 +582,7 @@ function registerLiveDashboardHandlers(io, socket) {
         assessmentId, studentId, courseId: session.courseId, type: "violation", kind: type, at: now,
         count: Number(counts[type]) || 1, limit: Number.isFinite(limit) && limit > 0 ? limit : null,
         detail: payload.ended ? "The test was ended at the limit" : "",
+        ...socketSystem(socket),
       });
       io.to(room(assessmentId)).emit("dashboard:student_security_violation", {
         studentId,
@@ -606,9 +629,10 @@ function registerLiveDashboardHandlers(io, socket) {
   });
 
   // ── Disconnected (cooperative emit) → 30s grace, then mark not-in-progress ──
-  socket.on("student:disconnected", async ({ assessmentId, studentId }) => {
+  socket.on("student:disconnected", async ({ assessmentId, studentId, deviceId }) => {
     try {
-      await scheduleOfflineFlip(io, assessmentId, studentId);
+      rememberSystem(socket, deviceId);
+      await scheduleOfflineFlip(io, assessmentId, studentId, socketSystem(socket));
     } catch (e) {
       console.error("student:disconnected error:", e.message);
     }
@@ -631,24 +655,26 @@ function registerLiveDashboardHandlers(io, socket) {
       }
       const ctx = socket.data && socket.data.studentContext;
       if (!ctx) return;
-      await scheduleOfflineFlip(io, ctx.assessmentId, ctx.studentId);
+      await scheduleOfflineFlip(io, ctx.assessmentId, ctx.studentId, socketSystem(socket));
     } catch (e) {
       console.error("socket disconnect cleanup error:", e.message);
     }
   });
 
   // ── Reconnected → cancel offline timer, back online ─────────────────────────
-  socket.on("student:reconnected", async ({ assessmentId, studentId }) => {
+  socket.on("student:reconnected", async ({ assessmentId, studentId, deviceId }) => {
     try {
       if (!assessmentId || !studentId) return;
-      rememberStudent(socket, assessmentId, studentId);
+      rememberStudent(socket, assessmentId, studentId, deviceId);
       const key = `${assessmentId}:${studentId}`;
       if (offlineTimers.has(key)) { clearTimeout(offlineTimers.get(key)); offlineTimers.delete(key); }
 
       const session = await ExamSession.findOne({ assessmentId, studentId });
       if (!session) return;
       if (!session.isOnline && (session.status || "active") === "active" && !session.submittedAt) {
-        void activityLog.record({ assessmentId, studentId, courseId: session.courseId, type: "connection_back" });
+        void activityLog.record({
+          assessmentId, studentId, courseId: session.courseId, type: "connection_back", ...socketSystem(socket),
+        });
       }
       session.isOnline = true;
       if (!session.submittedAt) session.inProgress = true;

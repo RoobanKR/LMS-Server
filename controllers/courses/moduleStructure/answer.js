@@ -18,6 +18,9 @@ function logQuestionSubmitted(req, { exerciseId, questionId, category, courseId,
     questionId: questionId ? String(questionId) : null,
     detail: [title, auto ? `auto-submitted${autoSubmitReason ? `: ${String(autoSubmitReason).slice(0, 160)}` : ''}` : '']
       .filter(Boolean).join(' · '),
+    // The submit carries no system id: the log uses the system holding the
+    // test (the one-system lock).
+    ...activityLog.systemOf(req),
   });
 }
 // Server-authoritative timer for assessment attempts. Loaded lazily inside

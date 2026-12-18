@@ -32,6 +32,15 @@ const assessmentActivityLogSchema = new mongoose.Schema(
 
     // "client" (the test page told us) or "server" (the server saw it).
     source: { type: String, enum: ["client", "server"], default: "server" },
+    // The system (browser) it came from: a short hash of the page's own id
+    // (the lms_device_id cookie the one-system lock uses) and "Chrome on
+    // Windows". The log numbers a student's systems System 1, 2… when they
+    // used more than one. null: the server's own doing (a hand-in).
+    systemId:    { type: String, default: null },
+    systemLabel: { type: String, default: "" },
+    // The IP address it reached the server from (systems on one network
+    // share it). "": none (the server's own doing).
+    ip: { type: String, default: "" },
     // When it happened, by the server's clock (a client time is corrected
     // for the page's clock offset).
     at: { type: Date, required: true },

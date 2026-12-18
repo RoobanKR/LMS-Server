@@ -390,6 +390,7 @@ exports.startAttempt = async (req, res) => {
       broadcastTimer(existing);
       void activityLog.record({
         assessmentId: String(exerciseId), studentId: userId, courseId, type: 'attempt_resumed', at: now,
+        ...activityLog.systemOf(req),
       });
       return res.json({
         success: true,
@@ -438,6 +439,7 @@ exports.startAttempt = async (req, res) => {
     broadcastTimer(created);
     void activityLog.record({
       assessmentId: String(exerciseId), studentId: userId, courseId, type: 'attempt_started', at: now,
+      ...activityLog.systemOf(req),
     });
 
     return res.json({
@@ -656,6 +658,7 @@ exports.finaliseAttempt = async (req, res) => {
       detail: session.terminationReason === 'submit'
         ? ''
         : (typeof autoReason === 'string' && autoReason.trim() ? autoReason.trim() : 'Submitted automatically'),
+      ...activityLog.systemOf(req),
     });
 
     // Tell the trainer pages (Live Dashboard, Manage Users) at once. Every

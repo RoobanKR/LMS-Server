@@ -544,6 +544,7 @@ async function handInAttempt({
     Promise.resolve(d.recordActivity({
       assessmentId: closed.assessmentId, studentId: closed.studentId, courseId: closed.courseId,
       type: 'handed_in', at: new Date(now), detail: String(autoReason || ''),
+      deviceId: null, // the server's own doing: from no system
     })).catch(() => {});
   }
 

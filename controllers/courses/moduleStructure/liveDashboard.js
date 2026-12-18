@@ -711,7 +711,9 @@ exports.acknowledgeAssessment = async (req, res) => {
       if (!e || e.code !== 11000) throw e;
       doc = await AssessmentAcknowledgement.findOneAndUpdate(filter, { $set: update.$set }, { new: true }).lean();
     }
-    void activityLog.record({ assessmentId: id, studentId, courseId, type: "instructions_ack", at: now });
+    void activityLog.record({
+      assessmentId: id, studentId, courseId, type: "instructions_ack", at: now, ...activityLog.systemOf(req),
+    });
     const win = await exerciseWindow(id, nodeType, nodeId, category);
     const at = countedAcknowledgement(doc, win.startDate, win.endDate);
     if (at) {
