@@ -4,8 +4,9 @@ const { roleNamesOf } = require("../../utils/pocScope");
 
 // Slide exercises (see models/Courses/SlideExerciseModel.js). Trainers attach
 // N programming questions to a slide of a PPT / page of a PDF or Word document
-// / moment of a video; students open them in a code-editor pop-up there, run them against the test cases
-// and submit as often as they like — every submit is stored as an attempt.
+// / moment of a video; students open them in a small pop-up there, write code
+// and press Run. Nothing is judged or handed in: what is kept is that the
+// student ran the question ("attended"), for the trainer's count and the reports.
 
 const msg = (value, key = "error") => ({ message: [{ key, value }] });
 
@@ -57,12 +58,8 @@ const isHidden = (tc) => !!(tc?.isHidden ?? tc?.hidden ?? tc?.is_hidden ?? (tc?.
 
 // A question as a student may see it: hidden test cases keep their place but
 // not their data, and the trainer's solution is left out.
-const isDatabaseQ = (q) => /database|sql|mongo/i.test(str(q?.questionType)) || !!q?.setupScript;
 const forStudent = (q) => {
   const out = { ...q };
-  // A database question is checked in the browser against its answer query
-  // (the same check as the trainer's Mock Preview), so it keeps it.
-  if (isDatabaseQ(q)) return out;
   const { key, list } = testCasesOf(q);
   out[key] = list.map((tc, i) => (isHidden(tc) ? { _id: tc?._id, id: tc?.id, isHidden: true, hidden: true, index: i } : tc));
   for (const k of ["solution", "solutions", "solutionCode", "referenceSolution", "answer", "answers", "correctCode"]) delete out[k];
@@ -74,6 +71,26 @@ const withIds = (questions) =>
   (Array.isArray(questions) ? questions : [])
     .filter((q) => q && typeof q === "object")
     .map((q) => ({ ...q, _id: str(q._id || q.id) || newId() }));
+
+// Sets `attended: { students, byQuestion: { <question id>: students } }` on each
+// exercise — different students, over the questions it has now.
+const addAttended = async (exercises) => {
+  const rows = await SlideExerciseAttempt.aggregate([
+    { $match: { exerciseId: { $in: exercises.map((e) => e._id) } } },
+    { $group: { _id: { exerciseId: "$exerciseId", questionId: "$questionId", userId: "$userId" } } },
+  ]);
+  for (const e of exercises) {
+    const all = new Set();
+    const byQuestion = {};
+    for (const q of e.questions) byQuestion[str(q?._id)] = 0;
+    for (const { _id: r } of rows) {
+      if (String(r.exerciseId) !== String(e._id) || !(r.questionId in byQuestion)) continue;
+      byQuestion[r.questionId] += 1;
+      all.add(String(r.userId));
+    }
+    e.attended = { students: all.size, byQuestion };
+  }
+};
 
 // GET /slide-exercises/:entityType/:entityId?fileId=&tabType=&subcategory=&folderPath=
 exports.listSlideExercises = async (req, res) => {
@@ -97,10 +114,10 @@ exports.listSlideExercises = async (req, res) => {
       questions: student ? (d.questions || []).map(forStudent) : d.questions || [],
     }));
 
-    // The student's own attempts, so the pop-up can show "Solved" / tries.
+    // The student's own work, so the pop-up can tick what they have attended.
     if (student && exercises.length) {
       const mine = await SlideExerciseAttempt.find({ userId: req.user._id, exerciseId: { $in: exercises.map((e) => e._id) } })
-        .select("exerciseId questionId attemptNo status passed total language code submittedAt")
+        .select("exerciseId questionId attemptNo status passed total submittedAt")
         .sort({ submittedAt: -1 })
         .lean();
       const byEx = new Map();
@@ -115,6 +132,8 @@ exports.listSlideExercises = async (req, res) => {
       }
       for (const e of exercises) e.myAttempts = byEx.get(String(e._id)) || {};
     }
+    // The trainer: how many students have attended each exercise and question.
+    if (!student && exercises.length) await addAttended(exercises);
     return res.json({ data: { exercises } });
   } catch (err) {
     console.error("listSlideExercises:", err);
@@ -228,7 +247,8 @@ const statusOf = (passed, total) => (total > 0 && passed === total ? "passed" : 
 // POST /slide-exercises/item/:id/judge
 //   { questionId, language, files:[{path,content,isEntryPoint}], version?, queue_token?, submit? }
 // Runs the code against the question's test cases. submit=true stores the
-// attempt (every submit is kept — retakes add attempts).
+// attempt. The pop-up no longer tests or submits: this stays for pages opened
+// before it became Run only.
 exports.judgeSlideQuestion = async (req, res) => {
   const userId = str(req.user?._id);
   if (inflight.has(userId)) return res.status(429).json({ error: "A previous run is still in progress." });
@@ -294,16 +314,48 @@ exports.judgeSlideQuestion = async (req, res) => {
   }
 };
 
+// The start of today in India, where the courses run.
+const IST_MS = 5.5 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const startOfToday = () => new Date(Math.floor((Date.now() + IST_MS) / DAY_MS) * DAY_MS - IST_MS);
+
+// The student pressed Run: they attended this question today. Later runs of
+// the day only count up `runs`; the code never reaches the server. A day's own
+// record keeps the Daily Report on the day the work was done.
+const recordRun = async (user, exercise, questionId, language) => {
+  if (!(await isStudent(user))) return null; // a trainer trying the student view is not attendance
+  const key = { exerciseId: exercise._id, userId: user._id, questionId };
+  const again = await SlideExerciseAttempt.findOneAndUpdate(
+    { ...key, status: "ran", submittedAt: { $gte: startOfToday() } },
+    { $inc: { runs: 1 } },
+    { new: true },
+  ).lean();
+  return again || SlideExerciseAttempt.create({
+    ...key,
+    courseId: exercise.courseId,
+    fileId: exercise.fileId,
+    position: exercise.position,
+    attemptNo: await nextAttemptNo(exercise._id, user._id, questionId),
+    language,
+    status: "ran",
+    runs: 1,
+  });
+};
+
 // POST /slide-exercises/item/:id/attempt
+//   { questionId, language, status: "ran" }  — the student pressed Run (above)
 //   { questionId, language, code | files, passed?, total?, status? }
-// For questions the browser checks itself (SQL against the answer query,
-// web pages): store the submit as an attempt.
+//     — a submit from a page opened before the pop-up became Run only
 exports.recordAttempt = async (req, res) => {
   try {
     const b = req.body || {};
     const found = await findQuestion(req.params.id, b.questionId);
     if (found.error) return res.status(found.error[0]).json(msg(found.error[1]));
     const { exercise } = found;
+    if (b.status === "ran") {
+      const ran = await recordRun(req.user, exercise, str(b.questionId), str(b.language));
+      return res.json({ data: { attempt: ran && { _id: ran._id, attemptNo: ran.attemptNo, status: "ran", runs: ran.runs } } });
+    }
     const code = typeof b.code === "string"
       ? b.code
       : Array.isArray(b.files)

@@ -2,9 +2,9 @@ const mongoose = require("mongoose");
 
 // A slide exercise: programming questions a trainer attaches to one slide of a
 // PPT, one page of a PDF / Word document, or one moment of a video in Course
-// Resources. Students meet it in a code
-// editor pop-up when they reach that slide; it is practice, not graded, and
-// every attempt is kept (SlideExerciseAttempt).
+// Resources. Students meet it in a small pop-up over that slide where they
+// write code and press Run; it is practice, not graded. Only who ran which
+// question is kept (SlideExerciseAttempt), never the code.
 //
 // The file is found the way the file MCQs find theirs: the course node
 // (entityType / entityId), the tab (I_Do …), the subcategory and folder path,
@@ -42,8 +42,10 @@ const SlideExerciseSchema = new mongoose.Schema(
 SlideExerciseSchema.index({ entityId: 1, fileId: 1, position: 1 }, { unique: true });
 SlideExerciseSchema.index({ fileId: 1 });
 
-// One student's try at one question of a slide exercise. Retakes add a new
-// attempt (attemptNo counts up per student + question); nothing is replaced.
+// One student's work on one question of a slide exercise. Since the pop-up has
+// only Run, that is status "ran": one record per student, question and day, with
+// how often they ran it and no code. Submits made before that (with their code
+// and test results, attemptNo counting up per student + question) stay as they are.
 const SlideExerciseAttemptSchema = new mongoose.Schema(
   {
     exerciseId: { type: mongoose.Schema.Types.ObjectId, ref: "SlideExercise", required: true },
@@ -59,8 +61,11 @@ const SlideExerciseAttemptSchema = new mongoose.Schema(
     // (hidden cases keep only pass / fail)
     passed: { type: Number, default: 0 },
     total: { type: Number, default: 0 },
-    status: { type: String, enum: ["passed", "partial", "failed", "error", "submitted"], default: "failed" },
+    status: { type: String, enum: ["passed", "partial", "failed", "error", "submitted", "ran"], default: "failed" },
     results: { type: [mongoose.Schema.Types.Mixed], default: [] },
+    // Status "ran": how often they pressed Run that day
+    runs: { type: Number, default: 0 },
+    // Status "ran": the first Run of that day
     submittedAt: { type: Date, default: Date.now },
   },
   { timestamps: true, minimize: false }
