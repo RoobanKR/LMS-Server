@@ -356,8 +356,9 @@ exports.startAttempt = async (req, res) => {
       // as a security termination, and is never reopened.
       if (securityEnd.tabLimitDue(existing, now.getTime())) {
         await existing.save();
+        // retryFor 0: ended now, even when the judge of the code fails.
         const closed = await securityEnd.endTabLimitAttempt({
-          assessmentId: existing.assessmentId, studentId: existing.studentId, now: now.getTime(),
+          assessmentId: existing.assessmentId, studentId: existing.studentId, now: now.getTime(), retryFor: 0,
         });
         const ended = closed || await ExamSession.findById(existing._id);
         return res.json({
