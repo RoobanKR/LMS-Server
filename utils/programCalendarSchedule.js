@@ -205,13 +205,20 @@ function blockStarts(rows, pvs, acts) {
 // waitMins, which may be more than the block itself (a 1 h assessment postponed 12 h =
 // two days of sessions): generateCalendar holds it back where it would have run, runs
 // the next items that long first, then runs it, never on the working day it was due.
+// Hours needed for other work (a purpose is given, e.g. Orientation) hold nothing back:
+// an "other" item of that many hours goes in front of the block's first item, so the
+// block starts that much later and the order stays as it is.
 function applyPostponements(items, postponements) {
   const total = {};
+  const other = {};
   (postponements || []).forEach((p) => {
     const mins = Math.round((Number(p && p.hours) || 0) * 60);
-    if (p && p.blockKey && mins > 0) total[p.blockKey] = (total[p.blockKey] || 0) + mins;
+    if (!p || !p.blockKey || !(mins > 0)) return;
+    const purpose = String(p.purpose || "").trim();
+    if (purpose) (other[p.blockKey] = other[p.blockKey] || []).push({ module: "", subModule: "", topic: "", subTopic: "", activity: purpose, type: "other", hours: mins / 60 });
+    else total[p.blockKey] = (total[p.blockKey] || 0) + mins;
   });
-  if (!Object.keys(total).length) return items;
+  if (!Object.keys(total).length && !Object.keys(other).length) return items;
   const left = { ...total };
   const deferMins = new Array(items.length).fill(0);
   for (let i = items.length - 1; i >= 0; i--) {
@@ -223,6 +230,7 @@ function applyPostponements(items, postponements) {
   }
   const out = [];
   items.forEach((it, i) => {
+    if (it.blockKey && other[it.blockKey]) { out.push(...other[it.blockKey]); delete other[it.blockKey]; }
     const d = deferMins[i];
     if (!d) { out.push(it); return; }
     const mins = Math.round(it.hours * 60);
@@ -316,10 +324,13 @@ function generateCalendar(daySlots, contentItems, config, holidays) {
   // them run meanwhile; a waiting item runs, ahead of whatever is next, once those have
   // run its postponed hours (waitMins) and a later working day than the one it fell due
   // on has begun. With nothing left to run, it goes on the next working day. A block's
-  // postponed items wait together, in their order.
+  // postponed items wait together, in their order. Hours blocked for other work pass for
+  // a waiting item too, but run in one piece: an item due meanwhile goes right after.
   let carry = [];
   let workDay = 0;
   const release = () => {
+    const now = queue[qi];
+    if (now && now.type === "other" && now.remMins < Math.round(now.hours * 60)) return;
     const ready = carry.filter((c) => c.day < workDay && (c.waitMins <= 0 || qi >= queue.length));
     if (!ready.length) return;
     queue.splice(qi, 0, ...ready.flatMap((c) => c.items.map((it) => ({ ...it, deferred: false }))));
@@ -360,7 +371,7 @@ function generateCalendar(daySlots, contentItems, config, holidays) {
         }
         const avail = slotEnd - clock;
         // Stop where a waiting item falls due, so it runs right there.
-        const due = carry.reduce((m, c) => (c.day < workDay && c.waitMins > 0 ? Math.min(m, c.waitMins) : m), Infinity);
+        const due = item.type === "other" ? Infinity : carry.reduce((m, c) => (c.day < workDay && c.waitMins > 0 ? Math.min(m, c.waitMins) : m), Infinity);
         const use = Math.min(item.remMins, avail, due);
         if (use <= 0) { qi++; continue; }
         rows.push({

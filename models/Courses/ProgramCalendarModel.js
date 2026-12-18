@@ -54,6 +54,8 @@ const DeviationSchema = new mongoose.Schema(
 // The block's last `hours` run first on the next working day and the rows after
 // it take their time; the block keeps its place in the table, only its dates move.
 // Not a deviation: the day still runs. Applies to every batch, like the plan.
+// With a `purpose` the hours are needed for other work instead: they are blocked for it
+// where the block would have started, and the block and all after it follow in order.
 const PostponementSchema = new mongoose.Schema(
   {
     postponementId: { type: String }, // client-side uid
@@ -62,6 +64,8 @@ const PostponementSchema = new mongoose.Schema(
     blockKey: { type: String, default: "" },
     hours: { type: Number, default: 0 },
     mode: { type: String, enum: ["full", "half", "custom"], default: "custom" },
+    // e.g. "Orientation"; "" (also every entry saved before it existed) = none.
+    purpose: { type: String, default: "" },
   },
   { _id: false }
 );

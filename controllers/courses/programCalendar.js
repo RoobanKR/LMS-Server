@@ -59,6 +59,8 @@ const normalizePostponements = (postponements = []) =>
       blockKey: String(p.blockKey || ""),
       hours: Math.round((Number(p.hours) || 0) * 100) / 100,
       mode: ["full", "half", "custom"].includes(p.mode) ? p.mode : "custom",
+      // What the hours are needed for (e.g. "Orientation"); "" = the next rows take them.
+      purpose: String(p.purpose || "").trim().replace(/\s+/g, " ").slice(0, 80),
     }))
     .filter((p) => /^[ta]:/.test(p.blockKey) && p.hours > 0);
 
