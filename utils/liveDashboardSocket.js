@@ -34,6 +34,12 @@ const SECURITY_VIOLATION_TYPES = new Set([
 
 // Pending "went offline" timers, so a quick reconnect cancels the offline mark.
 const offlineTimers = new Map(); // key: `${assessmentId}:${studentId}` → Timeout
+// Offline at once (18 Dec 2026): a page gone this long (not a reload, which
+// is back sooner) is Offline on the dashboard, its clock stops, the log says
+// so. The 30 s rule below still flips inProgress.
+const OFFLINE_CONFIRM_MS = 5000;
+const pauseTimers = new Map();   // key → Timeout
+const offlineSince = new Map();  // key → when the connection went (for "away for")
 
 function fmtActivity(d) {
   if (!d) return "—";
@@ -80,26 +86,50 @@ function socketSystem(socket) {
 // `disconnect` handler so both paths self-heal identically.
 async function scheduleOfflineFlip(io, assessmentId, studentId, system = {}) {
   if (!assessmentId || !studentId) return;
+  const wentAt = new Date();
   await ExamSession.updateOne(
     { assessmentId, studentId },
-    { $set: { isOnline: false, lastActivityAt: new Date() } }
+    { $set: { isOnline: false, lastActivityAt: wentAt } }
   );
 
   const key = `${assessmentId}:${studentId}`;
-  const wentAt = new Date();
   if (offlineTimers.has(key)) clearTimeout(offlineTimers.get(key));
+  if (pauseTimers.has(key)) clearTimeout(pauseTimers.get(key));
+
+  // Still gone after a few seconds: Offline now. The test clock stops at the
+  // page's last heartbeat (the attempt is not handed in: the student carries
+  // on with the time left when the page is back, or reopens it), the
+  // dashboard shows it, and the Activity log notes when.
+  pauseTimers.set(key, setTimeout(async () => {
+    pauseTimers.delete(key);
+    try {
+      const session = await ExamSession.findOne({ assessmentId, studentId });
+      if (!session || session.isOnline || session.submittedAt || (session.status || "active") !== "active") return;
+      offlineSince.set(key, wentAt);
+      if (attemptClock.pauseStretch(session)) await session.save();
+      void activityLog.record({
+        assessmentId, studentId, courseId: session.courseId, type: "connection_lost", at: wentAt,
+        detail: "No signal from the test: the network is down, the system switched off or the test was closed. The timer is paused, not handed in",
+        ...system,
+      });
+      io.to(room(assessmentId)).emit("dashboard:student_update", {
+        studentId, isOnline: false,
+        attemptStatus: session.status || "active",
+        terminationReason: session.terminationReason || null,
+        lastActivity: fmtActivity(session.lastActivityAt),
+        ...timerSnapshot(session, Date.now()),
+      });
+    } catch (e) {
+      console.error("offline pause error:", e.message);
+    }
+  }, OFFLINE_CONFIRM_MS));
+
   const timer = setTimeout(async () => {
     offlineTimers.delete(key);
     const session = await ExamSession.findOne({ assessmentId, studentId });
     if (session && !session.isOnline && !session.submittedAt) {
       session.inProgress = false;
       await session.save();
-      if ((session.status || "active") === "active") {
-        void activityLog.record({
-          assessmentId, studentId, courseId: session.courseId, type: "connection_lost",
-          at: wentAt, detail: "No connection from the test for 30 s", ...system,
-        });
-      }
       // No resume gate any more (2026-12-06): closing and reopening the test
       // resumes it straight away, with the time it had left when it closed.
       io.to(room(assessmentId)).emit("dashboard:student_update", {
@@ -338,6 +368,13 @@ function registerLiveDashboardHandlers(io, socket) {
     try {
       if (!assessmentId || !studentId) return;
       rememberStudent(socket, assessmentId, studentId, deviceId);
+      // Back on a fresh page (a reload, a reopen): no offline pause pending.
+      // A reopen after one resumes the clock through /attempt/start.
+      {
+        const key = `${assessmentId}:${studentId}`;
+        if (pauseTimers.has(key)) { clearTimeout(pauseTimers.get(key)); pauseTimers.delete(key); }
+        offlineSince.delete(key);
+      }
       // totalQuestions may arrive from a single section (smaller) or the whole
       // assessment (larger) — keep the largest so % is computed against the full set.
       const existing = await ExamSession.findOne({ assessmentId, studentId }).lean();
@@ -668,17 +705,28 @@ function registerLiveDashboardHandlers(io, socket) {
       rememberStudent(socket, assessmentId, studentId, deviceId);
       const key = `${assessmentId}:${studentId}`;
       if (offlineTimers.has(key)) { clearTimeout(offlineTimers.get(key)); offlineTimers.delete(key); }
+      if (pauseTimers.has(key)) { clearTimeout(pauseTimers.get(key)); pauseTimers.delete(key); }
+      const wentAt = offlineSince.get(key);
+      offlineSince.delete(key);
 
       const session = await ExamSession.findOne({ assessmentId, studentId });
       if (!session) return;
-      if (!session.isOnline && (session.status || "active") === "active" && !session.submittedAt) {
+      const now = new Date();
+      const open = (session.status || "active") === "active" && !session.submittedAt;
+      // The clock stood still while the page was offline: it runs again now.
+      const resumed = open && attemptClock.isPaused(session);
+      if (resumed) attemptClock.openStretch(session, now);
+      if (!session.isOnline && open) {
         void activityLog.record({
-          assessmentId, studentId, courseId: session.courseId, type: "connection_back", ...socketSystem(socket),
+          assessmentId, studentId, courseId: session.courseId, type: "connection_back", at: now,
+          seconds: wentAt ? Math.max(0, Math.floor((now.getTime() - wentAt.getTime()) / 1000)) : null,
+          detail: resumed ? "The timer runs again" : "",
+          ...socketSystem(socket),
         });
       }
       session.isOnline = true;
       if (!session.submittedAt) session.inProgress = true;
-      session.lastActivityAt = new Date();
+      session.lastActivityAt = now;
       await session.save();
 
       io.to(room(assessmentId)).emit("dashboard:student_update", {
@@ -686,6 +734,7 @@ function registerLiveDashboardHandlers(io, socket) {
         attemptStatus: session.status || 'active',
         terminationReason: session.terminationReason || null,
         lastActivity: fmtActivity(session.lastActivityAt),
+        ...timerSnapshot(session, now.getTime()),
       });
     } catch (e) {
       console.error("student:reconnected error:", e.message);

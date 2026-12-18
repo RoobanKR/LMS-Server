@@ -515,7 +515,7 @@ const notificationSettingsSchema = new mongoose.Schema(
     // they have handed the exercise in. One of two: their answers (with the
     // marks too when showMarks), or the marks alone. No defaults: an exercise
     // saved before this existed reads as neither, so students get no button.
-    studentReview: { showAnswers: Boolean, showMarks: Boolean, marksOnly: Boolean },
+    studentReview: { showAnswers: Boolean, showMarks: Boolean, marksOnly: Boolean, viewResult: Boolean },
   },
   { _id: false }
 );

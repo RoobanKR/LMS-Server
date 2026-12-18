@@ -183,6 +183,9 @@ const pickStudentReview = (incoming, existing) => {
     showAnswers,
     showMarks: showAnswers && src.showMarks === true,
     marksOnly: !showAnswers && src.marksOnly === true,
+    // The View Result button on the student's submitted test (18 Dec 2026):
+    // shown only when ticked.
+    viewResult: src.viewResult === true,
   };
 };
 

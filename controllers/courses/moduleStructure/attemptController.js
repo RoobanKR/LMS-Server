@@ -379,6 +379,10 @@ exports.startAttempt = async (req, res) => {
       // (sessions left in awaiting_approval), not a trainer's Reject — when
       // the list offers Start, Start works.
       const wasGated = existing.resumeState !== 'active';
+      // How long the test was away (closed, offline, the system switched
+      // off): its last heartbeat until now. The Activity log shows it.
+      const lastBeatMs = existing.lastBeatAt ? new Date(existing.lastBeatAt).getTime() : NaN;
+      const awaySeconds = Number.isFinite(lastBeatMs) ? Math.max(0, Math.floor((now.getTime() - lastBeatMs) / 1000)) : null;
       existing.resumeState = 'active';
       existing.isOnline = true;
       existing.lastActivityAt = now;
@@ -390,6 +394,7 @@ exports.startAttempt = async (req, res) => {
       broadcastTimer(existing);
       void activityLog.record({
         assessmentId: String(exerciseId), studentId: userId, courseId, type: 'attempt_resumed', at: now,
+        seconds: awaySeconds,
         ...activityLog.systemOf(req),
       });
       return res.json({
