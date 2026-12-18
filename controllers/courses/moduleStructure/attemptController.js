@@ -42,6 +42,7 @@ const QuestionDraft = require('../../../models/QuestionDraftModel');
 const socketIO = require('../../../utils/socket');
 const { enforceYouDoStartTime } = require('../../../utils/youDoStartGate');
 const { enforceYouDoEndTime, enforceYouDoResumeTime, findRetestWindow } = require('../../../utils/youDoWindowGate');
+const examDeviceLock = require('../../../utils/examDeviceLock');
 
 // The caller's own unlock window for the instructions page, or null.
 async function ownRetestWindow(userId, exerciseId, courseId) {
@@ -269,6 +270,21 @@ exports.startAttempt = async (req, res) => {
     if (early) return res.status(early.status).json(early.body);
 
     const now = new Date();
+
+    // ── Open on another system ──────────────────────────────────────────────
+    // The test page claims the test for its system before it starts it
+    // (utils/examDeviceLock.js); a start from any other system the student is
+    // logged in on is refused here too, so the attempt and its clock are only
+    // ever driven from one system. A page that sends no deviceId (opened
+    // before this shipped) is let through.
+    const deviceId = examDeviceLock.cleanId(req.body?.deviceId);
+    if (deviceId && await examDeviceLock.isLockedUser(req.user)) {
+      const holder = await examDeviceLock.examDeviceHolder({
+        studentId: userId, exerciseId: String(exerciseId), deviceId, now,
+      });
+      if (holder) return res.status(409).json(examDeviceLock.lockedBody(holder, now));
+    }
+
     let existing = await ExamSession.findOne({ assessmentId: String(exerciseId), studentId: userId });
 
     // ── Retake after a coordinator Unlock ───────────────────────────────────
