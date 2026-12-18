@@ -597,6 +597,10 @@ function registerLiveDashboardHandlers(io, socket) {
       rememberStudent(socket, assessmentId, studentId, payload.deviceId);
       const now = new Date();
       const limit = Number(payload.max);
+      // "window": another app came on top of the test (the page stayed
+      // visible, it lost focus); otherwise the page was hidden (another tab,
+      // minimised). Both count as leaving the test. 18 Dec 2026.
+      const byWindow = payload.away === "window";
       const session = await ExamSession.findOneAndUpdate(
         { assessmentId, studentId, submittedAt: null },
         {
@@ -614,6 +618,7 @@ function registerLiveDashboardHandlers(io, socket) {
       void activityLog.record({
         assessmentId, studentId, courseId: session.courseId, type: "tab_switch", at: now,
         count: session.tabSwitchCount || 1, limit: session.tabSwitchLimit ?? null,
+        detail: byWindow ? "Another app came on top of the test (the Start menu, Notepad…)" : "",
         ...socketSystem(socket),
       });
       // The allowance is used up: noted once. The page ends the test itself;
@@ -631,6 +636,7 @@ function registerLiveDashboardHandlers(io, socket) {
         tabSwitchCount: session.tabSwitchCount || 1,
         tabSwitchLimit: session.tabSwitchLimit ?? null,
         lastTabSwitchAt: now.toISOString(),
+        away: byWindow ? "window" : "tab",
       });
     } catch (e) {
       console.error("student:tab_switch error:", e.message);
