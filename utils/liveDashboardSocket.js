@@ -37,7 +37,7 @@ const offlineTimers = new Map(); // key: `${assessmentId}:${studentId}` → Time
 // Offline at once (18 Dec 2026): a page gone this long (not a reload, which
 // is back sooner) is Offline on the dashboard, its clock stops, the log says
 // so. The 30 s rule below still flips inProgress.
-const OFFLINE_CONFIRM_MS = 5000;
+const OFFLINE_CONFIRM_MS = 3000;
 const pauseTimers = new Map();   // key → Timeout
 const offlineSince = new Map();  // key → when the connection went (for "away for")
 
@@ -141,6 +141,53 @@ async function scheduleOfflineFlip(io, assessmentId, studentId, system = {}) {
     }
   }, 30000);
   offlineTimers.set(key, timer);
+}
+
+// Back from offline: the page's socket reconnected, or its first heartbeat
+// got through (often sooner: the socket waits up to 5 s between tries). The
+// pending pause is cancelled, a paused clock runs again from now, the log
+// says how long the page was away, and the dashboard shows it online. Only a
+// session marked offline changes, once: whichever of the two gets here first
+// claims it, so "Back online" is never logged twice. `clockWasPaused`: the
+// heartbeat already started the clock again. True when it was offline.
+async function markBackOnline(io, { assessmentId, studentId, system = {}, now = new Date(), clockWasPaused = false }) {
+  if (!assessmentId || !studentId) return false;
+  const key = `${assessmentId}:${studentId}`;
+  if (offlineTimers.has(key)) { clearTimeout(offlineTimers.get(key)); offlineTimers.delete(key); }
+  if (pauseTimers.has(key)) { clearTimeout(pauseTimers.get(key)); pauseTimers.delete(key); }
+  const claimed = await ExamSession.updateOne(
+    { assessmentId, studentId, isOnline: false },
+    { $set: { isOnline: true, lastActivityAt: now } }
+  );
+  if (!claimed || !claimed.modifiedCount) return false;
+  const wentAt = offlineSince.get(key);
+  offlineSince.delete(key);
+
+  const session = await ExamSession.findOne({ assessmentId, studentId });
+  if (!session) return true;
+  const open = (session.status || "active") === "active" && !session.submittedAt;
+  const paused = open && attemptClock.isPaused(session);
+  if (paused) attemptClock.openStretch(session, now);
+  if (!session.submittedAt) session.inProgress = true;
+  await session.save();
+  // Logged only when the server had said Offline (a reload or a blip under
+  // OFFLINE_CONFIRM_MS logged nothing either way).
+  if (open && (wentAt || paused || clockWasPaused)) {
+    void activityLog.record({
+      assessmentId, studentId, courseId: session.courseId, type: "connection_back", at: now,
+      seconds: wentAt ? Math.max(0, Math.floor((now.getTime() - wentAt.getTime()) / 1000)) : null,
+      detail: paused || clockWasPaused ? "The timer runs again" : "",
+      ...system,
+    });
+  }
+  io.to(room(assessmentId)).emit("dashboard:student_update", {
+    studentId, inProgress: session.inProgress, isOnline: true,
+    attemptStatus: session.status || "active",
+    terminationReason: session.terminationReason || null,
+    lastActivity: fmtActivity(session.lastActivityAt),
+    ...timerSnapshot(session, now.getTime()),
+  });
+  return true;
 }
 
 async function getOrCreateSession(assessmentId, studentId, patch = {}) {
@@ -703,27 +750,14 @@ function registerLiveDashboardHandlers(io, socket) {
     try {
       if (!assessmentId || !studentId) return;
       rememberStudent(socket, assessmentId, studentId, deviceId);
-      const key = `${assessmentId}:${studentId}`;
-      if (offlineTimers.has(key)) { clearTimeout(offlineTimers.get(key)); offlineTimers.delete(key); }
-      if (pauseTimers.has(key)) { clearTimeout(pauseTimers.get(key)); pauseTimers.delete(key); }
-      const wentAt = offlineSince.get(key);
-      offlineSince.delete(key);
+      // Offline before: back online (logged, clock running, dashboard told).
+      if (await markBackOnline(io, { assessmentId, studentId, system: socketSystem(socket) })) return;
 
+      // Already online (the heartbeat got there first, or a blip the server
+      // never noticed): just attending again.
       const session = await ExamSession.findOne({ assessmentId, studentId });
       if (!session) return;
       const now = new Date();
-      const open = (session.status || "active") === "active" && !session.submittedAt;
-      // The clock stood still while the page was offline: it runs again now.
-      const resumed = open && attemptClock.isPaused(session);
-      if (resumed) attemptClock.openStretch(session, now);
-      if (!session.isOnline && open) {
-        void activityLog.record({
-          assessmentId, studentId, courseId: session.courseId, type: "connection_back", at: now,
-          seconds: wentAt ? Math.max(0, Math.floor((now.getTime() - wentAt.getTime()) / 1000)) : null,
-          detail: resumed ? "The timer runs again" : "",
-          ...socketSystem(socket),
-        });
-      }
       session.isOnline = true;
       if (!session.submittedAt) session.inProgress = true;
       session.lastActivityAt = now;
@@ -742,4 +776,4 @@ function registerLiveDashboardHandlers(io, socket) {
   });
 }
 
-module.exports = { registerLiveDashboardHandlers };
+module.exports = { registerLiveDashboardHandlers, markBackOnline };

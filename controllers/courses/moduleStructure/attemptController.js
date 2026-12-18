@@ -610,9 +610,24 @@ exports.heartbeatAttempt = async (req, res) => {
       });
     }
     const now = new Date();
+    // Offline before (the server paused the clock for it): this beat says the
+    // page is back, usually seconds before its socket reconnects. Not the
+    // last beat of a page closing (`leaving`), nor one that lands in the few
+    // seconds before the server confirms a page gone (the clock still runs).
+    const clockWasPaused = attemptClock.isPaused(session);
+    const backFromOffline = session.isOnline === false && clockWasPaused && req.body?.leaving !== true;
     attemptClock.beat(session, now);
     session.lastActivityAt = now;
     await session.save();
+    if (backFromOffline) {
+      const io = socketIO.getIO && socketIO.getIO();
+      if (io) {
+        // Lazy: liveDashboardSocket loads at boot after the routes.
+        await require('../../../utils/liveDashboardSocket')
+          .markBackOnline(io, { assessmentId: String(exerciseId), studentId: userId, now, clockWasPaused, system: activityLog.systemOf(req) })
+          .catch((e) => console.error('[attempt.heartbeat] back online:', e.message));
+      }
+    }
     return res.json({
       success: true,
       remainingSeconds: attemptClock.remainingSeconds(session, now.getTime()),
