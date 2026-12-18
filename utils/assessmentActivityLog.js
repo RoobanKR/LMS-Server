@@ -123,6 +123,9 @@ const EVENTS = {
   // Network and connection.
   offline:              { category: "connection", client: true },
   online:               { category: "connection", client: true },
+  // Out of the test while it was offline (the Wi-Fi list, the network
+  // settings): not a tab switch, noted with how long. 18 Dec 2026.
+  left_offline:         { category: "connection", client: true },
   connection_lost:      { category: "connection" },
   connection_back:      { category: "connection" },
 };
