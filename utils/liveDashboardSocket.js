@@ -598,9 +598,14 @@ function registerLiveDashboardHandlers(io, socket) {
       const now = new Date();
       const limit = Number(payload.max);
       // "window": another app came on top of the test (the page stayed
-      // visible, it lost focus); otherwise the page was hidden (another tab,
-      // minimised). Both count as leaving the test. 18 Dec 2026.
+      // visible, it lost focus); "fullscreen": they left fullscreen;
+      // otherwise the page was hidden (another tab, minimised). Each counts
+      // as leaving the test, on the one allowance. 19 Dec 2026.
       const byWindow = payload.away === "window";
+      const byFullscreen = payload.away === "fullscreen";
+      // Went out to fix the network while offline (not counted), then stayed
+      // out, or opened another tab, once it was back.
+      const afterOffline = payload.afterOffline === true;
       const session = await ExamSession.findOneAndUpdate(
         { assessmentId, studentId, submittedAt: null },
         {
@@ -615,10 +620,20 @@ function registerLiveDashboardHandlers(io, socket) {
       ).lean();
       // No open attempt (already handed in, or never joined): nothing to flag.
       if (!session) return;
+      const used = session.tabSwitchCount || 1;
+      const atLimit = session.tabSwitchLimit > 0 && used >= session.tabSwitchLimit;
       void activityLog.record({
-        assessmentId, studentId, courseId: session.courseId, type: "tab_switch", at: now,
-        count: session.tabSwitchCount || 1, limit: session.tabSwitchLimit ?? null,
-        detail: byWindow ? "Another app came on top of the test (the Start menu, Notepad…)" : "",
+        assessmentId, studentId, courseId: session.courseId, at: now,
+        count: used, limit: session.tabSwitchLimit ?? null,
+        ...(byFullscreen
+          // Under the log's Fullscreen filter, with the tab-switch count it used.
+          ? { type: "violation", kind: "fullscreenExit", detail: `Counted as a tab switch${atLimit ? " · Limit reached" : ""}` }
+          : {
+            type: "tab_switch",
+            detail: afterOffline
+              ? `The network was back, but they ${byWindow ? "stayed in another app" : "were in another tab"}`
+              : byWindow ? "Another app came on top of the test (the Start menu, Notepad…)" : "",
+          }),
         ...socketSystem(socket),
       });
       // The allowance is used up: noted once. The page ends the test itself;
@@ -636,7 +651,8 @@ function registerLiveDashboardHandlers(io, socket) {
         tabSwitchCount: session.tabSwitchCount || 1,
         tabSwitchLimit: session.tabSwitchLimit ?? null,
         lastTabSwitchAt: now.toISOString(),
-        away: byWindow ? "window" : "tab",
+        away: byFullscreen ? "fullscreen" : byWindow ? "window" : "tab",
+        afterOffline,
       });
     } catch (e) {
       console.error("student:tab_switch error:", e.message);
