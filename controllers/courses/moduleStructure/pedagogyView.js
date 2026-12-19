@@ -4092,11 +4092,10 @@ exports.updateEntity = async (req, res) => {
       if (Array.isArray(folderPath)) {
         parsedFolderPath = folderPath;
       } else if (typeof folderPath === 'string') {
-        try {
-          parsedFolderPath = JSON.parse(folderPath);
-        } catch (e) {
-          parsedFolderPath = folderPath.split('/').filter(Boolean);
-        }
+        let parsed;
+        try { parsed = JSON.parse(folderPath); } catch (e) { /* names joined with "/" */ }
+        // A folder called "2024" parses too, to a number: it is its name.
+        parsedFolderPath = Array.isArray(parsed) ? parsed : folderPath.split('/').filter(Boolean);
       }
     }
 
@@ -4121,7 +4120,8 @@ if (isUpdate === 'true' && updateFileId) {
   // Get values from request
   const showToStudentsValue = showToStudents === 'true' || showToStudents === true;
   const allowDownloadValue = allowDownload === 'true' || allowDownload === true;
-  const fileDescriptionValue = fileDescription || file.fileDescription || "";
+  // Sent empty: the description was taken out. Not sent (a rename): it stays.
+  const fileDescriptionValue = fileDescription ?? file.fileDescription ?? "";
   const updateFileName = req.body.updateFileName || file.fileName;
 
   // Parse tags
@@ -6080,6 +6080,8 @@ exports.updatePage = async (req, res) => {
 
     // ── REPLACE entire page object — reliable Mongoose detection ─────────────
     targetContainer.pages[pageIndex] = {
+      // Its group and Hide / Show (fileSettings) aren't in the list below.
+      ...storedFileFields(existingPage),
       _id:          existingPage._id,
       title:        title !== undefined ? title : existingPage.title,
       blocks:       parsedBlocks,
