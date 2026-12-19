@@ -85,6 +85,8 @@ connectDB()
   .catch((err) => console.error("First-login backfill failed:", err.message));
 app.use('/Developers Backup/LMS', express.static('\\\\192.168.1.4\\Developers Backup\\LMS'));
 
+// A PPT slideshow's SVG is text: sent compressed it is about a sixth of its size.
+app.use('/uploads/storage/ppt-shows', compression());
 // User content lives at STORAGE_DIR, which can be mounted outside the deployed
 // app folder so a code release cannot erase files. The same public URL prefix
 // is used by utils/storage.js when saving database links.
@@ -101,6 +103,9 @@ app.use('/uploads/storage', express.static(require('./utils/storage').STORAGE_DI
     if (/[\\/]ppt-shows[\\/]/.test(filePath)) {
       res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
       res.setHeader('Cross-Origin-Embedder-Policy', 'credentialless');
+      // Its pictures are named by their content (utils/showPictures.js), so a
+      // browser that has one never needs to ask for it again.
+      if (!/\.(svg|json)$/.test(filePath)) res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
     }
   },
 }));

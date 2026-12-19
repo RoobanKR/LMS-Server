@@ -35,7 +35,18 @@ ffmpeg.setFfprobePath(ffprobePath);
 
 // Background slide conversion for office docs — result lands in PptCache keyed
 // by the public URL so the first student view is a cache hit.
-const { convertDocumentToSlides, cleanupConvertedSlides, startDocPdfConversion, isDocFile } = require('../pptConversionController');
+const { prepareDeckForViewing, cleanupConvertedSlides, startDocPdfConversion, isDocFile } = require('../pptConversionController');
+const { officeUploadProblem } = require('../../../utils/officeFileCheck');
+
+// A deck just uploaded: what its course's PPT viewer shows is made now, in the
+// background, so the first opening doesn't wait for it.
+const prepareUploadedDeck = async (entity, url, ext) => {
+  const courseId = Array.isArray(entity.courses) ? entity.courses[0] : entity.courses;
+  const course = courseId
+    ? await CourseStructure.findById(courseId).select('resourcesType.iDo.ppt.viewer').lean().catch(() => null)
+    : null;
+  await prepareDeckForViewing({ url, ext: ext.replace(/^\./, ''), viewer: course?.resourcesType?.iDo?.ppt?.viewer });
+};
 const { extractLessonTextFromPdf } = require('../../../utils/lessonTextExtract');
 
 // The name a resource is listed under: the uploaded name as the user gave it
@@ -4190,7 +4201,11 @@ if (isUpdate === 'true' && updateFileId) {
   if (req.files && req.files.files) {
     const files = Array.isArray(req.files.files) ? req.files.files : [req.files.files];
     const fileToUpdate = files[0];
-    
+
+    // Half a file opens nowhere: say so now and keep the version that is there.
+    const problem = officeUploadProblem(fileToUpdate.data, fileToUpdate.name);
+    if (problem) return res.status(400).json({ message: [{ key: "error", value: problem }] });
+
     console.log(`🔄 Updating file content: ${fileToUpdate.name}`);
 
     const isVideo = fileToUpdate.mimetype && fileToUpdate.mimetype.startsWith('video/');
@@ -4287,11 +4302,8 @@ if (isUpdate === 'true' && updateFileId) {
           startDocPdfConversion(fileUrl, { buffer: fileToUpdate.data, ext: correctUpdExt })
             .catch(err => console.warn('Background document PDF failed:', err.message));
         } else if (SLIDE_CONVERTIBLE_MIMES.includes(fileToUpdate.mimetype)) {
-          convertDocumentToSlides({
-            buffer: fileToUpdate.data,
-            ext: correctUpdExt.replace(/^\./, ''),
-            cacheKey: fileUrl,
-          }).catch(err => console.warn('Background slide conversion failed:', err.message));
+          prepareUploadedDeck(entity, fileUrl, correctUpdExt)
+            .catch(err => console.warn('Background slide conversion failed:', err.message));
         }
 
         // Fire-and-forget: word map for replaced PDFs, keyed to the NEW URL.
@@ -4722,6 +4734,13 @@ if (action === 'updateFolder' && folderName) {
       const files = Array.isArray(req.files.files) ? req.files.files : [req.files.files];
       const pathParts = parsedFolderPath;
 
+      // Half a file (a download that stopped) opens nowhere, so it is refused
+      // here, before anything is stored, and the trainer is told which one.
+      for (const file of files) {
+        const problem = officeUploadProblem(file.data, file.name);
+        if (problem) return res.status(400).json({ message: [{ key: "error", value: problem }] });
+      }
+
       const showToStudentsValue = showToStudents === 'true' || showToStudents === true;
       const allowDownloadValue = allowDownload === 'true' || allowDownload === true;
 
@@ -4879,11 +4898,8 @@ if (action === 'updateFolder' && folderName) {
             startDocPdfConversion(fileUrl, { buffer: file.data, ext: correctExt })
               .catch(err => console.warn('Background document PDF failed:', err.message));
           } else if (SLIDE_CONVERTIBLE_MIMES.includes(file.mimetype)) {
-            convertDocumentToSlides({
-              buffer: file.data,
-              ext: correctExt.replace(/^\./, ''),
-              cacheKey: fileUrl,
-            }).catch(err => console.warn('Background slide conversion failed:', err.message));
+            prepareUploadedDeck(entity, fileUrl, correctExt)
+              .catch(err => console.warn('Background slide conversion failed:', err.message));
           }
 
           // Fire-and-forget: build the glossary word map for PDFs (office
