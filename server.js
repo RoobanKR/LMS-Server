@@ -60,6 +60,7 @@ const progressRoutes = require('./routes/progressRoutes')
 const activityLogRoutes = require('./routes/activityLogRoutes')
 const pptConversionRoutes = require('./routes/courses/pptConversionRoutes');
 const slideExerciseRoutes = require('./routes/courses/slideExerciseRoutes');
+const strictModeRoutes = require('./routes/courses/strictModeRoutes');
 const testYourSkillsRoutes = require('./routes/courses/moduleStructure/testYourSkillsRoutes');
 const retestRoutes = require('./routes/courses/moduleStructure/retestRoutes');
 const feedbackRoutes = require('./routes/feedbackRoutes');  // Import feedback routes
@@ -340,6 +341,7 @@ app.use("/api/chat", chatHistoryRoutes);
 app.use("/api/extract-doc", documentExtractionRoutes)
 app.use('/', pptConversionRoutes);
 app.use('/', slideExerciseRoutes);
+app.use('/', strictModeRoutes);
 app.use("/api/video", videoTranscriptionRoutes);
 app.use('/', progressRoutes);
 app.use('/', activityLogRoutes);

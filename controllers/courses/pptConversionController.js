@@ -231,8 +231,9 @@ async function performConversion({ buffer, ext, cacheKey }) {
 // runs on the client origin) and reports the slide back, so slide numbers,
 // slide MCQs and progress keep working. Next plays the next click animation,
 // then moves to the next slide once the slide has none left — like a clicker.
-// Bump SHOW_VERSION when this script or the prepared copy changes, so cached
-// shows are made again. 2 = made from the prepared copy, with the pictures
+// A stored show gets the current script when it is next opened (renewController).
+// Bump SHOW_VERSION when the prepared copy changes, so cached shows are made
+// again. 2 = made from the prepared copy, with the pictures
 // LibreOffice left out put back (pptxForLibreOffice). 3 = the pictures are
 // files of their own (showPictures), fetched slide by slide.
 const SHOW_VERSION = 3
@@ -246,22 +247,48 @@ const SHOW_CONTROLLER = `<script type="text/ecmascript"><![CDATA[
       var cur = typeof nCurSlide === 'number' ? nCurSlide : 0;
       var s = aSlideShow;
       var more = !!(s && s.aNextEffectEventArray && s.nCurrentEffect < s.aNextEffectEventArray.size());
-      return { type: 'lms-ppt-state', slide: cur + 1, total: total, drawn: drawn,
-        canNext: cur < total - 1 || more,
+      return { type: 'lms-ppt-state', slide: cur + 1, total: total, drawn: drawn, more: more,
+        canNext: cur < (limit ? Math.min(limit, total) : total) - 1 || more,
         canPrev: cur > 0 || !!(s && s.hasAnyEffectStarted && s.hasAnyEffectStarted()) };
     } catch (e) { return null; }
   }
   var last = '';
   function report() {
+    if (limit && nCurSlide >= limit) aSlideShow.displaySlide(limit - 1, true);
     var st = state();
     if (!st || !st.total) return;
     if (drawn) picturesFor(st.slide);
     var key = JSON.stringify(st);
     if (key !== last) { last = key; parent.postMessage(st, '*'); }
   }
+
+  // Strict mode (Course Setup, Resource Type): a student's show goes no further
+  // than the class, however they move: our buttons, a click, the keys, the wheel
+  // and links on a slide all end in the player's displaySlide.
+  var limit = 0, guarded = false; // 0 = no limit
+  function guard() {
+    var go = aSlideShow.displaySlide, index = toggleSlideIndex;
+    guarded = true;
+    aSlideShow.displaySlide = function (n, skipTransition) {
+      // Past either end the player goes on at the other one
+      var total = theMetaDoc.nNumberOfSlides, to = n < 0 ? total - 1 : n >= total ? 0 : n;
+      if (limit && to >= limit && to !== nCurSlide) return;
+      go.call(aSlideShow, n, skipTransition);
+    };
+    // "i" lays out every slide as a small picture, the coming ones too
+    toggleSlideIndex = function () { if (!limit || currentMode === INDEX_MODE) index(); };
+  }
+  function hold(n) {
+    if (!guarded) guard();
+    limit = Math.max(0, n | 0);
+    if (limit && currentMode === INDEX_MODE) abandonIndexMode();
+    report();
+  }
   window.addEventListener('message', function (e) {
     var d = e.data;
-    if (!d || d.type !== 'lms-ppt' || typeof aSlideShow === 'undefined' || !aSlideShow || processingEffect) return;
+    if (!d || d.type !== 'lms-ppt' || typeof aSlideShow === 'undefined' || !aSlideShow) return;
+    if (d.cmd === 'limit') return hold(d.slide);
+    if (processingEffect) return;
     var st = state();
     if (!st) return;
     if (d.cmd === 'next' && st.canNext) dispatchEffects(1);
@@ -415,6 +442,32 @@ async function readOlderDrawing(pptUrl) {
   const controller = svg.lastIndexOf(SHOW_CONTROLLER_START)
   const end = svg.lastIndexOf('</svg>')
   return controller > 0 && end > controller ? svg.slice(0, controller) + svg.slice(end) : null
+}
+
+// A stored show whose script is from before gets the current one in its place,
+// when it is opened; the drawing and its pictures stay as they are. Only the
+// file's end is read to see whether that is needed.
+const renewedShows = new Set()
+async function renewController(objectPath) {
+  if (renewedShows.has(objectPath)) return
+  const file = diskPathFor(objectPath)
+  const { size } = await fs.stat(file)
+  const tail = Buffer.alloc(Math.min(size, Buffer.byteLength(SHOW_CONTROLLER) + 64))
+  const fd = await fs.open(file, 'r')
+  try { await fs.read(fd, tail, 0, tail.length, size - tail.length) } finally { await fs.close(fd) }
+  if (!tail.toString('utf8').includes(SHOW_CONTROLLER)) {
+    const svg = await fs.readFile(file, 'utf8')
+    const controller = svg.lastIndexOf(SHOW_CONTROLLER_START)
+    const end = svg.lastIndexOf('</svg>')
+    if (controller > 0 && end > controller) {
+      const work = `${file}.${crypto.randomBytes(4).toString('hex')}.in`
+      try {
+        await fs.writeFile(work, svg.slice(0, controller) + SHOW_CONTROLLER + svg.slice(end))
+        await fs.move(work, file, { overwrite: true })
+      } finally { await fs.remove(work).catch(() => {}) }
+    }
+  }
+  renewedShows.add(objectPath)
 }
 
 // A failed deck leaves this marker where its show would be, so reopening it
@@ -616,6 +669,7 @@ async function convertPptToShow(req, res) {
     const objectPath = showPathFor(pptUrl)
     if (await fs.pathExists(diskPathFor(objectPath))) {
       dropOlderShows(pptUrl).catch(() => {})
+      await renewController(objectPath).catch(err => console.warn(`Slideshow ${objectPath}: script not renewed — ${err.message}`))
       return res.json({ success: true, showUrl: publicUrlFor(objectPath), fromCache: true })
     }
     const failure = await readShowFailure(pptUrl)
