@@ -61,6 +61,7 @@ const feedbackNotifyBlocker = (fb, now = Date.now()) => {
   if (!fb) return "no feedback";
   if (fb.studentNotification?.sentAt) return "already sent";
   if (!coveredByNotify(fb)) return "open before notifications shipped";
+  if (fb.isDraft === true) return "not finished yet";
   if (fb.isActive !== true || fb.isPublished !== true) return "not published";
   const start = time(fb.startDate);
   if (Number.isFinite(start) && start > now) return "not started";
@@ -318,6 +319,7 @@ async function openFeedbackNow(id) {
       {
         _id: id,
         startDate: { $lte: now },
+        isDraft: { $ne: true },
         $and: [
           { $or: [{ endDate: null }, { endDate: { $exists: false } }, { endDate: { $gt: now } }] },
           { $or: [{ isActive: false }, { isPublished: false }] },
@@ -342,6 +344,7 @@ async function scheduleUpcomingFeedbackStarts() {
   const soon = await Feedback.find({
     "studentNotification.sentAt": null,
     startDate: { $gt: new Date(now), $lte: new Date(now + LOOKAHEAD_MS) },
+    isDraft: { $ne: true },
     $or: [{ endDate: null }, { endDate: { $gt: new Date(now) } }],
   })
     .select("_id startDate studentNotification")

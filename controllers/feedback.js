@@ -120,6 +120,7 @@ exports.createFeedback = async (req, res) => {
             questions,
             ratingScale,
             isPublished,
+            isDraft,
             startDate,
             endDate,
             isAnonymousAllowed,
@@ -187,6 +188,7 @@ exports.createFeedback = async (req, res) => {
                 category: q.category || ''
             })),
             // Don't set isPublished/isActive manually - they'll be auto-set
+            isDraft: isDraft === true,
             startDate: startDate || new Date(),
             endDate: endDate || null,
             isAnonymousAllowed: isAnonymousAllowed !== undefined ? isAnonymousAllowed : true,
@@ -232,6 +234,7 @@ exports.updateFeedback = async (req, res) => {
             ratingScale,
             isPublished,  // Can still manually set if needed
             isActive,     // Can still manually set if needed
+            isDraft,      // false finishes a form saved half way
             startDate,
             endDate,
             isAnonymousAllowed,
@@ -315,6 +318,10 @@ exports.updateFeedback = async (req, res) => {
         }
         if (isActive !== undefined) {
             feedback.isActive = isActive;
+        }
+
+        if (isDraft !== undefined) {
+            feedback.isDraft = isDraft === true;
         }
 
         // Auto-apply status based on dates (this will override manual if dates dictate)
