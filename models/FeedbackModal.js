@@ -241,6 +241,13 @@ const feedbackSchema = new mongoose.Schema({
         type: Boolean,
         default: false
     },
+    // Saved half way: the form's "Save & Next" stores it step by step, and it
+    // stays a draft until "Create Feedback". A draft is never published or
+    // announced, whatever its dates say. Older forms have no field: not drafts.
+    isDraft: {
+        type: Boolean,
+        default: false
+    },
     startDate: {
         type: Date,
         default: Date.now
@@ -339,7 +346,16 @@ const feedbackSchema = new mongoose.Schema({
         sentAt: { type: Date, default: null },
         recipients: { type: Number, default: 0 },
         delivered: { type: Number, default: 0 }
-    }
+    },
+    // "Feedback pending" reminders sent from Student Responses
+    // (utils/feedbackStudentNotify.js remindFeedbackStudents): per student,
+    // when the last one went and how many have gone.
+    studentReminders: [{
+        _id: false,
+        studentId: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+        lastAt: { type: Date },
+        count: { type: Number, default: 0 }
+    }]
 });
 
 // Indexes
@@ -577,6 +593,9 @@ feedbackSchema.methods.computeAutoStatus = function() {
     if (hasEnded) {
         isActive = false;
         isPublished = false;
+    } else if (this.isDraft) {
+        // not finished yet - students never see it
+        isPublished = false;
     } else if (hasStarted) {
         isActive = true;
         isPublished = true;
@@ -617,6 +636,7 @@ feedbackSchema.statics.syncAllStatuses = async function() {
     const activated = await this.updateMany(
         {
             startDate: { $lte: now },
+            isDraft: { $ne: true },
             $and: [
                 { $or: [{ endDate: null }, { endDate: { $exists: false } }, { endDate: { $gt: now } }] },
                 { $or: [{ isActive: false }, { isPublished: false }] }

@@ -61,6 +61,7 @@ const feedbackNotifyBlocker = (fb, now = Date.now()) => {
   if (!fb) return "no feedback";
   if (fb.studentNotification?.sentAt) return "already sent";
   if (!coveredByNotify(fb)) return "open before notifications shipped";
+  if (fb.isDraft === true) return "not finished yet";
   if (fb.isActive !== true || fb.isPublished !== true) return "not published";
   const start = time(fb.startDate);
   if (Number.isFinite(start) && start > now) return "not started";
@@ -239,6 +240,103 @@ async function notifyFeedbackOpen(fb) {
   }
 }
 
+// ─── Reminder ("feedback pending") ──────────────────────────────────────────
+//
+// Sent by staff from Student Responses to the students they tick (or the one
+// row's Remind) who have not answered yet. The same reach rule as the "open"
+// notification decides who can get it — the form's own (phase, batch), an
+// active student enrolment, not answered — so a pick outside it is skipped,
+// never notified. Unlike "open", a reminder can go any number of times, but
+// a student reminded in the last REMIND_COOLDOWN_MS is skipped, so a double
+// click or two staff clicking together send one.
+const REMIND_COOLDOWN_MS = 2 * 60 * 1000;
+
+/** Why reminders can't go out for this form now — or null when they can. */
+const feedbackRemindBlocker = (fb, now = Date.now()) => {
+  if (!fb) return "Feedback not found";
+  if (fb.isDraft === true) return "This form isn't finished yet";
+  if (fb.isActive !== true || fb.isPublished !== true) return "This form isn't published";
+  const start = time(fb.startDate);
+  if (Number.isFinite(start) && start > now) return "This form hasn't started yet";
+  const end = time(fb.endDate);
+  if (Number.isFinite(end) && end <= now) return "This form has already ended";
+  if (!Array.isArray(fb.questions) || fb.questions.length === 0) return "This form has no questions yet";
+  return null;
+};
+
+/** The bell row: as "open", titled as a reminder. */
+const buildFeedbackReminder = (fb, courseName, now = new Date()) => {
+  const base = buildFeedbackNotification(fb, courseName, now);
+  return {
+    ...base,
+    title: `Reminder: please fill in "${fb.feedbackTitle || "Feedback"}"`,
+    type: "warning",
+    metadata: { ...base.metadata, kind: "feedback_reminder" },
+  };
+};
+
+/**
+ * Remind `studentIds` about form `feedbackId`. Returns
+ * { asked, sent, delivered, skipped: { answered, notInBatch, justReminded } },
+ * or { error, status } when the form can't take reminders now.
+ */
+async function remindFeedbackStudents(feedbackId, studentIds) {
+  const Feedback = require("../models/FeedbackModal");
+  const User = require("../models/UserModel");
+
+  const fb = await Feedback.findById(feedbackId)
+    .select("courseId feedbackTitle phase batchName isActive isPublished isDraft startDate endDate questions._id studentResponses.studentId studentReminders")
+    .lean();
+  if (!fb) return { error: "Feedback not found", status: 404 };
+  const blocked = feedbackRemindBlocker(fb);
+  if (blocked) return { error: blocked, status: 400 };
+
+  const wanted = [...new Set((Array.isArray(studentIds) ? studentIds : []).map((v) => String(v || "")).filter(Boolean))];
+  const answered = new Set(
+    (Array.isArray(fb.studentResponses) ? fb.studentResponses : []).map((r) => String(r?.studentId || "")).filter(Boolean)
+  );
+  const { courseName, recipients } = await resolveFeedbackRecipients(fb);
+  const reachable = new Map(recipients.map((id) => [String(id), id]));
+  const last = new Map(
+    (Array.isArray(fb.studentReminders) ? fb.studentReminders : []).map((r) => [String(r?.studentId || ""), r])
+  );
+
+  const now = new Date();
+  const skipped = { answered: 0, notInBatch: 0, justReminded: 0 };
+  const to = [];
+  for (const id of wanted) {
+    if (answered.has(id)) { skipped.answered += 1; continue; }
+    if (!reachable.has(id)) { skipped.notInBatch += 1; continue; }
+    const prev = last.get(id);
+    if (prev && now.getTime() - time(prev.lastAt) < REMIND_COOLDOWN_MS) { skipped.justReminded += 1; continue; }
+    to.push(reachable.get(id));
+  }
+
+  let delivered = 0;
+  if (to.length) {
+    const notification = { _id: new mongoose.Types.ObjectId(), ...buildFeedbackReminder(fb, courseName, now) };
+    const res = await User.updateMany(
+      { _id: { $in: to } },
+      { $push: { notifications: { $each: [notification], $position: 0 } }, $inc: { unreadNotificationCount: 1 } }
+    );
+    delivered = res.modifiedCount || 0;
+    pushLive(to, notification, fb);
+
+    const next = new Map(last);
+    to.forEach((id) => {
+      const key = String(id);
+      next.set(key, { studentId: id, lastAt: now, count: (Number(next.get(key)?.count) || 0) + 1 });
+    });
+    await Feedback.updateOne({ _id: fb._id }, { $set: { studentReminders: [...next.values()] } });
+  }
+
+  console.log(
+    `[feedback-notify] reminder "${fb.feedbackTitle}" course=${fb.courseId} batch="${batchLabelOf(fb) || "all"}" ` +
+    `asked=${wanted.length} sent=${to.length} delivered=${delivered} skipped=${JSON.stringify(skipped)}`
+  );
+  return { asked: wanted.length, sent: to.length, delivered, skipped };
+}
+
 /**
  * The cron's sweep: every form that is open now, has questions and was never
  * announced. One small query a minute when there is nothing to do.
@@ -318,6 +416,7 @@ async function openFeedbackNow(id) {
       {
         _id: id,
         startDate: { $lte: now },
+        isDraft: { $ne: true },
         $and: [
           { $or: [{ endDate: null }, { endDate: { $exists: false } }, { endDate: { $gt: now } }] },
           { $or: [{ isActive: false }, { isPublished: false }] },
@@ -342,6 +441,7 @@ async function scheduleUpcomingFeedbackStarts() {
   const soon = await Feedback.find({
     "studentNotification.sentAt": null,
     startDate: { $gt: new Date(now), $lte: new Date(now + LOOKAHEAD_MS) },
+    isDraft: { $ne: true },
     $or: [{ endDate: null }, { endDate: { $gt: new Date(now) } }],
   })
     .select("_id startDate studentNotification")
@@ -363,4 +463,8 @@ module.exports = {
   scheduleFeedbackStart,
   openFeedbackNow,
   scheduleUpcomingFeedbackStarts,
+  REMIND_COOLDOWN_MS,
+  feedbackRemindBlocker,
+  buildFeedbackReminder,
+  remindFeedbackStudents,
 };

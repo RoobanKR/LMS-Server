@@ -81,6 +81,24 @@ function beat(session, now = new Date()) {
   session.lastBeatAt = now;
 }
 
+// The test page went offline (network down, the system switched off): the
+// open stretch ends at the page's last heartbeat, and the clock stands still
+// until the page is back — its next heartbeat, a reconnect (openStretch) or
+// a reopen starts a new stretch. Mutates the session; the caller saves.
+// True when it stopped a running clock.
+function pauseStretch(session) {
+  if (!onNewClock(session) || !session.activeSince) return false;
+  const since = ms(session.activeSince);
+  const last = ms(session.lastBeatAt);
+  const end = Number.isFinite(last) ? Math.max(since, last) : since;
+  session.usedSeconds = Math.max(0, Math.floor(session.usedSeconds)) + Math.max(0, Math.floor((end - since) / 1000));
+  session.activeSince = null;
+  return true;
+}
+
+// True while the clock stands still for an offline page (pauseStretch).
+const isPaused = (session) => onNewClock(session) && !session.activeSince;
+
 // The attempt ended (submit / time-up / violation): bank the open stretch.
 function closeStretch(session, now = Date.now()) {
   if (!onNewClock(session)) { session.usedSeconds = legacyElapsedSeconds(session); }
@@ -117,6 +135,8 @@ module.exports = {
   elapsedSeconds,
   remainingSeconds,
   openStretch,
+  pauseStretch,
+  isPaused,
   beat,
   closeStretch,
   isOpenNow,

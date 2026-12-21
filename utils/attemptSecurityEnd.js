@@ -12,9 +12,15 @@
 // The server counts every tab switch (liveDashboardSocket.js
 // `student:tab_switch`) and stamps `tabLimitReachedAt` when the count reaches
 // the limit. An attempt still active GRACE_MS after that is ended here, as a
-// security termination: the attempt is closed, the answer record is marked
-// terminated (locked, AUTO, with the reason) so the student's list shows it
-// done, and the trainers' dashboards and the student's open page are told.
+// security termination: the code of the question the student was on (the
+// editor's own copy on the server, /draft/save) is handed in and judged, as
+// the page itself does at the limit (utils/abandonedAttemptSweep.js
+// handInNow); the attempt is closed, the answer record is marked terminated
+// (locked, AUTO, with the reason) so the student's list shows it done, and
+// the trainers' dashboards and the student's open page are told. Until
+// 18 Dec 2026 the code was dropped: only what the student had submitted
+// stayed. A judge that fails is tried again at the next sweeps for
+// HAND_IN_RETRY_MS, then the attempt closes with what is stored.
 // The grace lets the page's own ending land first: a write to an attempt that
 // is already closed is refused (answer.js `attempt_terminal`).
 //
@@ -26,6 +32,7 @@ const attemptClock = require('./attemptClock');
 const { timerSnapshot } = require('./liveDashboardTiming');
 
 const GRACE_MS = 30 * 1000;
+const HAND_IN_RETRY_MS = 2 * 60 * 1000;
 const TAB_LIMIT_REASON = 'Tab switch limit reached';
 
 // ── Dependencies (tests swap the whole set with _useDeps) ───────────────────
@@ -35,6 +42,7 @@ function loadDeps() {
     ExamSession: require('../models/Courses/moduleStructure/ExamSessionModel'),
     User: require('../models/UserModel'),
     findAnswerEntry: (user, exerciseId) => require('./abandonedAttemptSweep').findAnswerEntry(user, exerciseId),
+    handInNow: (args) => require('./abandonedAttemptSweep').handInNow(args),
     getIO: () => {
       try { const s = require('./socket'); return s.getIO ? s.getIO() : null; } catch { return null; }
     },
@@ -151,8 +159,69 @@ async function markRecordTerminated({ studentId, exerciseId, reason, startedAt, 
   return true;
 }
 
-/** End one attempt whose tab-switch allowance ran out. Returns the closed session or null. */
-async function endTabLimitAttempt({ assessmentId, studentId, now = Date.now(), log = console }) {
+// Attempts being ended right now (this process): key → that ending.
+const ending = new Map();
+
+/**
+ * Hand in the student's code and close the attempt as a security termination.
+ * Returns the closed session; `{ retry: true }` when the judge failed and the
+ * next sweep tries again; null when this could not hand in (no test found,
+ * staff, the attempt changed twice meanwhile): the caller closes it as before.
+ * `retryFor` 0 = never wait for a failing judge.
+ */
+async function handInTabLimit({ assessmentId, studentId, now, log, retryFor }) {
+  const d = getDeps();
+  const query = { assessmentId: String(assessmentId), studentId: String(studentId), status: 'active' };
+  // Read and claimed together: a page heartbeat in between is tried once more.
+  for (let i = 0; i < 2; i++) {
+    const session = await d.ExamSession.findOne(query).lean();
+    if (!session) return null;
+    const r = await d.handInNow({
+      session, now, log,
+      autoReason: TAB_LIMIT_REASON, closeAs: 'terminated', retryFor, pageReason: TAB_LIMIT_REASON,
+    });
+    if (r && r.action === 'closed') {
+      return (await d.ExamSession.findById(session._id)) || { ...session, status: 'terminated', terminationReason: 'security' };
+    }
+    if (r && r.action === 'retry') return { retry: true };
+    if (!r || r.reason !== 'changed') return null;
+  }
+  return null;
+}
+
+/**
+ * End one attempt whose tab-switch allowance ran out. Returns the closed
+ * session, or null (nothing closed: already closed, or the hand-in is tried
+ * again at the next sweep). `retryFor` 0: the attempt ends now even when its
+ * judge fails (the start route: the student is coming back in).
+ */
+async function endTabLimitAttempt(args) {
+  // A judge can outlast the 30 s sweep, and the student may reopen the test
+  // meanwhile: one ending at a time, a second call waits for it. The start
+  // route (retryFor 0) still ends it if that one left it for a retry.
+  const key = `${args.assessmentId}:${args.studentId}`;
+  const inFlight = ending.get(key);
+  if (inFlight) {
+    const r = await inFlight;
+    if (r || args.retryFor !== 0) return r;
+  }
+  const p = endTabLimitAttemptNow(args);
+  ending.set(key, p);
+  try { return await p; } finally { if (ending.get(key) === p) ending.delete(key); }
+}
+
+async function endTabLimitAttemptNow({ assessmentId, studentId, now = Date.now(), log = console, retryFor = HAND_IN_RETRY_MS }) {
+  try {
+    const handed = await handInTabLimit({ assessmentId, studentId, now, log, retryFor });
+    if (handed && handed.retry) return null;
+    if (handed) {
+      log.info(`[attempt.securityEnd] ended ${assessmentId}/${studentId}: ${TAB_LIMIT_REASON}, code handed in (${handed.tabSwitchCount}/${handed.tabSwitchLimit})`);
+      return handed;
+    }
+  } catch (e) {
+    log.error(`[attempt.securityEnd] ${assessmentId}/${studentId}: code hand-in failed:`, e && e.message);
+  }
+  // Could not hand in: closed with what is stored.
   const closed = await closeAttempt({
     assessmentId, studentId, terminationReason: 'security', reason: TAB_LIMIT_REASON, now,
   });
@@ -189,6 +258,7 @@ async function endDueTabLimitAttempts({ now = Date.now(), log = console } = {}) 
 
 module.exports = {
   GRACE_MS,
+  HAND_IN_RETRY_MS,
   TAB_LIMIT_REASON,
   tabLimitUsedUp,
   tabLimitDue,

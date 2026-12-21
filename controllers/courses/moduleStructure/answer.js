@@ -2,6 +2,27 @@ const User = require('../../../models/UserModel');
 const { isPractice } = require('../../../utils/activityKind');
 const mongoose = require('mongoose');
 const ActivityLog = require('../../../models/ActivityLog');
+const activityLog = require('../../../utils/assessmentActivityLog');
+
+// A test question handed in: the Live Dashboard's Activity log notes it (a
+// You Do test or a We Do assignment; best effort, never fails the submit).
+function logQuestionSubmitted(req, { exerciseId, questionId, category, courseId, submitType, autoSubmitReason }) {
+  if (!exerciseId || (category !== 'You_Do' && category !== 'We_Do')) return;
+  const title = typeof req.body?.questionTitle === 'string' ? req.body.questionTitle.trim().slice(0, 120) : '';
+  const auto = String(submitType || '').toUpperCase() === 'AUTO';
+  void activityLog.record({
+    assessmentId: String(exerciseId),
+    studentId: String(req.user?._id || ''),
+    courseId,
+    type: 'question_submitted',
+    questionId: questionId ? String(questionId) : null,
+    detail: [title, auto ? `auto-submitted${autoSubmitReason ? `: ${String(autoSubmitReason).slice(0, 160)}` : ''}` : '']
+      .filter(Boolean).join(' · '),
+    // The submit carries no system id: the log uses the system holding the
+    // test (the one-system lock).
+    ...activityLog.systemOf(req),
+  });
+}
 // Server-authoritative timer for assessment attempts. Loaded lazily inside
 // `enforceAttemptExpiry` so unit tests / imports don't require it eagerly.
 const ExamSession = require('../../../models/Courses/moduleStructure/ExamSessionModel');
@@ -1107,6 +1128,8 @@ exports.submitAnswer = async (req, res) => {
     const savedExercise = savedExerciseArray?.find(
       ex => ex.exerciseId && ex.exerciseId.toString() === exerciseId
     );
+
+    logQuestionSubmitted(req, { exerciseId, questionId, category, courseId, submitType, autoSubmitReason });
 
     res.status(200).json({
       success: true,
@@ -2652,6 +2675,8 @@ exports.submitMultipleFiles = async (req, res) => {
    
     await user.save();
  
+    logQuestionSubmitted(req, { exerciseId, questionId, category, courseId, submitType, autoSubmitReason });
+
     res.status(200).json({
       success: true,
       message: `Multi-file project submitted successfully${processedFolders.length > 0 ? ` with ${processedFolders.length} folders` : ''}`,

@@ -8,7 +8,13 @@ module.exports = {
       cors: {
         origin: "*",
         methods: ["GET", "POST"]
-      }
+      },
+      // A page whose network went (or whose system switched off) is noticed
+      // within about 10 s instead of socket.io's 45 s: the Live Dashboard
+      // shows the student Offline and their test clock stops
+      // (utils/liveDashboardSocket.js). 18 Dec 2026.
+      pingInterval: 5000,
+      pingTimeout: 5000,
     });
     
     io.on('connection', (socket) => {

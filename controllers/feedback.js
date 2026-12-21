@@ -120,6 +120,7 @@ exports.createFeedback = async (req, res) => {
             questions,
             ratingScale,
             isPublished,
+            isDraft,
             startDate,
             endDate,
             isAnonymousAllowed,
@@ -187,6 +188,7 @@ exports.createFeedback = async (req, res) => {
                 category: q.category || ''
             })),
             // Don't set isPublished/isActive manually - they'll be auto-set
+            isDraft: isDraft === true,
             startDate: startDate || new Date(),
             endDate: endDate || null,
             isAnonymousAllowed: isAnonymousAllowed !== undefined ? isAnonymousAllowed : true,
@@ -232,6 +234,7 @@ exports.updateFeedback = async (req, res) => {
             ratingScale,
             isPublished,  // Can still manually set if needed
             isActive,     // Can still manually set if needed
+            isDraft,      // false finishes a form saved half way
             startDate,
             endDate,
             isAnonymousAllowed,
@@ -315,6 +318,10 @@ exports.updateFeedback = async (req, res) => {
         }
         if (isActive !== undefined) {
             feedback.isActive = isActive;
+        }
+
+        if (isDraft !== undefined) {
+            feedback.isDraft = isDraft === true;
         }
 
         // Auto-apply status based on dates (this will override manual if dates dictate)
@@ -908,6 +915,61 @@ exports.getAllStudentResponsesByCourse = async (req, res) => {
         console.error("Error getting all student responses by course:", error);
         return res.status(500).json({ 
             message: [{ key: "error", value: "Internal server error" }] 
+        });
+    }
+};
+
+// ==================== REMIND STUDENTS (feedback pending) ====================
+// POST /remind/feedback/:id  { studentIds: [...] } — from Student Responses.
+// Staff only. Who can get it, and the two-minute repeat guard, are in
+// utils/feedbackStudentNotify.js (remindFeedbackStudents).
+exports.remindFeedbackStudents = async (req, res) => {
+    try {
+        const { id } = req.params;
+        if (!mongoose.Types.ObjectId.isValid(id)) {
+            return res.status(400).json({
+                message: [{ key: "error", value: "Invalid feedback ID format" }]
+            });
+        }
+        const studentIds = Array.isArray(req.body?.studentIds) ? req.body.studentIds : [];
+        if (studentIds.length === 0) {
+            return res.status(400).json({
+                message: [{ key: "error", value: "Pick at least one student to remind" }]
+            });
+        }
+
+        // userAuth leaves `role` an id; a student must not message classmates.
+        const User = require("../models/UserModel");
+        const me = await User.findById(req.user?._id)
+            .select("role")
+            .populate({ path: "role", select: "originalRole renameRole roleName roleValue" })
+            .lean();
+        if (!me || isStudentUser(me)) {
+            return res.status(403).json({
+                message: [{ key: "error", value: "Only staff can send feedback reminders" }]
+            });
+        }
+
+        const { remindFeedbackStudents } = require("../utils/feedbackStudentNotify");
+        const out = await remindFeedbackStudents(id, studentIds);
+        if (out.error) {
+            return res.status(out.status || 400).json({
+                message: [{ key: "error", value: out.error }]
+            });
+        }
+        return res.status(200).json({
+            message: [{
+                key: "success",
+                value: out.sent > 0
+                    ? `Reminder sent to ${out.sent} student${out.sent === 1 ? "" : "s"}`
+                    : "No reminder sent"
+            }],
+            data: out
+        });
+    } catch (error) {
+        console.error("Error sending feedback reminders:", error);
+        return res.status(500).json({
+            message: [{ key: "error", value: "Internal server error" }]
         });
     }
 };

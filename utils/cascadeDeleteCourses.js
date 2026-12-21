@@ -49,6 +49,7 @@ require("../models/Courses/moduleStructure/pedagogyViewModal");
 require("../models/Courses/moduleStructure/ExamSessionModel");
 require("../models/Courses/moduleStructure/StudentQuestionActivityModel");
 require("../models/Courses/moduleStructure/ScreenViolationModel");
+require("../models/Courses/moduleStructure/AssessmentActivityLogModel");
 require("../models/Courses/moduleStructure/ProctorMessageModel");
 require("../models/Courses/moduleStructure/LiveQuestionModal");
 require("../models/Courses/moduleStructure/StudentResponseSchema");
@@ -227,6 +228,7 @@ async function cascadeDeleteCourses(courseIdsIn, options = {}) {
     await del("examSessions", "ExamSession", { assessmentId: { $in: exerciseIds } });
     await del("questionActivities", "StudentQuestionActivity", { assessmentId: { $in: exerciseIds } });
     await del("screenViolations", "ScreenViolation", { assessmentId: { $in: exerciseIds } });
+    await del("testActivityLogs", "AssessmentActivityLog", { assessmentId: { $in: exerciseIds } });
     await del("proctorMessages", "ProctorMessage", { assessmentId: { $in: exerciseIds } });
     await del("questionDrafts", "QuestionDraft", { exerciseId: { $in: exerciseIds } });
   }
