@@ -16,7 +16,8 @@ const {
     submitStudentResponse, 
     getStudentResponses,
     getAllStudentResponsesByCourse,
-    syncAllFeedbackStatus
+    syncAllFeedbackStatus,
+    remindFeedbackStudents
 } = require("../controllers/feedback");
 
 // ==================== ADMIN/INSTRUCTOR ROUTES ====================
@@ -62,6 +63,9 @@ router.get("/getAll/feedback/questions/:id/responses",   getQuestionResponses);
 
 // Get course feedback statistics
 router.get("/getAll/feedback/statistics/course/:courseId",   getCourseFeedbackStatistics);
+
+// Remind chosen students who haven't answered ("feedback pending" bell + live push)
+router.post("/remind/feedback/:id", userAuth, remindFeedbackStudents);
 
 // ==================== STUDENT ROUTES ====================
 

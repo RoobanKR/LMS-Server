@@ -346,7 +346,16 @@ const feedbackSchema = new mongoose.Schema({
         sentAt: { type: Date, default: null },
         recipients: { type: Number, default: 0 },
         delivered: { type: Number, default: 0 }
-    }
+    },
+    // "Feedback pending" reminders sent from Student Responses
+    // (utils/feedbackStudentNotify.js remindFeedbackStudents): per student,
+    // when the last one went and how many have gone.
+    studentReminders: [{
+        _id: false,
+        studentId: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+        lastAt: { type: Date },
+        count: { type: Number, default: 0 }
+    }]
 });
 
 // Indexes
