@@ -25,6 +25,8 @@ const OVER_MS = 60 * 60 * 1000;
 // A student's viewer asks again every 40 s; silent this long it is closed.
 const STUDENT_GONE_MS = 100 * 1000;
 
+const livePoll = require("./livePoll");
+
 // fileId -> {
 //   staff:    Map<userId, entry>              (see newEntry)
 //   students: Map<userId, { groups, seen }>   who is looking at it
@@ -157,13 +159,18 @@ function classOf(fileId, groups, now) {
     limit,
     playing: counted.some((e) => e.playing && e.position >= limit),
     over: now - Math.max(...here.map((e) => e.activeAt)) > OVER_MS,
+    // Whose live poll its students see (utils/livePoll.js): its trainers first
+    lead: [...leading, ...here.filter((e) => !leading.includes(e))].map((e) => e.userId),
   };
 }
 
-// What a student's viewer needs: how far they may go, or that they are free.
+// What a student's viewer needs: how far they may go, or that they are free;
+// and the code of the live poll its trainer shows from this file, if any.
 function forStudent(fileId, groups, now = Date.now()) {
   const c = classOf(fileId, groups, now);
-  return c && c.on && !c.over ? { held: true, limit: c.limit, playing: c.playing, at: now } : { held: false, at: now };
+  if (!c || !c.on || c.over) return { held: false, at: now };
+  const poll = livePoll.codeFor(fileId, c.lead, now);
+  return { held: true, limit: c.limit, playing: c.playing, at: now, ...(poll ? { poll } : {}) };
 }
 
 // What a trainer's viewer shows: the class's switch and how far its students may go.

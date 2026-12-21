@@ -128,3 +128,7 @@ exports.readClass = async (req, res) => {
     return res.status(500).json(msg("Could not read where the class is"));
   }
 };
+
+// The live poll (livePollController.js) tells a file's students when its
+// trainer's question comes or goes.
+exports.tellEveryone = tellEveryone;

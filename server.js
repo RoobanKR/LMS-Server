@@ -61,6 +61,8 @@ const activityLogRoutes = require('./routes/activityLogRoutes')
 const pptConversionRoutes = require('./routes/courses/pptConversionRoutes');
 const slideExerciseRoutes = require('./routes/courses/slideExerciseRoutes');
 const strictModeRoutes = require('./routes/courses/strictModeRoutes');
+const livePollRoutes = require('./routes/courses/livePollRoutes');
+const { registerLivePollSocket } = require('./controllers/courses/livePollController');
 const testYourSkillsRoutes = require('./routes/courses/moduleStructure/testYourSkillsRoutes');
 const retestRoutes = require('./routes/courses/moduleStructure/retestRoutes');
 const feedbackRoutes = require('./routes/feedbackRoutes');  // Import feedback routes
@@ -247,6 +249,9 @@ io.on('connection', (socket) => {
   // ── Live interactive compiler (compiler:start / :input / :stop) ───────────
   registerCompilerSocket(socket);
 
+  // ── Live poll: the vote page and the trainer's poll window (poll-<code>) ──
+  registerLivePollSocket(socket);
+
   // ── Live MCQ room — teacher joins to receive real-time student events ──────
   socket.on('join-liveq', (liveQuestionId) => {
     if (!liveQuestionId) return;
@@ -342,6 +347,7 @@ app.use("/api/extract-doc", documentExtractionRoutes)
 app.use('/', pptConversionRoutes);
 app.use('/', slideExerciseRoutes);
 app.use('/', strictModeRoutes);
+app.use('/', livePollRoutes);
 app.use("/api/video", videoTranscriptionRoutes);
 app.use('/', progressRoutes);
 app.use('/', activityLogRoutes);
