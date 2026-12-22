@@ -829,6 +829,11 @@ const exerciseSchema = new mongoose.Schema(
     evaluationMethod: { type: evaluationMethodSchema, default: null },
     availabilityPeriod: availabilityPeriodSchema,
     approvalWorkflow: { type: approvalWorkflowSchema, default: null },
+    // Trainer's ⋮ "Hide from students". Declared because We_Do exercises are
+    // hydrated: undeclared, the flag is neither saved nor readable as a property.
+    hiddenFromStudents: { type: Boolean },
+    hiddenFromStudentsAt: { type: Date },
+    hiddenFromStudentsBy: { type: String },
     notificationSettings: { type: notificationSettingsSchema },
     gradeSettings: { type: gradeSettingsSchema },
     additionalOptions: { type: additionalOptionsSchema },

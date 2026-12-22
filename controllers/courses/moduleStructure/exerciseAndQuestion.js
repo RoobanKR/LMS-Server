@@ -12230,8 +12230,9 @@ exports.resolveQuestionQuery = async (req, res) => {
 
 
 // ─── Hide from students / Show to students (assessment card ⋮) ──────────────
-// PUT /you-do/exercise/visibility/:type/:id/:exerciseId   body { subcategory, show }
-// Sets `hiddenFromStudents` on that one You Do exercise wherever it lives: the
+// PUT /you-do/exercise/visibility/:type/:id/:exerciseId   body { subcategory, show, section? }
+// `section` is 'We_Do' or 'You_Do' (default, for clients that don't send it).
+// Sets `hiddenFromStudents` on that one exercise wherever it lives: the
 // shared `pedagogy` or a batch's `batchPedagogy.<batchId>` (found by id, as
 // the approval actions do). Students then never receive it:
 // isExerciseStudentVisible drops it from getAllCoursesData's student scrub,
@@ -12243,11 +12244,15 @@ exports.setYouDoExerciseVisibility = async (req, res) => {
     const { type, id, exerciseId } = req.params;
     const subcategory = req.body?.subcategory || req.query?.subcategory;
     const rawShow = req.body?.show;
+    const section = req.body?.section || 'You_Do';
     if (!modelMap[type]) {
       return res.status(400).json({ message: [{ key: 'error', value: `Invalid entity type: ${type}` }] });
     }
     if (!subcategory || !exerciseId) {
       return res.status(400).json({ message: [{ key: 'error', value: 'subcategory and exerciseId are required' }] });
+    }
+    if (section !== 'We_Do' && section !== 'You_Do') {
+      return res.status(400).json({ message: [{ key: 'error', value: 'section must be We_Do or You_Do' }] });
     }
     if (rawShow === undefined || rawShow === null) {
       return res.status(400).json({ message: [{ key: 'error', value: 'show (true / false) is required' }] });
@@ -12262,9 +12267,9 @@ exports.setYouDoExerciseVisibility = async (req, res) => {
     if (!entity) {
       return res.status(404).json({ message: [{ key: 'error', value: `${type} with ID ${id} not found` }] });
     }
-    const located = locateExerciseContainer(entity, 'You_Do', subcategory, exerciseId);
+    const located = locateExerciseContainer(entity, section, subcategory, exerciseId);
     if (!located) {
-      return res.status(404).json({ message: [{ key: 'error', value: 'Assessment not found' }] });
+      return res.status(404).json({ message: [{ key: 'error', value: section === 'We_Do' ? 'Exercise not found' : 'Assessment not found' }] });
     }
     const { container, basePath, exercises, index, exercise } = located;
 
@@ -12278,17 +12283,17 @@ exports.setYouDoExerciseVisibility = async (req, res) => {
       exercise.hiddenFromStudentsBy = req.user?.email || null;
     }
     exercises[index] = exercise;
-    const map = container.You_Do;
+    const map = container[section];
     if (typeof map.set === 'function') map.set(subcategory, exercises);
     else map[subcategory] = exercises;
-    entity.markModified(`${basePath}.You_Do`);
-    entity.markModified(`${basePath}.You_Do.${subcategory}`);
+    entity.markModified(`${basePath}.${section}`);
+    entity.markModified(`${basePath}.${section}.${subcategory}`);
     entity.updatedBy = req.user?.email || 'system';
     entity.updatedAt = new Date();
     await entity.save();
 
     return res.status(200).json({
-      message: [{ key: 'success', value: show ? 'Students can see this assessment again' : 'Assessment hidden from students' }],
+      message: [{ key: 'success', value: show ? 'Students can see this again' : 'Hidden from students' }],
       data: { exerciseId: String(exerciseId), hiddenFromStudents: !show },
     });
   } catch (err) {
