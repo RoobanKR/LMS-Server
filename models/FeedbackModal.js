@@ -357,7 +357,9 @@ const feedbackSchema = new mongoose.Schema({
         _id: false,
         studentId: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
         lastAt: { type: Date },
-        count: { type: Number, default: 0 }
+        count: { type: Number, default: 0 },
+        claimToken: { type: String },
+        claimedAt: { type: Date }
     }]
 });
 

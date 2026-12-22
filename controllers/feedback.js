@@ -1025,8 +1025,25 @@ exports.remindFeedbackStudents = async (req, res) => {
             });
         }
 
+        // Old clients send only studentIds and retain dashboard-only behavior.
+        const requested = req.body?.channels;
+        if (requested !== undefined && (requested === null || typeof requested !== "object" ||
+            typeof requested.dashboard !== "boolean" || typeof requested.email !== "boolean")) {
+            return res.status(400).json({ message: [{ key: "error", value: "Choose valid delivery methods" }] });
+        }
+        const channels = requested ? { dashboard: requested.dashboard, email: requested.email } : { dashboard: true, email: false };
+        if (!channels.dashboard && !channels.email) {
+            return res.status(400).json({ message: [{ key: "error", value: "Choose at least one delivery method" }] });
+        }
+        const title = typeof req.body?.title === "string" ? req.body.title.trim().replace(/[\r\n]+/g, " ") : undefined;
+        const message = typeof req.body?.message === "string" ? req.body.message.trim() : undefined;
+        if ((req.body?.title !== undefined && (!title || title.length > 160)) ||
+            (req.body?.message !== undefined && (!message || message.length > 2000))) {
+            return res.status(400).json({ message: [{ key: "error", value: "Enter a title and message within the length limits" }] });
+        }
+
         const { remindFeedbackStudents } = require("../utils/feedbackStudentNotify");
-        const out = await remindFeedbackStudents(id, studentIds);
+        const out = await remindFeedbackStudents(id, studentIds, { channels, title, message });
         if (out.error) {
             return res.status(out.status || 400).json({
                 message: [{ key: "error", value: out.error }]

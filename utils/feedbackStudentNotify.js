@@ -265,24 +265,92 @@ const feedbackRemindBlocker = (fb, now = Date.now()) => {
 };
 
 /** The bell row: as "open", titled as a reminder. */
-const buildFeedbackReminder = (fb, courseName, now = new Date()) => {
+const buildFeedbackReminder = (fb, courseName, now = new Date(), content = {}) => {
   const base = buildFeedbackNotification(fb, courseName, now);
   return {
     ...base,
-    title: `Reminder: please fill in "${fb.feedbackTitle || "Feedback"}"`,
+    title: content.title || `Reminder: please fill in "${fb.feedbackTitle || "Feedback"}"`,
+    message: content.message || base.message,
     type: "warning",
     metadata: { ...base.metadata, kind: "feedback_reminder" },
   };
 };
 
-/**
- * Remind `studentIds` about form `feedbackId`. Returns
- * { asked, sent, delivered, skipped: { answered, notInBatch, justReminded } },
- * or { error, status } when the form can't take reminders now.
- */
-async function remindFeedbackStudents(feedbackId, studentIds) {
+const REMIND_CLAIM_TIMEOUT_MS = 10 * 60 * 1000;
+
+// Claim the individual pending student before delivering either channel.
+// This also avoids replacing the entire reminder array when staff send to
+// different students at the same time.
+async function claimReminder(Feedback, feedbackId, studentId, claimToken) {
+  const now = new Date();
+  const base = {
+    _id: feedbackId,
+    isActive: true,
+    isPublished: true,
+    isDraft: { $ne: true },
+    "studentResponses.studentId": { $ne: studentId },
+  };
+  const existing = await Feedback.updateOne(
+    {
+      ...base,
+      studentReminders: { $elemMatch: {
+        studentId,
+        lastAt: { $not: { $gt: new Date(now.getTime() - REMIND_COOLDOWN_MS) } },
+        claimedAt: { $not: { $gt: new Date(now.getTime() - REMIND_CLAIM_TIMEOUT_MS) } },
+      } },
+    },
+    { $set: { "studentReminders.$[reminder].claimToken": claimToken, "studentReminders.$[reminder].claimedAt": now } },
+    { arrayFilters: [{ "reminder.studentId": studentId }] }
+  );
+  if (existing.matchedCount) return true;
+  const created = await Feedback.updateOne(
+    { ...base, "studentReminders.studentId": { $ne: studentId } },
+    { $push: { studentReminders: { studentId, claimToken, claimedAt: now, count: 0 } } }
+  );
+  return !!created.matchedCount;
+}
+
+async function finishReminder(Feedback, feedbackId, studentId, claimToken, success) {
+  const update = {
+    $unset: { "studentReminders.$[reminder].claimToken": "", "studentReminders.$[reminder].claimedAt": "" },
+  };
+  if (success) {
+    update.$set = { "studentReminders.$[reminder].lastAt": new Date() };
+    update.$inc = { "studentReminders.$[reminder].count": 1 };
+  }
+  await Feedback.updateOne(
+    { _id: feedbackId, studentReminders: { $elemMatch: { studentId, claimToken } } },
+    update,
+    { arrayFilters: [{ "reminder.studentId": studentId, "reminder.claimToken": claimToken }] }
+  );
+}
+
+const escapeHtml = (s) => String(s ?? "").replace(/[&<>"']/g, (ch) => (
+  { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]
+));
+
+function feedbackReminderEmail(notification) {
+  let link;
+  try {
+    link = new URL(STUDENT_FEEDBACK_PATH, process.env.BASE_URL || "https://smartclifflms.tech").toString();
+  } catch {
+    link = `https://smartclifflms.tech${STUDENT_FEEDBACK_PATH}`;
+  }
+  return {
+    subject: notification.title,
+    body: `<div style="font-family:Arial,sans-serif;color:#1f2937;line-height:1.6">
+      <h2 style="font-size:18px;margin:0 0 12px">${escapeHtml(notification.title)}</h2>
+      <p style="white-space:pre-wrap;margin:0 0 18px">${escapeHtml(notification.message)}</p>
+      <a href="${escapeHtml(link)}" style="display:inline-block;padding:10px 16px;border-radius:6px;background:#c2540f;color:#fff;text-decoration:none;font-weight:600">Open feedback</a>
+    </div>`,
+  };
+}
+
+/** Deliver selected channels, counting actual successful recipients. */
+async function remindFeedbackStudents(feedbackId, studentIds, options = {}) {
   const Feedback = require("../models/FeedbackModal");
   const User = require("../models/UserModel");
+  const channels = options.channels || { dashboard: true, email: false };
 
   const fb = await Feedback.findById(feedbackId)
     .select("courseId feedbackTitle phase batchName isActive isPublished isDraft startDate endDate questions._id studentResponses.studentId studentReminders")
@@ -308,33 +376,86 @@ async function remindFeedbackStudents(feedbackId, studentIds) {
     if (answered.has(id)) { skipped.answered += 1; continue; }
     if (!reachable.has(id)) { skipped.notInBatch += 1; continue; }
     const prev = last.get(id);
-    if (prev && now.getTime() - time(prev.lastAt) < REMIND_COOLDOWN_MS) { skipped.justReminded += 1; continue; }
+    if (prev && now.getTime() - time(prev.lastAt) < REMIND_COOLDOWN_MS) {
+      skipped.justReminded += 1;
+      continue;
+    }
     to.push(reachable.get(id));
   }
 
-  let delivered = 0;
-  if (to.length) {
-    const notification = { _id: new mongoose.Types.ObjectId(), ...buildFeedbackReminder(fb, courseName, now) };
-    const res = await User.updateMany(
-      { _id: { $in: to } },
-      { $push: { notifications: { $each: [notification], $position: 0 } }, $inc: { unreadNotificationCount: 1 } }
-    );
-    delivered = res.modifiedCount || 0;
-    pushLive(to, notification, fb);
+  const emails = new Map();
+  if (channels.email && to.length) {
+    const users = await User.find({ _id: { $in: to } }).select("_id email").lean();
+    users.forEach((user) => emails.set(String(user._id), user.email));
+  }
+  const mailer = channels.email ? require("./sendEmail") : null;
+  const notification = buildFeedbackReminder(fb, courseName, now, options);
+  const email = channels.email ? feedbackReminderEmail(notification) : null;
+  let sent = 0;
+  const delivery = { dashboard: 0, email: 0, dashboardFailed: 0, emailFailed: 0, missingEmail: 0 };
 
-    const next = new Map(last);
-    to.forEach((id) => {
-      const key = String(id);
-      next.set(key, { studentId: id, lastAt: now, count: (Number(next.get(key)?.count) || 0) + 1 });
-    });
-    await Feedback.updateOne({ _id: fb._id }, { $set: { studentReminders: [...next.values()] } });
+  for (const studentId of to) {
+    const claimToken = String(new mongoose.Types.ObjectId());
+    if (!await claimReminder(Feedback, fb._id, studentId, claimToken)) {
+      if (await Feedback.exists({ _id: fb._id, "studentResponses.studentId": studentId })) skipped.answered += 1;
+      else skipped.justReminded += 1;
+      continue;
+    }
+
+    let success = false;
+    try {
+      if (channels.dashboard) {
+        try {
+          const row = { _id: new mongoose.Types.ObjectId(), ...notification };
+          const result = await User.updateOne(
+            { _id: studentId },
+            { $push: { notifications: { $each: [row], $position: 0 } }, $inc: { unreadNotificationCount: 1 } }
+          );
+          if (result.modifiedCount) {
+            delivery.dashboard += 1;
+            success = true;
+            pushLive([studentId], row, fb);
+          } else delivery.dashboardFailed += 1;
+        } catch (err) {
+          delivery.dashboardFailed += 1;
+          console.warn("[feedback-remind] dashboard failed:", err.message);
+        }
+      }
+
+      if (channels.email) {
+        const address = emails.get(String(studentId));
+        if (typeof address !== "string" || !mailer.isValidEmail(address)) {
+          delivery.missingEmail += 1;
+        } else {
+          try {
+            const result = await mailer.sendEmail({ receiverEmails: address, ...email });
+            if (result?.success) {
+              delivery.email += 1;
+              success = true;
+            } else delivery.emailFailed += 1;
+          } catch (err) {
+            delivery.emailFailed += 1;
+            console.warn("[feedback-remind] email failed:", err.message);
+          }
+        }
+      }
+    } finally {
+      if (success) sent += 1;
+      try {
+        await finishReminder(Feedback, fb._id, studentId, claimToken, success);
+      } catch (err) {
+        // Do not report a delivery as failed merely because tracking could
+        // not be finalized. The pending claim still prevents an immediate resend.
+        console.warn("[feedback-remind] could not finalize reminder:", err.message);
+      }
+    }
   }
 
   console.log(
-    `[feedback-notify] reminder "${fb.feedbackTitle}" course=${fb.courseId} batch="${batchLabelOf(fb) || "all"}" ` +
-    `asked=${wanted.length} sent=${to.length} delivered=${delivered} skipped=${JSON.stringify(skipped)}`
+    `[feedback-notify] reminder "${fb.feedbackTitle}" course=${fb.courseId} asked=${wanted.length} sent=${sent} ` +
+    `dashboard=${delivery.dashboard} email=${delivery.email} skipped=${JSON.stringify(skipped)}`
   );
-  return { asked: wanted.length, sent: to.length, delivered, skipped };
+  return { asked: wanted.length, sent, delivered: delivery.dashboard, channels, delivery, skipped };
 }
 
 /**

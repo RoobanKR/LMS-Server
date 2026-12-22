@@ -68,6 +68,8 @@ router.get("/getAll/feedback/statistics/course/:courseId",   getCourseFeedbackSt
 
 // Remind chosen students who haven't answered ("feedback pending" bell + live push)
 router.post("/remind/feedback/:id", userAuth, remindFeedbackStudents);
+// Channel-aware clients use this endpoint so an old dashboard-only server cannot deliver the wrong channel.
+router.post("/remind/feedback/:id/deliver", userAuth, remindFeedbackStudents);
 
 // Preview attempts are available to authenticated staff, including draft forms.
 router.post("/feedback/:id/preview-response", userAuthOptional, requireUser, refuseStudents, submitPreviewResponse);
