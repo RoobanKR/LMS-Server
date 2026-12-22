@@ -9351,6 +9351,41 @@ exports.uploadQuestionImage = async (req, res) => {
 };
 
 // ─── Upload question file attachment to Supabase ──────────────────────────────
+// Every kind the "Other" question form offers (pdf, docx, xlsx, pptx, image,
+// zip, txt, csv, mp4 — OthersAddQuestionForm SUPPORTED_FILE_TYPES), by file
+// extension. ZIP and video were offered there but refused here.
+const QUESTION_FILE_EXTS = new Set([
+  '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.txt', '.csv',
+  '.jpg', '.jpeg', '.png', '.gif', '.webp', '.zip', '.rar', '.7z', '.mp4', '.mov', '.avi',
+]);
+const QUESTION_FILE_MIME_TO_EXT = {
+  'application/pdf': '.pdf',
+  'application/msword': '.doc',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
+  'application/vnd.ms-excel': '.xls',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx',
+  'application/vnd.ms-powerpoint': '.ppt',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': '.pptx',
+  'text/plain': '.txt',
+  'text/csv': '.csv',
+  'application/csv': '.csv',
+  'image/jpeg': '.jpg',
+  'image/png': '.png',
+  'image/gif': '.gif',
+  'image/webp': '.webp',
+  'video/mp4': '.mp4',
+  'video/quicktime': '.mov',
+  'video/x-msvideo': '.avi',
+  'application/zip': '.zip',
+  'application/x-zip-compressed': '.zip',
+  'application/x-rar-compressed': '.rar',
+  'application/vnd.rar': '.rar',
+  'application/x-7z-compressed': '.7z',
+};
+// The most one file may be, whatever the question allows: express-fileupload's
+// own limit (server.js). The question's smaller limit is checked on the page.
+const QUESTION_FILE_MAX_MB = 100;
+
 exports.uploadQuestionFile = async (req, res) => {
   try {
     const file = req.files?.file;
@@ -9358,62 +9393,26 @@ exports.uploadQuestionFile = async (req, res) => {
       return res.status(400).json({ success: false, message: 'No file provided' });
     }
 
-    const ALLOWED_MIME_TYPES = [
-      'application/pdf',
-      'application/msword',
-      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-      'application/vnd.ms-excel',
-      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-      'application/vnd.ms-powerpoint',
-      'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-      'text/plain',
-      'text/csv',
-      'image/jpeg',
-      'image/png',
-      'image/gif',
-      'image/webp',
-    ];
-
-    if (!ALLOWED_MIME_TYPES.includes(file.mimetype)) {
+    // The name's extension when it is one we take: the browser's MIME type is
+    // empty or generic for .rar / .7z, and Windows calls a .csv an Excel file.
+    // A name without a known extension goes by its MIME type.
+    const nameExt = path.extname(file.name || '').toLowerCase();
+    const correctExt = QUESTION_FILE_EXTS.has(nameExt) ? nameExt : QUESTION_FILE_MIME_TO_EXT[file.mimetype];
+    if (!correctExt) {
       return res.status(400).json({ success: false, message: 'File type not allowed' });
     }
 
-    const MAX_SIZE_BYTES = 20 * 1024 * 1024; // 20 MB
-    if (file.size > MAX_SIZE_BYTES) {
-      return res.status(400).json({ success: false, message: 'File too large (max 20 MB)' });
+    if (file.size > QUESTION_FILE_MAX_MB * 1024 * 1024) {
+      return res.status(400).json({ success: false, message: `File too large (max ${QUESTION_FILE_MAX_MB} MB)` });
     }
 
-    const timestamp = Date.now();
-
-    // ── Always derive the extension from the MIME type (not from the filename).
-    // Filenames can arrive mangled (spaces, encoding quirks, wrong extension) but
-    // the browser MIME type is always reliable.
-    const MIME_TO_EXT = {
-      'application/pdf': '.pdf',
-      'application/msword': '.doc',
-      'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
-      'application/vnd.ms-excel': '.xls',
-      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx',
-      'application/vnd.ms-powerpoint': '.ppt',
-      'application/vnd.openxmlformats-officedocument.presentationml.presentation': '.pptx',
-      'text/plain': '.txt',
-      'text/csv': '.csv',
-      'image/jpeg': '.jpg',
-      'image/png': '.png',
-      'image/gif': '.gif',
-      'image/webp': '.webp',
-      'video/mp4': '.mp4',
-      'video/quicktime': '.mov',
-      'application/zip': '.zip',
-      'application/x-zip-compressed': '.zip',
-    };
-
-    const correctExt = MIME_TO_EXT[file.mimetype] || path.extname(file.name || '').toLowerCase() || '';
     // Strip the (potentially wrong) extension from the original name, keep only the stem
     const rawStem = path.basename(file.name || 'upload', path.extname(file.name || ''));
     const cleanStem = rawStem.replace(/[^a-zA-Z0-9_-]/g, '_').replace(/_+/g, '_').slice(0, 100);
     const cleanName = cleanStem + correctExt;           // e.g. "ProblemStatementsforReact.docx"
-    const fileName = `${timestamp}_${cleanName}`;
+    // Time + a random part: a class uploading "Assignment.pdf" together never
+    // meets on one name (the second upload would be refused).
+    const fileName = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}_${cleanName}`;
     const filePath = `question/others/attachments/${fileName}`;
 
     const { error } = await storage
