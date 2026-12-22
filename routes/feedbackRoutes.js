@@ -1,6 +1,6 @@
 const express = require("express");
 const router = express.Router();
-const { userAuth, userAuthOptional, requireUser, refuseStudents } = require("../middlewares/userAuth");
+const { userAuth, userAuthOptional } = require("../middlewares/userAuth");
 const { 
     getAllFeedback, 
     createFeedback, 
@@ -14,8 +14,6 @@ const {
     getQuestionResponses, 
     getCourseFeedbackStatistics, 
     submitStudentResponse,
-    submitPreviewResponse,
-    getPreviewResponses,
     getStudentResponses,
     getAllStudentResponsesByCourse,
     syncAllFeedbackStatus,
@@ -70,10 +68,6 @@ router.get("/getAll/feedback/statistics/course/:courseId",   getCourseFeedbackSt
 router.post("/remind/feedback/:id", userAuth, remindFeedbackStudents);
 // Channel-aware clients use this endpoint so an old dashboard-only server cannot deliver the wrong channel.
 router.post("/remind/feedback/:id/deliver", userAuth, remindFeedbackStudents);
-
-// Preview attempts are available to authenticated staff, including draft forms.
-router.post("/feedback/:id/preview-response", userAuthOptional, requireUser, refuseStudents, submitPreviewResponse);
-router.get("/feedback/preview-responses", userAuthOptional, requireUser, refuseStudents, getPreviewResponses);
 
 // ==================== STUDENT ROUTES ====================
 

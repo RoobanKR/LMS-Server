@@ -104,7 +104,7 @@ const feedbackQuestionSchema = new mongoose.Schema({
     // 'number' to preserve current behaviour for existing documents.
     ratingStyle: {
         type: String,
-        enum: ['number', 'star', 'emoji'],
+        enum: ['number', 'star', 'emoji', 'slider'],
         default: 'number'
     },
     // For text questions
@@ -165,10 +165,10 @@ const feedbackSchema = new mongoose.Schema({
             default: ['Poor', 'Fair', 'Good', 'Very Good', 'Excellent']
         },
         // Form-level rating type — how the scale is presented (number / star /
-        // emoji). Rating questions added later default to this style.
+        // emoji / slider). Rating questions added later default to this style.
         ratingStyle: {
             type: String,
-            enum: ['number', 'star', 'emoji'],
+            enum: ['number', 'star', 'emoji', 'slider'],
             default: 'number'
         },
         // 'single': every rating question uses ratingStyle. 'custom': each
@@ -179,14 +179,11 @@ const feedbackSchema = new mongoose.Schema({
             default: 'single'
         },
         allowedRatingStyles: {
-            type: [{ type: String, enum: ['number', 'star', 'emoji'] }],
+            type: [{ type: String, enum: ['number', 'star', 'emoji', 'slider'] }],
             default: ['number']
         }
     },
     studentResponses: [studentResponseSchema],
-    // Staff trial submissions are selected only by the authenticated preview
-    // report endpoint. Student statistics and submission limits remain real.
-    previewResponses: { type: [studentResponseSchema], select: false, default: [] },
     statistics: {
         totalStudents: {
             type: Number,
