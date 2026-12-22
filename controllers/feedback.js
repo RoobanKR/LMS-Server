@@ -705,7 +705,8 @@ exports.submitPreviewResponse = async (req, res) => {
             const name = [req.user.firstName, req.user.lastName].filter(Boolean).join(' ') || req.user.email || 'Staff';
             response = feedback.buildStudentResponse(
                 req.user._id, name, req.user.email || '—', answers, false,
-                typeof overallReason === 'string' ? overallReason : ''
+                typeof overallReason === 'string' ? overallReason : '',
+                { requireAll: false }
             );
         } catch (error) {
             return res.status(400).json({ message: [{ key: "error", value: error.message }] });

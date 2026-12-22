@@ -480,9 +480,9 @@ feedbackSchema.methods.hasStudentResponded = function(studentId) {
 // Validate a submission and build the response to store — without storing
 // it. addStudentResponse pushes a first one; a repeat attempt (see
 // submitStudentResponse) writes it over the student's previous response.
-feedbackSchema.methods.buildStudentResponse = function(studentId, studentName, studentEmail, answers, isAnonymous = false, overallReason = '') {
-    // Validate required questions
-    const requiredQuestions = this.questions.filter(q => q.isRequired);
+feedbackSchema.methods.buildStudentResponse = function(studentId, studentName, studentEmail, answers, isAnonymous = false, overallReason = '', { requireAll = true } = {}) {
+    // Validate required questions (a staff preview may answer only a few)
+    const requiredQuestions = requireAll ? this.questions.filter(q => q.isRequired) : [];
     const answeredQuestionTexts = new Set(answers.map(a => a.questionText));
     
     for (const question of requiredQuestions) {
