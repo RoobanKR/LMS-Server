@@ -184,6 +184,9 @@ const feedbackSchema = new mongoose.Schema({
         }
     },
     studentResponses: [studentResponseSchema],
+    // Staff trial submissions are selected only by the authenticated preview
+    // report endpoint. Student statistics and submission limits remain real.
+    previewResponses: { type: [studentResponseSchema], select: false, default: [] },
     statistics: {
         totalStudents: {
             type: Number,

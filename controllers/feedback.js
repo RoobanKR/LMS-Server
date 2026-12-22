@@ -677,6 +677,81 @@ exports.submitStudentResponse = async (req, res) => {
     }
 };
 
+// ==================== STAFF PREVIEW RESPONSES ====================
+exports.submitPreviewResponse = async (req, res) => {
+    try {
+        const { id } = req.params;
+        const { answers, overallReason } = req.body;
+        if (!mongoose.Types.ObjectId.isValid(id) || !Array.isArray(answers) || answers.length === 0) {
+            return res.status(400).json({ message: [{ key: "error", value: "A feedback ID and at least one answer are required" }] });
+        }
+
+        const feedback = await Feedback.findById(id).select('questions');
+        if (!feedback) {
+            return res.status(404).json({ message: [{ key: "error", value: "Feedback not found" }] });
+        }
+
+        const questionTexts = new Set(feedback.questions.map((q) => q.questionText));
+        const answered = new Set();
+        for (const answer of answers) {
+            if (!answer || !questionTexts.has(answer.questionText) || answered.has(answer.questionText)) {
+                return res.status(400).json({ message: [{ key: "error", value: "Invalid or duplicate feedback question" }] });
+            }
+            answered.add(answer.questionText);
+        }
+
+        let response;
+        try {
+            const name = [req.user.firstName, req.user.lastName].filter(Boolean).join(' ') || req.user.email || 'Staff';
+            response = feedback.buildStudentResponse(
+                req.user._id, name, req.user.email || '—', answers, false,
+                typeof overallReason === 'string' ? overallReason : ''
+            );
+        } catch (error) {
+            return res.status(400).json({ message: [{ key: "error", value: error.message }] });
+        }
+
+        // Append atomically, including for repeated previews of a draft form.
+        // The student response array, statistics and publish notifications are
+        // deliberately outside this update.
+        response._id = new mongoose.Types.ObjectId();
+        const result = await Feedback.updateOne({ _id: id }, {
+            $push: { previewResponses: response },
+        }, { runValidators: true });
+        if (!result.matchedCount) {
+            return res.status(404).json({ message: [{ key: "error", value: "Feedback not found" }] });
+        }
+        return res.status(201).json({
+            message: [{ key: "success", value: "Preview feedback saved" }],
+            data: response,
+        });
+    } catch (error) {
+        console.error("Error saving preview feedback:", error);
+        return res.status(500).json({ message: [{ key: "error", value: "Could not save preview feedback" }] });
+    }
+};
+
+exports.getPreviewResponses = async (req, res) => {
+    try {
+        const { courseId } = req.query;
+        if (!mongoose.Types.ObjectId.isValid(courseId)) {
+            return res.status(400).json({ message: [{ key: "error", value: "Valid course ID is required" }] });
+        }
+        const forms = await Feedback.find({ courseId, 'previewResponses.0': { $exists: true } })
+            .select({ _id: 1, previewResponses: 1 })
+            .lean();
+        return res.status(200).json({
+            data: forms.map((form) => ({
+                feedbackId: String(form._id),
+                responses: form.previewResponses || [],
+            })),
+        });
+    } catch (error) {
+        console.error("Error retrieving preview feedback:", error);
+        return res.status(500).json({ message: [{ key: "error", value: "Could not load preview feedback" }] });
+    }
+};
+
 // ==================== GET STUDENT RESPONSES BY OBJECT ID ====================
 exports.getStudentResponses = async (req, res) => {
     try {

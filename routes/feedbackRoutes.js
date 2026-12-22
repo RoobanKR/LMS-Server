@@ -1,6 +1,6 @@
 const express = require("express");
 const router = express.Router();
-const { userAuth, userAuthOptional } = require("../middlewares/userAuth");
+const { userAuth, userAuthOptional, requireUser, refuseStudents } = require("../middlewares/userAuth");
 const { 
     getAllFeedback, 
     createFeedback, 
@@ -13,7 +13,9 @@ const {
     getFeedbackStatistics, 
     getQuestionResponses, 
     getCourseFeedbackStatistics, 
-    submitStudentResponse, 
+    submitStudentResponse,
+    submitPreviewResponse,
+    getPreviewResponses,
     getStudentResponses,
     getAllStudentResponsesByCourse,
     syncAllFeedbackStatus,
@@ -66,6 +68,10 @@ router.get("/getAll/feedback/statistics/course/:courseId",   getCourseFeedbackSt
 
 // Remind chosen students who haven't answered ("feedback pending" bell + live push)
 router.post("/remind/feedback/:id", userAuth, remindFeedbackStudents);
+
+// Preview attempts are available to authenticated staff, including draft forms.
+router.post("/feedback/:id/preview-response", userAuthOptional, requireUser, refuseStudents, submitPreviewResponse);
+router.get("/feedback/preview-responses", userAuthOptional, requireUser, refuseStudents, getPreviewResponses);
 
 // ==================== STUDENT ROUTES ====================
 
