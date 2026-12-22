@@ -93,6 +93,21 @@ app.use('/uploads/storage/ppt-shows', compression());
 // User content lives at STORAGE_DIR, which can be mounted outside the deployed
 // app folder so a code release cannot erase files. The same public URL prefix
 // is used by utils/storage.js when saving database links.
+// The browser asks first (OPTIONS) when a page reads a file with a header of its
+// own. express.static answers that with 405, and the page then never gets the
+// file: since 14 Dec 2026 every PDF / Word file read on a page (X-Payload-Key,
+// Client lib/payloadEncryption.ts) failed that way. These files are readable
+// from any page (Access-Control-Allow-Origin below), so the answer is yes.
+app.options(/^\/uploads\/storage\//, (req, res) => {
+  res.set({
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, HEAD',
+    'Access-Control-Allow-Headers': req.get('Access-Control-Request-Headers') || 'Range',
+    'Access-Control-Max-Age': '86400',
+    Vary: 'Access-Control-Request-Headers',
+  });
+  res.status(204).end();
+});
 app.use('/uploads/storage', express.static(require('./utils/storage').STORAGE_DIR, {
   fallthrough: false,
   dotfiles: 'deny',
