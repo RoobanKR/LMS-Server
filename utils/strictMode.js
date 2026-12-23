@@ -1,7 +1,8 @@
 // ─── Strict mode: how far the class is in a file ────────────────────────────
 // Course Setup › Resource Type › PPT / PDF / Word / Video › Strict mode. While a
-// trainer or admin has such a file open, the students can't go past the slide
-// (page, second of a video) the class has reached. The viewers report here
+// trainer or admin has such a file open, the students' slides and pages are the
+// trainer's own (`place`: forward and back with them), and a video can't be
+// played past the second the class has reached (`limit`). The viewers report here
 // through controllers/courses/strictModeController.js; this file only keeps who
 // has which file open where, and answers how far a student may go.
 //
@@ -52,6 +53,8 @@ const newEntry = (userId, now) => ({
   movedAt: 0, // last move (0 = only opened)
   activeAt: now, // last opened, moved or switched
   tabs: new Map(), // viewer id -> last seen
+  places: new Map(), // viewer id -> the place on show in it
+  lead: "", // …the one the class follows: the last that moved
   closedAt: 0,
 });
 
@@ -92,6 +95,10 @@ const close = (e, at) => {
   e.closedAt = at;
 };
 
+// The slide the class is on. Opening the file a second time (another window or
+// computer) doesn't move the class; moving in that one does.
+const placeOf = (e) => e.places.get(e.tabs.has(e.lead) ? e.lead : [...e.tabs.keys()].pop()) ?? e.position;
+
 // A trainer's viewer says where it is.
 //   who = { userId, groups }   groups: ids of the batches they teach in the
 //                              course; none = not on a batch (an admin): all
@@ -114,7 +121,11 @@ function report(fileId, who, r, now = Date.now()) {
     }
   }
   e.groups = who.groups && who.groups.length ? who.groups.map(String) : null;
-  e.tabs.set(String(r.tab), now);
+  const tab = String(r.tab);
+  const before = e.places.get(tab);
+  if (!e.tabs.has(e.lead) || (before !== undefined && before !== r.position) || typeof r.on === "boolean") e.lead = tab;
+  e.tabs.set(tab, now);
+  e.places.set(tab, r.position);
   if (!r.beat || e.position === null) move(e, r.position, !!r.playing, now);
   if (typeof r.on === "boolean") {
     // Switched on again: the class starts from the slide on show
@@ -131,6 +142,7 @@ function report(fileId, who, r, now = Date.now()) {
 // A trainer's viewer was closed. With the last one the file is free.
 function leave(fileId, userId, tab, now = Date.now()) {
   const e = files.get(String(fileId))?.staff.get(String(userId));
+  e?.places.delete(String(tab));
   if (e && e.tabs.delete(String(tab)) && !e.tabs.size) close(e, now);
 }
 
@@ -152,26 +164,31 @@ function classOf(fileId, groups, now) {
   const lastMove = Math.max(...leading.map((e) => e.movedAt));
   const counted = leading.filter((e) => lastMove - e.movedAt < IDLE_MS);
   const limit = Math.max(...counted.map((e) => Math.max(e.position, reachedOf(e, now))));
+  // Two trainers in the file: the class stays with the one who opened it first,
+  // until the other uses the switch.
+  const leader = [...counted].sort((a, b) => b.switchedAt - a.switchedAt || a.openedAt - b.openedAt)[0];
   return {
     on: used ? used.on : true,
     limit,
+    place: placeOf(leader),
     playing: counted.some((e) => e.playing && e.position >= limit),
     over: now - Math.max(...here.map((e) => e.activeAt)) > OVER_MS,
   };
 }
 
-// What a student's viewer needs: how far they may go, or that they are free.
+// What a student's viewer needs: the slide the class is on (a video: how far
+// they may go), or that they are free.
 function forStudent(fileId, groups, now = Date.now()) {
   const c = classOf(fileId, groups, now);
   if (!c || !c.on || c.over) return { held: false, at: now };
-  return { held: true, limit: c.limit, playing: c.playing, at: now };
+  return { held: true, limit: c.limit, place: c.place, playing: c.playing, at: now };
 }
 
 // What a trainer's viewer shows: the class's switch and how far its students may go.
 function forTrainer(fileId, userId, now = Date.now()) {
   const e = files.get(String(fileId))?.staff.get(String(userId));
   const c = e && classOf(fileId, e.groups, now);
-  return c ? { on: c.on, limit: c.limit, at: now } : null;
+  return c ? { on: c.on, limit: c.limit, place: c.place, at: now } : null;
 }
 
 // A student's viewer has the file open.
@@ -198,7 +215,7 @@ function sweep(now = Date.now()) {
   for (const [fileId, f] of files) {
     for (const [id, e] of f.staff) {
       const lastSeen = Math.max(0, ...e.tabs.values());
-      for (const [tab, seen] of e.tabs) if (now - seen > TAB_GONE_MS) e.tabs.delete(tab);
+      for (const [tab, seen] of e.tabs) if (now - seen > TAB_GONE_MS) { e.tabs.delete(tab); e.places.delete(tab); }
       if (lastSeen && !e.tabs.size) close(e, lastSeen);
       if (!e.tabs.size && now - e.closedAt > KEEP_MS) f.staff.delete(id);
     }
