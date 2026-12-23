@@ -274,7 +274,7 @@ const SHOW_CONTROLLER = `<script type="text/ecmascript"><![CDATA[
     aSlideShow.displaySlide = function (n, skipTransition) {
       // Past either end the player goes on at the other one
       var total = theMetaDoc.nNumberOfSlides, to = n < 0 ? total - 1 : n >= total ? 0 : n;
-      if (limit && to !== nCurSlide && (to >= limit || (stay && to !== limit - 1))) return;
+      if (limit && to !== nCurSlide && (to >= limit || (stay && to !== limit - 1))) return parent.postMessage({ type: 'lms-ppt-blocked' }, '*');
       go.call(aSlideShow, n, skipTransition);
     };
     // "i" lays out every slide as a small picture, the coming ones too

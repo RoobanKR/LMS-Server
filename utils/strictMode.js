@@ -6,6 +6,9 @@
 // through controllers/courses/strictModeController.js; this file only keeps who
 // has which file open where, and answers how far a student may go.
 //
+// Closed, a video is free again; slides and pages stay open up to where the
+// trainer closed them, which the controller keeps in the database.
+//
 // Kept in memory, like the open We Do editors (assignmentPresence.js): there is
 // one server process, and an open viewer reports again every 20 s, so after a
 // restart the class is back within seconds.
@@ -49,6 +52,7 @@ const newEntry = (userId, now) => ({
   since: now, // …since when (a video: since when it plays on without a jump)
   reportedAt: now,
   playing: false,
+  paged: false, // slides or pages, not a video
   reached: 0, // the furthest place the class stayed at
   movedAt: 0, // last move (0 = only opened)
   activeAt: now, // last opened, moved or switched
@@ -102,7 +106,7 @@ const placeOf = (e) => e.places.get(e.tabs.has(e.lead) ? e.lead : [...e.tabs.key
 // A trainer's viewer says where it is.
 //   who = { userId, groups }   groups: ids of the batches they teach in the
 //                              course; none = not on a batch (an admin): all
-//   r   = { tab, position, playing, beat, on, was }
+//   r   = { tab, position, paged, playing, beat, on, was }
 //         beat = nothing new, only "still open"; on = the switch was used;
 //         was = { on, limit } as this viewer last heard it, for a class this
 //         server no longer knows (restarted while the viewer stayed open)
@@ -121,6 +125,7 @@ function report(fileId, who, r, now = Date.now()) {
     }
   }
   e.groups = who.groups && who.groups.length ? who.groups.map(String) : null;
+  e.paged = !!r.paged;
   const tab = String(r.tab);
   const before = e.places.get(tab);
   if (!e.tabs.has(e.lead) || (before !== undefined && before !== r.position) || typeof r.on === "boolean") e.lead = tab;
@@ -139,11 +144,25 @@ function report(fileId, who, r, now = Date.now()) {
   }
 }
 
-// A trainer's viewer was closed. With the last one the file is free.
+// Where to keep the class of a trainer whose viewer went away without the
+// question ("Close at slide 30?"): a closed browser tab, a laptop asleep. Null
+// when there is nothing to keep: a video, strict mode switched off, another
+// trainer leads, an admin only looking, or a file that was just opened.
+const placeToKeep = (fileId, e, now) => {
+  if (!e.paged || !e.groups || !e.movedAt) return null;
+  const c = classOf(fileId, e.groups, now);
+  return c && c.on && c.leader === e.userId ? { userId: e.userId, groups: e.groups, place: c.place } : null;
+};
+
+// A trainer's viewer was closed. Returns the place to keep for its class, if any.
 function leave(fileId, userId, tab, now = Date.now()) {
   const e = files.get(String(fileId))?.staff.get(String(userId));
-  e?.places.delete(String(tab));
-  if (e && e.tabs.delete(String(tab)) && !e.tabs.size) close(e, now);
+  if (!e || !e.tabs.has(String(tab))) return null;
+  const keep = e.tabs.size === 1 ? placeToKeep(fileId, e, now) : null;
+  e.places.delete(String(tab));
+  e.tabs.delete(String(tab));
+  if (!e.tabs.size) close(e, now);
+  return keep;
 }
 
 // The class of the students on `groups` (batch ids; none = any batch): null when
@@ -171,6 +190,8 @@ function classOf(fileId, groups, now) {
     on: used ? used.on : true,
     limit,
     place: placeOf(leader),
+    leader: leader.userId,
+    paged: leader.paged,
     playing: counted.some((e) => e.playing && e.position >= limit),
     over: now - Math.max(...here.map((e) => e.activeAt)) > OVER_MS,
   };
@@ -180,7 +201,9 @@ function classOf(fileId, groups, now) {
 // they may go), or that they are free.
 function forStudent(fileId, groups, now = Date.now()) {
   const c = classOf(fileId, groups, now);
-  if (!c || !c.on || c.over) return { held: false, at: now };
+  if (!c || !c.on || (c.over && !c.paged)) return { held: false, at: now };
+  // Left open for an hour: as if closed there
+  if (c.over) return { held: true, closed: true, limit: c.place, at: now };
   return { held: true, limit: c.limit, place: c.place, playing: c.playing, at: now };
 }
 
@@ -202,19 +225,24 @@ function everyone(fileId, now = Date.now()) {
   const f = files.get(String(fileId));
   if (!f) return { students: [], trainers: [] };
   return {
-    students: [...f.students].map(([userId, s]) => ({ userId, state: forStudent(fileId, s.groups, now) })),
+    students: [...f.students].map(([userId, s]) => ({ userId, groups: s.groups, state: forStudent(fileId, s.groups, now) })),
     trainers: [...f.staff.values()]
       .filter((e) => e.tabs.size)
-      .map((e) => ({ userId: e.userId, state: forTrainer(fileId, e.userId, now) })),
+      .map((e) => ({ userId: e.userId, groups: e.groups, state: forTrainer(fileId, e.userId, now) })),
   };
 }
 
 // Viewers that went silent (browser closed, laptop asleep) are closed, and what
-// nobody looks at any more is forgotten.
+// nobody looks at any more is forgotten. Returns the places to keep.
 function sweep(now = Date.now()) {
+  const keep = [];
   for (const [fileId, f] of files) {
     for (const [id, e] of f.staff) {
       const lastSeen = Math.max(0, ...e.tabs.values());
+      if (lastSeen && now - lastSeen > TAB_GONE_MS) {
+        const k = placeToKeep(fileId, e, now);
+        if (k) keep.push({ fileId, ...k });
+      }
       for (const [tab, seen] of e.tabs) if (now - seen > TAB_GONE_MS) { e.tabs.delete(tab); e.places.delete(tab); }
       if (lastSeen && !e.tabs.size) close(e, lastSeen);
       if (!e.tabs.size && now - e.closedAt > KEEP_MS) f.staff.delete(id);
@@ -222,6 +250,7 @@ function sweep(now = Date.now()) {
     for (const [id, s] of f.students) if (now - s.seen > STUDENT_GONE_MS) f.students.delete(id);
     if (!f.staff.size && !f.students.size) files.delete(fileId);
   }
+  return keep;
 }
 
 module.exports = { report, leave, watch, forStudent, forTrainer, everyone, sweep, files };
