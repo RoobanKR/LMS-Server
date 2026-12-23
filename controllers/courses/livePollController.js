@@ -1,7 +1,6 @@
 const { isStaffUser } = require("../../utils/staffAccess");
 const { isPocUser } = require("../../utils/pocScope");
 const poll = require("../../utils/livePoll");
-const strictClass = require("./strictModeController");
 
 // Live poll (see utils/livePoll.js). The trainer's poll window says what it
 // shows (PUT, signed in); phones read and vote without signing in (GET / POST
@@ -27,11 +26,6 @@ function broadcast(code) {
   else waiting.set(code, setTimeout(send, wait));
 }
 
-// A question from a strict-mode file came or went: its students' viewers hear it.
-const tellFiles = (...fileIds) => {
-  for (const f of new Set(fileIds.filter(Boolean))) strictClass.tellEveryone(f);
-};
-
 // Phones that left are no longer counted; a trainer's window that went away
 // leaves nothing live. Whoever this concerns hears it.
 const SWEEP_MS = 15 * 1000;
@@ -43,12 +37,7 @@ setInterval(() => {
     const st = poll.stateOf(s, undefined, now);
     const short = `${st.here}|${st.question ? st.question.key : ""}`;
     const before = lastSeen.get(code);
-    if (before !== undefined && before !== short) {
-      broadcast(code);
-      // The trainer's window went away: its question is over for the students too
-      const keyBefore = before.split("|")[1];
-      if (keyBefore && !st.question) tellFiles((s.questions.get(keyBefore) || {}).fileId);
-    }
+    if (before !== undefined && before !== short) broadcast(code);
     lastSeen.set(code, short);
   }
   for (const code of lastSeen.keys()) if (!poll.sessions.has(code)) lastSeen.delete(code);
@@ -79,11 +68,9 @@ exports.present = async (req, res) => {
     if (!staff || poc) return res.status(403).json(msg("Only trainers and admins can run a poll"));
     const b = req.body || {};
     const s = poll.claim(req.user._id, b.code);
-    const before = poll.liveFileOf(s);
     if (b.question !== undefined) poll.show(s, b.question);
     poll.setFlags(s, { open: b.open, reveal: b.reveal });
     broadcast(s.code);
-    tellFiles(before, poll.liveFileOf(s));
     return res.json({ data: { ...poll.stateOf(s), tallies: poll.tallies(s) } });
   } catch (err) {
     if (err.status === 400) return res.status(400).json(msg(err.message));

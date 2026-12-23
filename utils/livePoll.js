@@ -1,10 +1,9 @@
-// ─── Live poll: a slide's MCQs voted on from phones, in class ──────────────
-// With strict mode on (utils/strictMode.js), a trainer who goes on from a slide,
-// page or moment of a video that has MCQs gets a poll window with a QR code.
-// Anyone in the room scans it and opens the vote page, without signing in. The
-// trainer starts a question from the window's Questions list; the phones show
-// it, and the window shows the votes as they come. Nobody's name is kept: only
-// how many have the page open and how many picked each option.
+// ─── Live poll: a slide's poll questions voted on from phones, in class ────
+// A trainer who goes on from a slide, page or moment of a video that has a poll
+// (SlidePollModel.js) gets a poll window: the question with its votes on the
+// left, a QR code on the right. Anyone in the room scans it and opens the vote
+// page, without signing in; the students' LMS pages show nothing. Nobody's name
+// is kept: only how many have the page open and how many picked each option.
 //
 // One code per trainer, so a phone that has the page open gets every next
 // question of the class. Kept in memory like strict mode (one server process):
@@ -176,20 +175,6 @@ function tallies(s) {
   return out;
 }
 
-// The code of the poll whose question on show is from this file, among these
-// trainers' polls (the class's own trainers): for its students' viewers.
-function codeFor(fileId, owners, now = Date.now()) {
-  for (const o of owners || []) {
-    const s = sessions.get(byOwner.get(String(o)));
-    const e = liveOf(s, now);
-    if (e && e.fileId === String(fileId)) return s.code;
-  }
-  return null;
-}
-
-// The file of the question on show (null: none).
-const liveFileOf = (s, now = Date.now()) => (liveOf(s, now) || {}).fileId || null;
-
 // Phones that went quiet are no longer counted, and unused codes are forgotten.
 function sweep(now = Date.now()) {
   for (const [code, s] of sessions) {
@@ -201,4 +186,4 @@ function sweep(now = Date.now()) {
   }
 }
 
-module.exports = { claim, get, show, setFlags, join, vote, stateOf, tallies, codeFor, liveFileOf, sweep, sessions, CODE_RE };
+module.exports = { claim, get, show, setFlags, join, vote, stateOf, tallies, sweep, sessions, CODE_RE };

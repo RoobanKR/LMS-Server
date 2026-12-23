@@ -131,7 +131,4 @@ exports.readClass = async (req, res) => {
   }
 };
 
-// The live poll (livePollController.js) tells a file's students when its
-// trainer's question comes or goes.
-exports.tellEveryone = tellEveryone;
 exports.courseOf = courseOf;
