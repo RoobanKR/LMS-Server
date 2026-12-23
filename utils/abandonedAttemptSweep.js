@@ -32,6 +32,7 @@
 
 const mongoose = require('mongoose');
 const attemptClock = require('./attemptClock');
+const { misuseEndOf } = require('./misuseEnd');
 const { classCloseTime, findRetestWindow, resumeDeadline } = require('./youDoWindowGate');
 const { findYouDoExercises, isStaffUser } = require('./youDoStartGate');
 const { isPractice } = require('./activityKind');
@@ -534,6 +535,7 @@ async function handInAttempt({
         submittedAt: new Date(left), lastSubmittedAt: new Date(left),
         usedSeconds, activeSince: null, inProgress: false, isOnline: false,
         autoClosedAt: new Date(now),
+        misuseEnd: terminate ? misuseEndOf({ session, reason: autoReason, security: true, now: left }) : null,
       },
     },
     { new: true },
@@ -559,6 +561,7 @@ async function handInAttempt({
         submitted: true,
         attemptStatus: closedStatus,
         terminationReason: closedReason,
+        misuseEnd: closed.misuseEnd || null,
         durationSeconds: begun != null ? Math.max(0, Math.round((left - begun) / 1000)) : null,
         ...timerSnapshot(closed, now),
       });

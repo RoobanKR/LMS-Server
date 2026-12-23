@@ -57,6 +57,7 @@ async function ownRetestWindow(userId, exerciseId, courseId) {
 }
 const attemptClock = require('../../../utils/attemptClock');
 const securityEnd = require('../../../utils/attemptSecurityEnd');
+const { misuseEndOf, recordReason } = require('../../../utils/misuseEnd');
 const { timerSnapshot } = require('../../../utils/liveDashboardTiming');
 const { attemptsAllowedOf } = require('../../../utils/attemptLimit');
 
@@ -662,6 +663,17 @@ exports.finaliseAttempt = async (req, res) => {
     session.terminationReason = terminationReason === 'timer' ? 'timer'
       : terminationReason === 'security' ? 'security'
       : 'submit';
+    // A security limit ended it: the page hands the test in the same way as at
+    // time-up, only its reason tells them apart. Kept on the attempt for the
+    // Live Dashboard's Terminated list. A page that sent no reason here filed
+    // it with the answers just before.
+    if (session.terminationReason !== 'submit') {
+      const why = typeof autoReason === 'string' && autoReason.trim()
+        ? autoReason.trim()
+        : await recordReason({ User, studentId: userId, exerciseId, session });
+      session.misuseEnd = misuseEndOf({ session, reason: why, security: session.terminationReason === 'security', now: now.getTime() });
+      if (session.misuseEnd) session.terminationReason = 'security';
+    }
     session.submittedAt = now;
     session.inProgress = false;
     session.lastActivityAt = now;
@@ -696,6 +708,7 @@ exports.finaliseAttempt = async (req, res) => {
         submitted: true,
         attemptStatus: 'submitted',
         terminationReason: session.terminationReason,
+        misuseEnd: session.misuseEnd || null,
         durationSeconds: Number.isFinite(sec) && sec >= 0 ? sec : null,
       });
     } catch (e) {

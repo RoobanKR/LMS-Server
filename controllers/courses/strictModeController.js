@@ -18,19 +18,21 @@ const KINDS = ["ppt", "pdf", "word", "video"];
 const COURSE_TTL_MS = 60 * 1000;
 const OFF_TTL_MS = 5 * 1000;
 const courses = new Map();
-const courseOf = async (courseId, kind) => {
+// `flag`: "strictMode", or "whiteboard" (whiteboardController.js reads it here too).
+const courseOf = async (courseId, kind, flag = "strictMode") => {
   const key = String(courseId || "");
   if (!mongoose.Types.ObjectId.isValid(key) || !KINDS.includes(kind)) return null;
   const known = courses.get(key);
-  if (known && Date.now() - known.at < (known.on[kind] ? COURSE_TTL_MS : OFF_TTL_MS)) return known;
+  if (known && Date.now() - known.at < ((flag === "whiteboard" ? known.board : known.on)[kind] ? COURSE_TTL_MS : OFF_TTL_MS)) return known;
   const doc = await CourseStructure.findById(key)
     .select("resourcesType.iDo batchAndParticipants._id batchAndParticipants.archivedBySync batchAndParticipants.users.user batchAndParticipants.users.status")
     .lean();
   if (!doc) return null;
-  const on = {};
+  const on = {}, board = {};
   for (const k of KINDS) {
     const type = doc.resourcesType?.iDo?.[k];
     on[k] = type?.enabled === true && type?.strictMode === true;
+    board[k] = type?.enabled === true && type?.whiteboard === true;
   }
   const batches = new Map();
   for (const b of doc.batchAndParticipants || []) {
@@ -41,7 +43,7 @@ const courseOf = async (courseId, kind) => {
       batches.set(id, [...(batches.get(id) || []), String(b._id)]);
     }
   }
-  const course = { at: Date.now(), on, batchesOf: (userId) => batches.get(String(userId)) || [] };
+  const course = { at: Date.now(), on, board, batchesOf: (userId) => batches.get(String(userId)) || [] };
   courses.set(key, course);
   return course;
 };
@@ -132,3 +134,4 @@ exports.readClass = async (req, res) => {
 // The live poll (livePollController.js) tells a file's students when its
 // trainer's question comes or goes.
 exports.tellEveryone = tellEveryone;
+exports.courseOf = courseOf;
