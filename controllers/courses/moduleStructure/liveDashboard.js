@@ -290,6 +290,10 @@ function fmtActivity(d) {
   }
 }
 
+// Shared with studentFiles.js (Download files): one rule for where an exercise
+// is found and who counts as a student.
+Object.assign(exports, { resolveExercise, isStudentParticipant, plainText });
+
 // ─── GET /api/assessment/live-dashboard ──────────────────────────────────────
 exports.getLiveDashboard = async (req, res) => {
   try {
