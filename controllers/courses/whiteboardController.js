@@ -1,4 +1,7 @@
+const { promisify } = require("util");
+const zlib = require("zlib");
 const User = require("../../models/UserModel");
+const SavedBoard = require("../../models/Courses/WhiteboardModel");
 const { isStaffUser } = require("../../utils/staffAccess");
 const { isPocUser } = require("../../utils/pocScope");
 const wb = require("../../utils/whiteboard");
@@ -8,6 +11,8 @@ const { courseOf } = require("./strictModeController");
 //   trainer   board:open  { courseId, fileId, kind, have }  -> { ok, state }
 //             board:op    { courseId, fileId, op }
 //             board:leave { courseId, fileId }
+//             board:save  { courseId, fileId }                -> { ok, saved }   keep it for the next session
+//             board:discard { courseId, fileId }              -> { ok, saved }   back to what was saved
 //   student   board:watch { courseId, fileId, kind }        -> { ok, state | null }
 //             board:unwatch { courseId, fileId }
 //   from here board:state { fileId, state | null }          whose board, all of it
@@ -25,6 +30,14 @@ const keyOf = (d) => {
 };
 const fileOf = (key) => key.slice(key.indexOf(":") + 1);
 const roomOf = (key, b) => `board-${key}-${b.userId}`;
+
+// What a trainer saved on a file in an earlier session, or null.
+const gzip = promisify(zlib.gzip), gunzip = promisify(zlib.gunzip);
+const whose = (key, userId) => ({ courseId: key.slice(0, key.indexOf(":")), fileId: fileOf(key), userId });
+const readSaved = async (key, userId) => {
+  const doc = await SavedBoard.findOne(whose(key, userId));
+  return doc ? JSON.parse(await gunzip(doc.data)) : null;
+};
 
 // Students looking at a file: key -> Map<socket, { groups, board }>
 const watchers = new Map();
@@ -91,13 +104,17 @@ exports.registerWhiteboardSocket = (socket) => {
   socket.on("board:open", enter(async (key, d, user, course, still) => {
     const [staff, poc] = await Promise.all([isStaffUser(user), isPocUser(user)]);
     if (!staff || poc || !still()) return { ok: false };
+    const kept = wb.has(key, user._id) ? null : await readSaved(key, user._id);
+    if (!still()) return { ok: false };
+    const fresh = !wb.has(key, user._id); // the trainer's other tab may have opened it meanwhile
     const b = wb.open(key, user._id, course.batchesOf(user._id), socket.id);
+    if (fresh && kept) wb.fill(b, kept);
     mine.set(key, b);
     socket.join(roomOf(key, b));
     chooseAll(key);
     // After a dropped connection the viewer usually has everything already
     const same = d.have && d.have.epoch === b.epoch && d.have.rev === b.rev;
-    return { ok: true, same: !!same, state: same ? null : wb.stateOf(b) };
+    return { ok: true, same: !!same, state: same ? null : { ...wb.stateOf(b), saved: b.saved, unsaved: wb.unsaved(b) } };
   }));
 
   socket.on("board:op", (d) => {
@@ -109,6 +126,39 @@ exports.registerWhiteboardSocket = (socket) => {
     socket.to(roomOf(key, b)).emit("board:op", { fileId: fileOf(key), op: op || { a: "none" } });
     if (op?.a === "view") chooseAll(key);
   });
+
+  // The trainer closes the whiteboard: Save or Don't save
+  const settle = (work) => async (d, ack) => {
+    const key = keyOf(d);
+    const b = key && mine.get(key);
+    if (!b) return reply(ack, { ok: false });
+    try {
+      await work(key, b);
+      socket.to(roomOf(key, b)).emit("board:kept", { fileId: fileOf(key), saved: b.saved });
+      return reply(ack, { ok: true, saved: b.saved });
+    } catch (err) {
+      console.error("whiteboard:", err);
+      return reply(ack, { ok: false });
+    }
+  };
+  socket.on("board:save", settle(async (key, b) => {
+    const { pages, view } = wb.stateOf(b), changes = b.changes;
+    const any = Object.keys(pages).length > 0;
+    if (any) {
+      const data = await gzip(JSON.stringify({ boards: view.boards, pages }));
+      await SavedBoard.updateOne(whose(key, b.userId), { $set: { data } }, { upsert: true });
+    } else await SavedBoard.deleteOne(whose(key, b.userId)); // everything was wiped
+    b.saved = any;
+    b.savedAt = changes;
+  }));
+  socket.on("board:discard", settle(async (key, b) => {
+    const kept = await readSaved(key, b.userId);
+    const ops = [{ a: "reset" }, ...Object.entries(kept?.pages || {}).map(([page, items]) => ({ a: "put", page, items })),
+      { a: "view", shown: b.shown, board: 0, boards: kept?.boards || 0, place: b.place }];
+    for (const op of ops) socket.to(roomOf(key, b)).emit("board:op", { fileId: fileOf(key), op: wb.apply(b, op) || { a: "none" } });
+    b.saved = !!kept;
+    b.savedAt = b.changes;
+  }));
 
   socket.on("board:leave", (d) => {
     const key = keyOf(d);

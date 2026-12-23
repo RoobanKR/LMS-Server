@@ -5,8 +5,9 @@
 // it. Who may draw and who sees whose board: whiteboardController.js.
 //
 // Kept in memory, like Strict mode (strictMode.js): there is one server
-// process, and an open viewer sends its drawing again after a restart. Nothing
-// is written to the database.
+// process, and an open viewer sends its drawing again after a restart. Only a
+// drawing the trainer chose to Save goes to the database, for the next session
+// (models/Courses/WhiteboardModel.js).
 
 // Closed (or silent) this long, the drawing is thrown away. Until then a
 // trainer who opens the file again goes on with it.
@@ -42,6 +43,9 @@ const newBoard = (userId, groups) => ({
   activeAt: Date.now(),
   sockets: new Set(),
   closedAt: 0,
+  saved: false, // a drawing of theirs on this file is stored
+  changes: 0, // to the drawing itself
+  savedAt: 0, // `changes` when it was last the same as what is stored
 });
 
 const pointsOf = (list, room) => {
@@ -103,6 +107,7 @@ function apply(b, op, now = Date.now()) {
   b.rev += 1;
   b.activeAt = now;
   if (!op || typeof op !== "object") return null;
+  if (op.a !== "view") b.changes += 1;
   if (op.a === "reset") {
     b.pages.clear();
     b.numbers = 0;
@@ -163,6 +168,18 @@ function close(b, socketId, now = Date.now()) {
   b.closedAt = now;
 }
 
+const has = (key, userId) => !!files.get(key)?.has(String(userId));
+
+// The drawing goes on from what was saved in an earlier session.
+function fill(b, kept) {
+  for (const [page, items] of Object.entries(kept.pages || {})) {
+    if (PAGE.test(page)) for (const raw of items) { const it = cleanItem(raw); if (it) put(b, page, it); }
+  }
+  b.boards = Math.max(b.boards, Math.min(MAX_BOARDS, kept.boards || 0));
+  b.saved = true;
+}
+const unsaved = (b) => b.changes !== b.savedAt;
+
 // Whose board the students on `groups` (batch ids; none = any) see: a trainer
 // of their batch before an admin who has the file open too, and of two the one
 // who drew last. A board whose viewer is gone counts for `graceMs` more: a
@@ -181,4 +198,4 @@ function sweep(now = Date.now()) {
   }
 }
 
-module.exports = { open, close, apply, stateOf, boardFor, sweep, files, KEEP_MS };
+module.exports = { has, fill, unsaved, open, close, apply, stateOf, boardFor, sweep, files, KEEP_MS };
