@@ -270,12 +270,14 @@ function startAssignmentPresenceSweep(io) {
 }
 
 // Recompute completed/notAttempted from per-question activity, persist, broadcast.
+// This attempt's activity only: after an Unlock the retake is a new session,
+// and the old one's rows would count its questions twice.
 async function recomputeAndBroadcast(io, assessmentId, studentId, extra = {}) {
   const session = await ExamSession.findOne({ assessmentId, studentId });
   if (!session) return;
 
-  const completed = await StudentQuestionActivity.countDocuments({ assessmentId, studentId, status: "submitted" });
-  const touched = await StudentQuestionActivity.countDocuments({ assessmentId, studentId, status: { $ne: "pending" } });
+  const completed = await StudentQuestionActivity.countDocuments({ examSessionId: session._id, status: "submitted" });
+  const touched = await StudentQuestionActivity.countDocuments({ examSessionId: session._id, status: { $ne: "pending" } });
   const total = session.totalQuestions || 0;
 
   session.completedCount = completed;

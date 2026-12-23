@@ -30,6 +30,7 @@
 const mongoose = require('mongoose');
 const attemptClock = require('./attemptClock');
 const { timerSnapshot } = require('./liveDashboardTiming');
+const { misuseEndOf } = require('./misuseEnd');
 
 const GRACE_MS = 30 * 1000;
 const HAND_IN_RETRY_MS = 2 * 60 * 1000;
@@ -81,6 +82,7 @@ function tell(closed, now, reason) {
       submitted: true,
       attemptStatus: 'terminated',
       terminationReason: closed.terminationReason,
+      misuseEnd: closed.misuseEnd || null,
       durationSeconds: begun != null ? Math.max(0, Math.round((now - begun) / 1000)) : null,
       ...timerSnapshot(closed, now),
     });
@@ -107,6 +109,8 @@ async function closeAttempt({ assessmentId, studentId, terminationReason = 'secu
   if (!session) return null;
   // Bank the open stretch: usedSeconds = the time the attempt took.
   attemptClock.closeStretch(session, now);
+  // Which rule ended it, for the Live Dashboard's Terminated list.
+  const misuseEnd = terminationReason === 'timer' ? null : misuseEndOf({ session, reason, security: true, now });
   const closed = await ExamSession.findOneAndUpdate(
     { _id: session._id, status: 'active' },
     {
@@ -119,6 +123,7 @@ async function closeAttempt({ assessmentId, studentId, terminationReason = 'secu
         lastActivityAt: new Date(now),
         usedSeconds: session.usedSeconds,
         activeSince: null,
+        misuseEnd,
       },
     },
     { new: true },

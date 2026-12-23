@@ -78,6 +78,21 @@ const examSessionSchema = new mongoose.Schema(
       enum: ["submit", "timer", "security", null],
       default: null,
     },
+    // The security rule that ended the attempt ("Terminated" on the Live
+    // Dashboard), saved as it ends: code (tabSwitch, noFace, multipleFaces,
+    // other), the page's own reason, and the count against the limit. Null:
+    // submitted, timed out, still under way, or ended before this was kept.
+    // See utils/misuseEnd.js.
+    misuseEnd: {
+      type: new mongoose.Schema({
+        code:   { type: String, required: true },
+        reason: { type: String, default: "" },
+        count:  { type: Number, default: null },
+        limit:  { type: Number, default: null },
+        at:     { type: Date, default: null },
+      }, { _id: false }),
+      default: null,
+    },
 
     isOnline:       { type: Boolean, default: true },
     lastActivityAt: { type: Date, default: Date.now },

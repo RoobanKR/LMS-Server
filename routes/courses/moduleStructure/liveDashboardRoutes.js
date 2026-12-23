@@ -6,6 +6,7 @@ const {
   getLiveDashboard,
   getStudentDetails,
   getMessages,
+  sendMessage,
   markMessagesRead,
   getLiveSessionsList,
   getLiveDashboardTimers,
@@ -20,6 +21,8 @@ router.get("/api/assessment/live-dashboard/timers", userAuth, getLiveDashboardTi
 router.post("/api/assessment/acknowledge", userAuth, acknowledgeAssessment);
 router.get("/api/assessment/student-details", userAuth, getStudentDetails);
 router.get("/api/assessment/messages", userAuth, getMessages);
+// Staff → one student: the dashboard's Send Message and Request for Retest.
+router.post("/api/assessment/messages", userAuth, sendMessage);
 // Activity log: the test page's own entries (POST), the dashboard's log (GET,
 // staff only). See utils/assessmentActivityLog.js.
 router.post("/api/assessment/activity-log", userAuth, postActivityLog);
