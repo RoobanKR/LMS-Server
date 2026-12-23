@@ -249,12 +249,12 @@ const SHOW_CONTROLLER = `<script type="text/ecmascript"><![CDATA[
       var more = !!(s && s.aNextEffectEventArray && s.nCurrentEffect < s.aNextEffectEventArray.size());
       return { type: 'lms-ppt-state', slide: cur + 1, total: total, drawn: drawn, more: more,
         canNext: cur < (limit ? Math.min(limit, total) : total) - 1 || more,
-        canPrev: cur > 0 || !!(s && s.hasAnyEffectStarted && s.hasAnyEffectStarted()) };
+        canPrev: (cur > 0 && !(limit && stay)) || !!(s && s.hasAnyEffectStarted && s.hasAnyEffectStarted()) };
     } catch (e) { return null; }
   }
   var last = '';
   function report() {
-    if (limit && nCurSlide >= limit) aSlideShow.displaySlide(limit - 1, true);
+    if (limit && (nCurSlide >= limit || (stay && nCurSlide !== limit - 1))) aSlideShow.displaySlide(limit - 1, true);
     var st = state();
     if (!st || !st.total) return;
     if (drawn) picturesFor(st.slide);
@@ -264,30 +264,33 @@ const SHOW_CONTROLLER = `<script type="text/ecmascript"><![CDATA[
 
   // Strict mode (Course Setup, Resource Type): a student's show goes no further
   // than the class, however they move: our buttons, a click, the keys, the wheel
-  // and links on a slide all end in the player's displaySlide.
-  var limit = 0, guarded = false; // 0 = no limit
+  // and links on a slide all end in the player's displaySlide. With 'stay' it
+  // is on the class's slide only, not on the ones before it either; the click
+  // animations of that slide still play.
+  var limit = 0, stay = false, guarded = false; // 0 = no limit
   function guard() {
     var go = aSlideShow.displaySlide, index = toggleSlideIndex;
     guarded = true;
     aSlideShow.displaySlide = function (n, skipTransition) {
       // Past either end the player goes on at the other one
       var total = theMetaDoc.nNumberOfSlides, to = n < 0 ? total - 1 : n >= total ? 0 : n;
-      if (limit && to >= limit && to !== nCurSlide) return;
+      if (limit && to !== nCurSlide && (to >= limit || (stay && to !== limit - 1))) return;
       go.call(aSlideShow, n, skipTransition);
     };
     // "i" lays out every slide as a small picture, the coming ones too
     toggleSlideIndex = function () { if (!limit || currentMode === INDEX_MODE) index(); };
   }
-  function hold(n) {
+  function hold(n, only) {
     if (!guarded) guard();
     limit = Math.max(0, n | 0);
+    stay = !!only;
     if (limit && currentMode === INDEX_MODE) abandonIndexMode();
     report();
   }
   window.addEventListener('message', function (e) {
     var d = e.data;
     if (!d || d.type !== 'lms-ppt' || typeof aSlideShow === 'undefined' || !aSlideShow) return;
-    if (d.cmd === 'limit') return hold(d.slide);
+    if (d.cmd === 'limit') return hold(d.slide, d.stay);
     if (processingEffect) return;
     var st = state();
     if (!st) return;
