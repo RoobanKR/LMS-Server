@@ -140,6 +140,8 @@ const mappingFileResourceSchema = new mongoose.Schema(
     aiChat: { type: Boolean, default: false },
     aiSummary: { type: Boolean, default: false },
     notes: { type: Boolean, default: false },
+    // PPT / PDF only
+    whiteboard: { type: Boolean, default: false },
     allowedFormats: [{ type: String }],
   },
   { _id: false }

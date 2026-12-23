@@ -63,6 +63,7 @@ const slideExerciseRoutes = require('./routes/courses/slideExerciseRoutes');
 const strictModeRoutes = require('./routes/courses/strictModeRoutes');
 const livePollRoutes = require('./routes/courses/livePollRoutes');
 const { registerLivePollSocket } = require('./controllers/courses/livePollController');
+const { registerWhiteboardSocket } = require('./controllers/courses/whiteboardController');
 const testYourSkillsRoutes = require('./routes/courses/moduleStructure/testYourSkillsRoutes');
 const retestRoutes = require('./routes/courses/moduleStructure/retestRoutes');
 const feedbackRoutes = require('./routes/feedbackRoutes');  // Import feedback routes
@@ -251,6 +252,9 @@ io.on('connection', (socket) => {
 
   // ── Live poll: the vote page and the trainer's poll window (poll-<code>) ──
   registerLivePollSocket(socket);
+
+  // ── Whiteboard: the trainer's drawing on a slide / page, live to the class ──
+  registerWhiteboardSocket(socket);
 
   // ── Live MCQ room — teacher joins to receive real-time student events ──────
   socket.on('join-liveq', (liveQuestionId) => {

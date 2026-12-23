@@ -1444,6 +1444,7 @@ const normalizeResourceConfig = (cfg) => {
       aiChat: Boolean(v.aiChat),
       aiSummary: Boolean(v.aiSummary),
       notes: Boolean(v.notes),
+      whiteboard: (k === "ppt" || k === "pdf") && v.whiteboard === true,
       allowedFormats: cleanStrArray(v.allowedFormats),
     };
   });

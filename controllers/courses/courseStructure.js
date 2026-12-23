@@ -420,6 +420,11 @@ exports.createCourseStructure = async (req, res) => {
           if (raw !== undefined) result[kind][flag] = raw === 'true' || raw === true;
         }
       }
+      // PPT / PDF › Whiteboard (off unless turned on)
+      for (const kind of ['ppt', 'pdf']) {
+        const raw = req.body[`${prefix}[${kind}][whiteboard]`];
+        if (raw !== undefined) result[kind].whiteboard = raw === 'true' || raw === true;
+      }
 
       // Parse image fields
       if (req.body[`${prefix}[image][enabled]`] !== undefined) {
@@ -1001,6 +1006,11 @@ exports.updateCourseStructure = async (req, res) => {
           const raw = req.body[`${prefix}[${kind}][${flag}]`];
           if (raw !== undefined) result[kind][flag] = raw === 'true' || raw === true;
         }
+      }
+      // PPT / PDF › Whiteboard (off unless turned on)
+      for (const kind of ['ppt', 'pdf']) {
+        const raw = req.body[`${prefix}[${kind}][whiteboard]`];
+        if (raw !== undefined) result[kind].whiteboard = raw === 'true' || raw === true;
       }
 
       // Parse image fields
