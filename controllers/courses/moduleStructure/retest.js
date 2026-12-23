@@ -323,6 +323,10 @@ exports.unlockAssessment = async (req, res) => {
       exercisesArray[idx].isLocked = false;
       exercisesArray[idx].lastTestSubmittedAt = null;
       exercisesArray[idx].lateSubmission = false;
+      // Why the previous attempt ended (a security limit, time up) is not the
+      // retake's: left here, it would be read as the reason for this one.
+      exercisesArray[idx].submitType = null;
+      exercisesArray[idx].autoSubmitReason = null;
       exercisesArray[idx].retestWindow = retestWindow;
     } else {
       // No prior submission (e.g. missed the test entirely) — create a fresh entry

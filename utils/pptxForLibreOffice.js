@@ -132,6 +132,14 @@ class Rels {
   }
 }
 
+// The finished copy. Google Slides, LibreOffice and others write a part's size
+// after it and mark the part so; AdmZip writes the sizes in front but leaves the
+// mark, and LibreOffice then can't read the copy of a perfectly good deck.
+function zipBytes(zip) {
+  for (const entry of zip.getEntries()) entry.header.flags_desc = false
+  return zip.toBuffer()
+}
+
 class OfficePackage {
   constructor(buffer) {
     this.zip = new AdmZip(buffer)
@@ -190,7 +198,7 @@ class OfficePackage {
       if (this.zip.getEntry(name)) this.zip.updateFile(name, buf)
       else this.zip.addFile(name, buf)
     }
-    return this.zip.toBuffer()
+    return zipBytes(this.zip)
   }
 }
 
@@ -746,7 +754,7 @@ function svgToPngCopiesOnly(buffer) {
       zip.updateFile(entry.entryName, Buffer.from(xml.replace(SVG_EXT, ''), 'utf8'))
       changed = true
     }
-    return changed ? zip.toBuffer() : buffer
+    return changed ? zipBytes(zip) : buffer
   } catch {
     return buffer
   }

@@ -60,6 +60,11 @@ const progressRoutes = require('./routes/progressRoutes')
 const activityLogRoutes = require('./routes/activityLogRoutes')
 const pptConversionRoutes = require('./routes/courses/pptConversionRoutes');
 const slideExerciseRoutes = require('./routes/courses/slideExerciseRoutes');
+const strictModeRoutes = require('./routes/courses/strictModeRoutes');
+const livePollRoutes = require('./routes/courses/livePollRoutes');
+const slideToolRoutes = require('./routes/courses/slideToolRoutes');
+const { registerLivePollSocket } = require('./controllers/courses/livePollController');
+const { registerWhiteboardSocket } = require('./controllers/courses/whiteboardController');
 const testYourSkillsRoutes = require('./routes/courses/moduleStructure/testYourSkillsRoutes');
 const retestRoutes = require('./routes/courses/moduleStructure/retestRoutes');
 const feedbackRoutes = require('./routes/feedbackRoutes');  // Import feedback routes
@@ -85,9 +90,26 @@ connectDB()
   .catch((err) => console.error("First-login backfill failed:", err.message));
 app.use('/Developers Backup/LMS', express.static('\\\\192.168.1.4\\Developers Backup\\LMS'));
 
+// A PPT slideshow's SVG is text: sent compressed it is about a sixth of its size.
+app.use('/uploads/storage/ppt-shows', compression());
 // User content lives at STORAGE_DIR, which can be mounted outside the deployed
 // app folder so a code release cannot erase files. The same public URL prefix
 // is used by utils/storage.js when saving database links.
+// The browser asks first (OPTIONS) when a page reads a file with a header of its
+// own. express.static answers that with 405, and the page then never gets the
+// file: since 14 Dec 2026 every PDF / Word file read on a page (X-Payload-Key,
+// Client lib/payloadEncryption.ts) failed that way. These files are readable
+// from any page (Access-Control-Allow-Origin below), so the answer is yes.
+app.options(/^\/uploads\/storage\//, (req, res) => {
+  res.set({
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, HEAD',
+    'Access-Control-Allow-Headers': req.get('Access-Control-Request-Headers') || 'Range',
+    'Access-Control-Max-Age': '86400',
+    Vary: 'Access-Control-Request-Headers',
+  });
+  res.status(204).end();
+});
 app.use('/uploads/storage', express.static(require('./utils/storage').STORAGE_DIR, {
   fallthrough: false,
   dotfiles: 'deny',
@@ -101,6 +123,9 @@ app.use('/uploads/storage', express.static(require('./utils/storage').STORAGE_DI
     if (/[\\/]ppt-shows[\\/]/.test(filePath)) {
       res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
       res.setHeader('Cross-Origin-Embedder-Policy', 'credentialless');
+      // Its pictures are named by their content (utils/showPictures.js), so a
+      // browser that has one never needs to ask for it again.
+      if (!/\.(svg|json)$/.test(filePath)) res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
     }
   },
 }));
@@ -189,6 +214,10 @@ socketIO.init(server);
 
 // ─── Attach auth middleware + room handlers to the SAME io instance ───────────
 const io = socketIO.getIO();
+// The notifiers that push live (utils/notificationRouting.js, the evaluation
+// notice in answer.js) look for the server here; it was never set, so their
+// bell rows only showed on the next poll.
+global.io = io;
 initCompiler(io);
 startStatusSyncCron();
 startCodeFilesCleanupCron();
@@ -236,6 +265,12 @@ io.on('connection', (socket) => {
 
   // ── Live interactive compiler (compiler:start / :input / :stop) ───────────
   registerCompilerSocket(socket);
+
+  // ── Live poll: the vote page and the trainer's poll window (poll-<code>) ──
+  registerLivePollSocket(socket);
+
+  // ── Whiteboard: the trainer's drawing on a slide / page, live to the class ──
+  registerWhiteboardSocket(socket);
 
   // ── Live MCQ room — teacher joins to receive real-time student events ──────
   socket.on('join-liveq', (liveQuestionId) => {
@@ -331,6 +366,9 @@ app.use("/api/chat", chatHistoryRoutes);
 app.use("/api/extract-doc", documentExtractionRoutes)
 app.use('/', pptConversionRoutes);
 app.use('/', slideExerciseRoutes);
+app.use('/', strictModeRoutes);
+app.use('/', livePollRoutes);
+app.use('/', slideToolRoutes);
 app.use("/api/video", videoTranscriptionRoutes);
 app.use('/', progressRoutes);
 app.use('/', activityLogRoutes);

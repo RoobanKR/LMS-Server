@@ -171,6 +171,12 @@ const fileResourceSchema = new mongoose.Schema({
   // turned off) and Exercise (programming questions; off unless turned on)
   mcq: { type: Boolean, default: true },
   exercise: { type: Boolean, default: false },
+  // PPT / PDF / Word / Video — while a trainer has the file open, students can't
+  // go past the slide / page / second the class has reached (utils/strictMode.js)
+  strictMode: { type: Boolean, default: false },
+  // PPT / PDF — the trainer can write on the slide / page and on blank boards,
+  // and the students in the class see it live (utils/whiteboard.js)
+  whiteboard: { type: Boolean, default: false },
   allowedFormats: [{ type: String }]
 }, { _id: false });
  

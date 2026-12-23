@@ -411,13 +411,19 @@ exports.createCourseStructure = async (req, res) => {
       }
 
       // PPT / PDF / Video / Word › MCQ (quiz on a slide, page or moment of the
-      // video; on unless turned off) and Exercise (programming questions there;
-      // off unless turned on)
+      // video; on unless turned off), Exercise (programming questions there; off
+      // unless turned on) and Strict mode (students can't go past the class; off
+      // unless turned on)
       for (const kind of ['ppt', 'pdf', 'video', 'word']) {
-        for (const flag of ['mcq', 'exercise']) {
+        for (const flag of ['mcq', 'exercise', 'strictMode']) {
           const raw = req.body[`${prefix}[${kind}][${flag}]`];
           if (raw !== undefined) result[kind][flag] = raw === 'true' || raw === true;
         }
+      }
+      // PPT / PDF › Whiteboard (off unless turned on)
+      for (const kind of ['ppt', 'pdf']) {
+        const raw = req.body[`${prefix}[${kind}][whiteboard]`];
+        if (raw !== undefined) result[kind].whiteboard = raw === 'true' || raw === true;
       }
 
       // Parse image fields
@@ -994,12 +1000,17 @@ exports.updateCourseStructure = async (req, res) => {
         result.word.maxSize = parseFloat(req.body[`${prefix}[word][maxSize]`]);
       }
 
-      // PPT / PDF / Video / Word › MCQ and Exercise (see the create path)
+      // PPT / PDF / Video / Word › MCQ, Exercise and Strict mode (see the create path)
       for (const kind of ['ppt', 'pdf', 'video', 'word']) {
-        for (const flag of ['mcq', 'exercise']) {
+        for (const flag of ['mcq', 'exercise', 'strictMode']) {
           const raw = req.body[`${prefix}[${kind}][${flag}]`];
           if (raw !== undefined) result[kind][flag] = raw === 'true' || raw === true;
         }
+      }
+      // PPT / PDF › Whiteboard (off unless turned on)
+      for (const kind of ['ppt', 'pdf']) {
+        const raw = req.body[`${prefix}[${kind}][whiteboard]`];
+        if (raw !== undefined) result[kind].whiteboard = raw === 'true' || raw === true;
       }
 
       // Parse image fields

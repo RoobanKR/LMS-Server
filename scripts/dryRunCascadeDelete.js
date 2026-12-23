@@ -64,6 +64,7 @@ async function previewCourses(courseIdsIn) {
     await count("examSessions", "ExamSession", { assessmentId: { $in: exerciseIds } });
     await count("questionActivities", "StudentQuestionActivity", { assessmentId: { $in: exerciseIds } });
     await count("screenViolations", "ScreenViolation", { assessmentId: { $in: exerciseIds } });
+    await count("testActivityLogs", "AssessmentActivityLog", { assessmentId: { $in: exerciseIds } });
     await count("proctorMessages", "ProctorMessage", { assessmentId: { $in: exerciseIds } });
     await count("questionDrafts", "QuestionDraft", { exerciseId: { $in: exerciseIds } });
   }

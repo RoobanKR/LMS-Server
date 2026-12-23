@@ -32,6 +32,7 @@
 
 const mongoose = require('mongoose');
 const attemptClock = require('./attemptClock');
+const { misuseEndOf } = require('./misuseEnd');
 const { classCloseTime, findRetestWindow, resumeDeadline } = require('./youDoWindowGate');
 const { findYouDoExercises, isStaffUser } = require('./youDoStartGate');
 const { isPractice } = require('./activityKind');
@@ -72,6 +73,8 @@ function loadDeps() {
     getIO: () => {
       try { const s = require('./socket'); return s.getIO ? s.getIO() : null; } catch { return null; }
     },
+    // The Live Dashboard's Activity log (never throws).
+    recordActivity: (entry) => require('./assessmentActivityLog').record(entry),
   };
 }
 const getDeps = () => deps || (deps = loadDeps());
@@ -323,8 +326,22 @@ const plainTitle = (t) => (typeof t === 'string' ? t : '');
  *   closed — handed in (with `handedIn` = the question whose code was judged)
  *   retry  — the code's hand-in failed; left active for a later run
  *   skip   — not this run (another process got it, staff, ...)
+ *
+ * For an ending the server makes itself (handInNow: the tab-switch limit):
+ *   autoReason — the answer record's reason
+ *   retryFor   — how long a failing judge is tried again before the attempt
+ *                closes with what is stored
+ *   closeAs    — 'terminated': the attempt closes as a security termination
+ *                and the record as terminated and locked, as /exercise/lock
+ *                records one ('submitted' = at time-up, as above)
+ *   pageReason — the student's page may still be open: it is told the
+ *                attempt ended, with this reason, and closes the test
  */
-async function handInAttempt({ session, place, decision, now, dryRun, log }) {
+async function handInAttempt({
+  session, place, decision, now, dryRun, log,
+  autoReason = AUTO_REASON, retryFor = GIVE_UP_MS, closeAs = 'submitted', pageReason = null,
+}) {
+  const terminate = closeAs === 'terminated';
   const d = getDeps();
   const exerciseId = String(session.assessmentId);
   const studentId = String(session.studentId);
@@ -436,7 +453,7 @@ async function handInAttempt({ session, place, decision, now, dryRun, log }) {
     const judged = !handIn.expectsJudging || !!(breakdown && breakdown.method);
     if (!ok || !judged) {
       const why = !ok ? `hand-in ${result.status}: ${JSON.stringify(result.body && result.body.message).slice(0, 200)}` : 'not judged';
-      if (now - firstTry < GIVE_UP_MS) {
+      if (now - firstTry < retryFor) {
         log.warn(`[attempt.abandoned] ${exerciseId}/${studentId}: ${why}, trying again later`);
         return { action: 'retry', reason: why, ...plan };
       }
@@ -458,13 +475,14 @@ async function handInAttempt({ session, place, decision, now, dryRun, log }) {
       const { list, entry } = again;
       const ap = copy.availabilityPeriod || {};
       const end = ms(ap.endDate);
-      entry.status = 'completed';
+      entry.status = terminate ? 'terminated' : 'completed';
+      if (terminate) entry.isLocked = true;
       entry.userAttempts = (entry.userAttempts || 0) + 1;
       entry.testSubmissions = (entry.testSubmissions || 0) + 1;
       entry.lastTestSubmittedAt = new Date(left);
       entry.lateSubmission = !!(ap.cutOffEnabled && end != null && left > end);
       entry.submitType = 'AUTO';
-      entry.autoSubmitReason = AUTO_REASON;
+      entry.autoSubmitReason = String(autoReason || '').slice(0, 300);
       entry.updatedAt = new Date(now);
       if (youDo instanceof Map) youDo.set(again.key, list);
       fresh.markModified(`courses.${ci}.answers.You_Do`);
@@ -506,20 +524,31 @@ async function handInAttempt({ session, place, decision, now, dryRun, log }) {
     log.warn(`[attempt.abandoned] ${exerciseId}/${studentId}: working-time log not closed: ${e && e.message}`);
   }
 
-  // ── Close the attempt, as handed in at time-up ──
+  // ── Close the attempt, as handed in at time-up (or a security ending) ──
+  const closedStatus = terminate ? 'terminated' : 'submitted';
+  const closedReason = terminate ? 'security' : 'timer';
   const closed = await d.ExamSession.findOneAndUpdate(
     { _id: session._id, status: 'active' },
     {
       $set: {
-        status: 'submitted', terminationReason: 'timer',
+        status: closedStatus, terminationReason: closedReason,
         submittedAt: new Date(left), lastSubmittedAt: new Date(left),
         usedSeconds, activeSince: null, inProgress: false, isOnline: false,
         autoClosedAt: new Date(now),
+        misuseEnd: terminate ? misuseEndOf({ session, reason: autoReason, security: true, now: left }) : null,
       },
     },
     { new: true },
   );
   if (!closed) return { action: 'skip', reason: 'closed_meanwhile', ...plan };
+
+  if (typeof d.recordActivity === 'function') {
+    Promise.resolve(d.recordActivity({
+      assessmentId: closed.assessmentId, studentId: closed.studentId, courseId: closed.courseId,
+      type: 'handed_in', at: new Date(now), detail: String(autoReason || ''),
+      deviceId: null, // the server's own doing: from no system
+    })).catch(() => {});
+  }
 
   try {
     const io = d.getIO();
@@ -530,17 +559,40 @@ async function handInAttempt({ session, place, decision, now, dryRun, log }) {
         inProgress: false,
         isOnline: false,
         submitted: true,
-        attemptStatus: 'submitted',
-        terminationReason: 'timer',
+        attemptStatus: closedStatus,
+        terminationReason: closedReason,
+        misuseEnd: closed.misuseEnd || null,
         durationSeconds: begun != null ? Math.max(0, Math.round((left - begun) / 1000)) : null,
         ...timerSnapshot(closed, now),
       });
+      // The page joined this room (student:join_attempt_room); useAttemptSession
+      // marks the attempt ended and the page closes the test.
+      if (pageReason) {
+        io.to(`assessment_${closed.assessmentId}_student_${closed.studentId}`).emit('attempt:ended', {
+          attemptStatus: closedStatus,
+          terminationReason: closedReason,
+          reason: pageReason,
+        });
+      }
     }
   } catch { /* the dashboard catches up on its next load */ }
 
   log.info(`[attempt.abandoned] closed ${exerciseId}/${studentId} (left ${plan.leftAt}, deadline ${plan.deadline})`
     + (plan.handIn ? `, handed in question ${plan.handIn} → ${plan.score}` : ''));
   return { action: 'closed', ...plan };
+}
+
+/**
+ * Hand in active attempt `session` now, whatever its test's close time: the
+ * code of the question the student was on, the answer record and the
+ * attempt's close, as above. For an ending the server makes itself
+ * (utils/attemptSecurityEnd.js: the tab-switch limit); `opts` as
+ * handInAttempt. Returns its result, or `{ action: 'skip', reason }`.
+ */
+async function handInNow({ session, now = Date.now(), log = console, ...opts }) {
+  const place = await resolvePlace(session, new Map());
+  if (!place) return { action: 'skip', reason: 'not_found' };
+  return handInAttempt({ session, place, decision: { until: now }, now, dryRun: false, log, ...opts });
 }
 
 let running = false;
@@ -608,6 +660,7 @@ function startAbandonedAttemptSweep() {
 module.exports = {
   startAbandonedAttemptSweep,
   sweepAbandonedAttempts,
+  handInNow,
   // for tests
   dueDecision,
   draftNeedsHandIn,

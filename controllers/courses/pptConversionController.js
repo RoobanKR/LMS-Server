@@ -1,8 +1,7 @@
 const path = require('path')
 const fs = require('fs-extra')
 const axios = require('axios')
-const { execFile, spawn } = require('child_process')
-const { promisify } = require('util')
+const { spawn } = require('child_process')
 const os = require('os')
 const crypto = require('crypto')
 const { pathToFileURL } = require('url')
@@ -18,6 +17,10 @@ const { storage, publicUrlFor, storagePathFromUrl, readStoredFile, diskPathFor, 
 // it is. The slideshow LibreOffice writes is repaired afterwards so that every
 // picture shows and no layout prompt text does (fixSlideshowSvg).
 const { prepareFile, fixSlideshowSvg } = require('../../utils/pptxForLibreOffice')
+// The slideshow's pictures become files of their own, small ones, so that the
+// first slide shows at once instead of after the whole deck (utils/showPictures.js).
+const { takeOutPicturesOfFile } = require('../../utils/showPictures')
+const { officeFileProblem } = require('../../utils/officeFileCheck')
 
 // Slide images are made again when this changes (PptCache.renderVersion).
 // 2 = made from the prepared copy above.
@@ -28,8 +31,6 @@ const SLIDES_STALE_WAIT_MS = 40000
 // Old slide images are deleted this long after their replacement exists, so a
 // viewer already showing them keeps working.
 const OLD_SLIDES_GRACE_MS = 6 * 60 * 60 * 1000
-
-const execFileAsync = promisify(execFile)
 
 // Where LibreOffice lives differs per machine — a Windows dev box, a Mac, the
 // Linux server — so it is not one hard-coded path (that path failed with
@@ -61,16 +62,76 @@ const LIBREOFFICE_MISSING =
 // and duplicate slide writes when the same deck is requested concurrently.
 const inFlightConversions = new Map()
 
+// At most two decks in LibreOffice at once; the rest wait their turn. Uploading
+// five decks used to start five LibreOffice runs together, and the deck a
+// trainer had open waited for all of them. Who waits in front of a viewer
+// (FIRST) goes before the work an upload starts in the background (LATER).
+// Time spent waiting here is not counted against a run's own time limit.
+const FIRST = 2
+const SOON = 1
+const LATER = 0
+function waitingLine(slots) {
+  const waiting = []
+  let running = 0
+  const next = () => {
+    if (running >= slots || !waiting.length) return
+    let at = 0
+    for (let i = 1; i < waiting.length; i++) if (waiting[i].turn > waiting[at].turn) at = i
+    // Background work never takes the last place: that is for who waits
+    if (waiting[at].turn === LATER && running >= slots - 1) return
+    const { job, resolve, reject } = waiting.splice(at, 1)[0]
+    running++
+    Promise.resolve().then(job).then(resolve, reject).finally(() => { running--; next() })
+  }
+  return {
+    run: (key, turn, job) => new Promise((resolve, reject) => {
+      waiting.push({ key, turn, job, resolve, reject })
+      next()
+    }),
+    // Somebody opened a deck that is still waiting here: it goes first.
+    hurry: (key) => { for (const w of waiting) if (w.key === key) w.turn = FIRST },
+  }
+}
+const libreOffice = waitingLine(2)
+// Making a slideshow's pictures small takes seconds, not minutes, so it doesn't
+// stand in LibreOffice's line: a show made before opens quickly even while big
+// decks are being converted.
+const showPictures = waitingLine(2)
+
+// A LibreOffice profile of its own per run: with the shared profile, a
+// LibreOffice that is already running takes the job over and fails it with
+// "source file could not be loaded" (two decks uploaded together, or one left
+// behind by a timed-out run). Building a profile takes LibreOffice a long first
+// start, so the first one is kept as a template and copied in for later runs.
+async function runWithOwnProfile(tempDir, template, args, timeoutMs) {
+  const profileDir = path.join(tempDir, 'lo-profile')
+  if (await fs.pathExists(template)) await fs.copy(template, profileDir).catch(() => {})
+  const output = await runSoffice(
+    [`-env:UserInstallation=${pathToFileURL(profileDir).href}`, '--headless', '--norestore', ...args],
+    timeoutMs
+  )
+  if (!await fs.pathExists(template)) {
+    // Put in place in one step: a half-copied template would spoil every later run
+    const copy = `${template}-${crypto.randomBytes(4).toString('hex')}`
+    await fs.copy(profileDir, copy).then(() => fs.move(copy, template)).catch(() => fs.remove(copy).catch(() => {}))
+  }
+  return output
+}
+
 // Core pipeline: buffer → LibreOffice PDF → page images → VPS storage → PptCache.
 // Returns { slideImages, totalSlides }. Reusable from the route handler and from
 // background upload-time conversion (pedagogyView.js).
-async function convertDocumentToSlides({ buffer, ext, cacheKey }) {
+// turn: FIRST when somebody waits for the slides, LATER for background work.
+// Without a buffer the deck is read from storage when its turn comes, so decks
+// waiting in line don't sit in memory.
+async function convertDocumentToSlides({ buffer, ext, cacheKey, turn = LATER }) {
   if (cacheKey && inFlightConversions.has(cacheKey)) {
     console.log('⏳ Conversion already in flight — joining existing run')
+    if (turn === FIRST) libreOffice.hurry(cacheKey)
     return inFlightConversions.get(cacheKey)
   }
 
-  const promise = performConversion({ buffer, ext, cacheKey })
+  const promise = libreOffice.run(cacheKey, turn, async () => performConversion({ buffer: buffer || await loadDeck(cacheKey), ext, cacheKey }))
 
   if (cacheKey) {
     inFlightConversions.set(cacheKey, promise)
@@ -81,6 +142,9 @@ async function convertDocumentToSlides({ buffer, ext, cacheKey }) {
 }
 
 async function performConversion({ buffer, ext, cacheKey }) {
+  // Half a file opens nowhere: say so instead of "LibreOffice PDF conversion failed"
+  if (officeFileProblem(buffer, ext)) throw new Error(SHOW_FAILURE_MESSAGES.damaged)
+
   const tempDir = path.join(os.tmpdir(), `ppt_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`)
 
   try {
@@ -91,18 +155,8 @@ async function performConversion({ buffer, ext, cacheKey }) {
 
     // 2. Document → PDF via LibreOffice (works for pptx, docx, doc, ppt, odp, odt, etc.)
     console.log('📄 Converting to PDF via LibreOffice...')
-    try {
-      await execFileAsync(
-        resolveSoffice(),
-        ['--headless', '--convert-to', 'pdf', '--outdir', tempDir, inputPath],
-        { timeout: 120000 }
-      )
-    } catch (err) {
-      // ENOENT = the executable itself was not found. Say that in words the
-      // viewer can show, rather than "spawn …/soffice.exe ENOENT".
-      if (err && err.code === 'ENOENT') throw new Error(LIBREOFFICE_MISSING)
-      throw err
-    }
+    await runWithOwnProfile(tempDir, SHOW_PROFILE_TEMPLATE, ['--convert-to', 'pdf', '--outdir', tempDir, inputPath], 120000)
+      .catch(err => { throw err.showReason === 'timeout' ? new Error('This presentation took longer than 2 minutes to convert. Try again, or upload a smaller copy.') : err })
 
     // LibreOffice names the PDF after the input file stem (presentation.{ext} → presentation.pdf)
     const pdfPath = path.join(tempDir, 'presentation.pdf')
@@ -177,33 +231,64 @@ async function performConversion({ buffer, ext, cacheKey }) {
 // runs on the client origin) and reports the slide back, so slide numbers,
 // slide MCQs and progress keep working. Next plays the next click animation,
 // then moves to the next slide once the slide has none left — like a clicker.
-// Bump SHOW_VERSION when this script or the prepared copy changes, so cached
-// shows are made again. 2 = made from the prepared copy, with the pictures
-// LibreOffice left out put back (pptxForLibreOffice).
-const SHOW_VERSION = 2
+// A stored show gets the current script when it is next opened (renewController).
+// Bump SHOW_VERSION when the prepared copy changes, so cached shows are made
+// again. 2 = made from the prepared copy, with the pictures
+// LibreOffice left out put back (pptxForLibreOffice). 3 = the pictures are
+// files of their own (showPictures), fetched slide by slide.
+const SHOW_VERSION = 3
 const SHOW_CONTROLLER = `<script type="text/ecmascript"><![CDATA[
 (function () {
   function state() {
     try {
+      // A deck of one slide is a plain picture: LibreOffice leaves its player out.
+      if (typeof init !== 'function') return { type: 'lms-ppt-state', slide: 1, total: 1, drawn: drawn, canNext: false, canPrev: false };
       var total = theMetaDoc ? theMetaDoc.nNumberOfSlides : 0;
       var cur = typeof nCurSlide === 'number' ? nCurSlide : 0;
       var s = aSlideShow;
       var more = !!(s && s.aNextEffectEventArray && s.nCurrentEffect < s.aNextEffectEventArray.size());
-      return { type: 'lms-ppt-state', slide: cur + 1, total: total,
-        canNext: cur < total - 1 || more,
+      return { type: 'lms-ppt-state', slide: cur + 1, total: total, drawn: drawn, more: more,
+        canNext: cur < (limit ? Math.min(limit, total) : total) - 1 || more,
         canPrev: cur > 0 || !!(s && s.hasAnyEffectStarted && s.hasAnyEffectStarted()) };
     } catch (e) { return null; }
   }
   var last = '';
   function report() {
+    if (limit && nCurSlide >= limit) aSlideShow.displaySlide(limit - 1, true);
     var st = state();
     if (!st || !st.total) return;
+    if (drawn) picturesFor(st.slide);
     var key = JSON.stringify(st);
     if (key !== last) { last = key; parent.postMessage(st, '*'); }
   }
+
+  // Strict mode (Course Setup, Resource Type): a student's show goes no further
+  // than the class, however they move: our buttons, a click, the keys, the wheel
+  // and links on a slide all end in the player's displaySlide.
+  var limit = 0, guarded = false; // 0 = no limit
+  function guard() {
+    var go = aSlideShow.displaySlide, index = toggleSlideIndex;
+    guarded = true;
+    aSlideShow.displaySlide = function (n, skipTransition) {
+      // Past either end the player goes on at the other one
+      var total = theMetaDoc.nNumberOfSlides, to = n < 0 ? total - 1 : n >= total ? 0 : n;
+      if (limit && to >= limit && to !== nCurSlide) return;
+      go.call(aSlideShow, n, skipTransition);
+    };
+    // "i" lays out every slide as a small picture, the coming ones too
+    toggleSlideIndex = function () { if (!limit || currentMode === INDEX_MODE) index(); };
+  }
+  function hold(n) {
+    if (!guarded) guard();
+    limit = Math.max(0, n | 0);
+    if (limit && currentMode === INDEX_MODE) abandonIndexMode();
+    report();
+  }
   window.addEventListener('message', function (e) {
     var d = e.data;
-    if (!d || d.type !== 'lms-ppt' || typeof aSlideShow === 'undefined' || !aSlideShow || processingEffect) return;
+    if (!d || d.type !== 'lms-ppt' || typeof aSlideShow === 'undefined' || !aSlideShow) return;
+    if (d.cmd === 'limit') return hold(d.slide);
+    if (processingEffect) return;
     var st = state();
     if (!st) return;
     if (d.cmd === 'next' && st.canNext) dispatchEffects(1);
@@ -211,9 +296,92 @@ const SHOW_CONTROLLER = `<script type="text/ecmascript"><![CDATA[
     else if (d.cmd === 'goto') aSlideShow.displaySlide(Math.max(0, Math.min(st.total - 1, (d.slide | 0) - 1)), true);
     report();
   });
+
+  // The pictures are files beside this one, named in data-picture. A browser
+  // paints an SVG page only when all it has asked for is there, so at first just
+  // the opening slide's pictures are asked for. The others follow once that
+  // slide shows (drawn): those of the slide on screen and the next one at once,
+  // the rest a few at a time, the coming slides first.
+  var XLINK = 'http://www.w3.org/1999/xlink';
+  var drawn = false, loading = 0, current = 0;
+  function waiting(node) { return Array.prototype.slice.call(node.querySelectorAll('image[data-picture]')); }
+  function slideAt(n) { return typeof init === 'function' ? theMetaDoc.aMetaSlideSet[n - 1] : null; }
+  // In the slide, in its master page, and in what these point at
+  function picturesOf(slide) {
+    var found = [], seen = {};
+    function look(node) {
+      if (!node) return;
+      [node].concat(Array.prototype.slice.call(node.querySelectorAll('image, use'))).forEach(function (el) {
+        if (el.hasAttribute('data-picture') && found.indexOf(el) < 0) found.push(el);
+        var ref = el.localName === 'use' ? el.getAttributeNS(XLINK, 'href') : '';
+        if (!ref || ref.charAt(0) !== '#' || seen[ref]) return;
+        seen[ref] = true;
+        look(document.getElementById(ref.slice(1)));
+      });
+    }
+    look(slide.slideElement);
+    look(slide.masterPage.element);
+    return found;
+  }
+  function put(el, url) {
+    el.removeAttribute('data-picture');
+    el.setAttributeNS(XLINK, 'xlink:href', url);
+  }
+  function fetchPicture(el) {
+    var url = el.getAttribute('data-picture');
+    if (!url) return; // the same picture, asked for a moment ago
+    var places = waiting(document).filter(function (p) { return p.getAttribute('data-picture') === url; });
+    places.forEach(function (p) { p.removeAttribute('data-picture'); });
+    var picture = new Image();
+    loading++;
+    picture.onload = picture.onerror = function () {
+      loading--;
+      places.forEach(function (p) { put(p, url); });
+      fetchMore();
+    };
+    picture.src = url;
+  }
+  function fetchMore() {
+    while (loading < 4) {
+      var left = waiting(document), here = slideAt(current), next = null;
+      for (var i = 0; here && !next && i < left.length; i++) {
+        if (here.slideElement.compareDocumentPosition(left[i]) & 4) next = left[i]; // 4 = comes after it
+      }
+      if (!next) next = left[0];
+      if (!next) return;
+      fetchPicture(next);
+    }
+  }
+  function picturesFor(n) {
+    if (n === current) return;
+    current = n;
+    [slideAt(n), slideAt(n + 1)].forEach(function (slide) { if (slide) picturesOf(slide).forEach(fetchPicture); });
+    fetchMore();
+  }
+
+  // LibreOffice's player starts on window.onload. All slides are here by now
+  // (this is the file's last script), so it starts at once.
+  if (typeof init === 'function' && window.onload === init) {
+    window.onload = null;
+    try { init(); } catch (e) { window.onload = init; }
+  }
+  var first;
+  try {
+    // With a transition on it, the first slide counts as current only after that
+    first = picturesOf(slideAt((typeof nCurSlide === 'number' ? nCurSlide : theMetaDoc.nStartSlideNumber) + 1));
+  } catch (e) { first = waiting(document); }
+  first.forEach(function (el) { put(el, el.getAttribute('data-picture')); });
+  window.addEventListener('load', function () {
+    // The slide is painted in the next frame, so it shows by the one after that
+    requestAnimationFrame(function () {
+      requestAnimationFrame(function () { drawn = true; report(); });
+    });
+  });
   setInterval(report, 250);
 })();
 ]]></script>`
+// Where the controller of an earlier version starts in a stored show.
+const SHOW_CONTROLLER_START = SHOW_CONTROLLER.slice(0, SHOW_CONTROLLER.indexOf('function state()'))
 
 const SHOW_PROFILE_TEMPLATE = path.join(os.tmpdir(), 'lms-libreoffice-profile')
 
@@ -226,6 +394,8 @@ const SHOW_WAIT_MS = 20000
 
 const VIEWER_HINT = 'Choose Microsoft Office Online viewer or Default for PPT in Course Setup › Resource Type.'
 const SHOW_FAILURE_MESSAGES = {
+  // Surely broken (officeFileCheck): no viewer can open it
+  damaged: 'This file is damaged or only part of it was uploaded, so it can\'t be opened. Upload a complete copy of the file.',
   unreadable: `This PowerPoint file is damaged or incomplete, so it can't be opened. Re-upload a complete copy of the file.`,
   timeout: `This presentation is too large for the LibreOffice viewer — converting it took longer than ${SHOW_TIMEOUT_MS / 60000} minutes. ${VIEWER_HINT}`,
   failed: `LibreOffice couldn't convert this presentation. ${VIEWER_HINT}`,
@@ -243,6 +413,9 @@ function showPathFor(pptUrl, version = SHOW_VERSION) {
   return `ppt-shows/show_${hash}.svg`
 }
 
+// The show's pictures lie in a folder named like it: show_<hash>.svg + show_<hash>/
+const showPicturesFor = (objectPath) => objectPath.replace(/\.svg$/, '')
+
 // Shows (and failure markers) of earlier SHOW_VERSIONs, removed once the
 // current show exists or the deck is removed.
 function olderShowPaths(pptUrl) {
@@ -251,13 +424,63 @@ function olderShowPaths(pptUrl) {
   return paths
 }
 
+// A page that was open before the new show was made still points at the old one,
+// so the old one goes only once the new one is this old.
+const OLD_SHOW_GRACE_MS = 6 * 60 * 60 * 1000
+async function dropOlderShows(pptUrl) {
+  const { mtimeMs } = await fs.stat(diskPathFor(showPathFor(pptUrl)))
+  if (Date.now() - mtimeMs > OLD_SHOW_GRACE_MS) await storage.from('smartlms').remove(olderShowPaths(pptUrl))
+}
+
+// Version 2 shows are the same drawing with the pictures still inside, so this
+// deck's show from then becomes a new one without running LibreOffice again:
+// seconds instead of minutes. null = LibreOffice must run. (Version 3 shows have
+// their pictures outside; they can't be used this way.)
+const SHOW_WITH_PICTURES_INSIDE = 2
+async function readOlderDrawing(pptUrl) {
+  const svg = await fs.readFile(diskPathFor(showPathFor(pptUrl, SHOW_WITH_PICTURES_INSIDE)), 'utf8').catch(() => '')
+  const controller = svg.lastIndexOf(SHOW_CONTROLLER_START)
+  const end = svg.lastIndexOf('</svg>')
+  return controller > 0 && end > controller ? svg.slice(0, controller) + svg.slice(end) : null
+}
+
+// A stored show whose script is from before gets the current one in its place,
+// when it is opened; the drawing and its pictures stay as they are. Only the
+// file's end is read to see whether that is needed.
+const renewedShows = new Set()
+async function renewController(objectPath) {
+  if (renewedShows.has(objectPath)) return
+  const file = diskPathFor(objectPath)
+  const { size } = await fs.stat(file)
+  const tail = Buffer.alloc(Math.min(size, Buffer.byteLength(SHOW_CONTROLLER) + 64))
+  const fd = await fs.open(file, 'r')
+  try { await fs.read(fd, tail, 0, tail.length, size - tail.length) } finally { await fs.close(fd) }
+  if (!tail.toString('utf8').includes(SHOW_CONTROLLER)) {
+    const svg = await fs.readFile(file, 'utf8')
+    const controller = svg.lastIndexOf(SHOW_CONTROLLER_START)
+    const end = svg.lastIndexOf('</svg>')
+    if (controller > 0 && end > controller) {
+      const work = `${file}.${crypto.randomBytes(4).toString('hex')}.in`
+      try {
+        await fs.writeFile(work, svg.slice(0, controller) + SHOW_CONTROLLER + svg.slice(end))
+        await fs.move(work, file, { overwrite: true })
+      } finally { await fs.remove(work).catch(() => {}) }
+    }
+  }
+  renewedShows.add(objectPath)
+}
+
 // A failed deck leaves this marker where its show would be, so reopening it
 // answers with the failure instead of running LibreOffice again. A re-upload
 // is a new URL, so it gets a fresh try.
 const showFailurePathFor = (pptUrl) => showPathFor(pptUrl).replace(/\.svg$/, '.failed.json')
 
 async function readShowFailure(pptUrl) {
-  try { return await fs.readJson(diskPathFor(showFailurePathFor(pptUrl))) } catch { return null }
+  try { return await fs.readJson(diskPathFor(showFailurePathFor(pptUrl))) } catch { /* not failed in this version */ }
+  // Too heavy for LibreOffice before is too heavy now. (A file it could not
+  // read is looked at again: that is quick, and may now say "damaged".)
+  const before = await fs.readJson(diskPathFor(showPathFor(pptUrl, SHOW_WITH_PICTURES_INSIDE).replace(/\.svg$/, '.failed.json'))).catch(() => null)
+  return before && before.reason !== 'unreadable' ? before : null
 }
 
 async function rememberShowFailure(pptUrl, err) {
@@ -320,8 +543,9 @@ async function loadDeck(pptUrl) {
   }
 }
 
-// Deck bytes → LibreOffice SVG slideshow (with the Prev / Next controller) in storage.
-async function convertDocumentToShow({ buffer, ext, objectPath }) {
+// Deck bytes → the SVG slideshow as LibreOffice draws it, repaired.
+async function drawShow({ buffer, ext, objectPath }) {
+  if (officeFileProblem(buffer, ext)) throw showError('damaged', `${buffer.length} bytes, not a whole file`)
   // .pptx / .ppsx / .odp are ZIPs ("PK\3\4"), .ppt is an OLE file. Anything
   // else (an error page from a dead link, say) would only reach LibreOffice
   // as "source file could not be loaded".
@@ -335,20 +559,9 @@ async function convertDocumentToShow({ buffer, ext, objectPath }) {
     await fs.ensureDir(tempDir)
     const inputPath = path.join(tempDir, `presentation.${ext}`)
     await prepareFile(buffer, ext, inputPath)
-    // A LibreOffice profile of its own per run: with the shared profile, a
-    // LibreOffice that is already running (the upload-time slide-image
-    // conversion, or one left behind by a timed-out run) takes the job over
-    // and fails it with "source file could not be loaded". Building a profile
-    // takes LibreOffice a long first start, so the first one is kept as a
-    // template and copied in for every later run.
-    const profileDir = path.join(tempDir, 'lo-profile')
-    if (await fs.pathExists(SHOW_PROFILE_TEMPLATE)) await fs.copy(SHOW_PROFILE_TEMPLATE, profileDir).catch(() => {})
-    const output = await runSoffice(
-      [`-env:UserInstallation=${pathToFileURL(profileDir).href}`, '--headless', '--norestore', '--convert-to', 'svg', '--outdir', tempDir, inputPath]
-    )
-    if (!await fs.pathExists(SHOW_PROFILE_TEMPLATE)) await fs.copy(profileDir, SHOW_PROFILE_TEMPLATE).catch(() => {})
+    const output = await runWithOwnProfile(tempDir, SHOW_PROFILE_TEMPLATE, ['--convert-to', 'svg', '--outdir', tempDir, inputPath])
 
-    let svg = await fs.readFile(path.join(tempDir, 'presentation.svg'), 'utf8').catch(() => '')
+    const svg = await fs.readFile(path.join(tempDir, 'presentation.svg'), 'utf8').catch(() => '')
     if (svg.lastIndexOf('</svg>') < 0) {
       throw showError(/source file could not be loaded/i.test(output) ? 'unreadable' : 'failed', output.trim() || 'LibreOffice made no slideshow file')
     }
@@ -357,35 +570,67 @@ async function convertDocumentToShow({ buffer, ext, objectPath }) {
     // draws layout prompt text ("Subtitle, 20pt") on slides.
     try {
       const fix = fixSlideshowSvg(svg)
-      svg = fix.svg
       if (fix.fixed || fix.left || fix.hidden) console.log(`Slideshow ${objectPath}: ${fix.fixed} missing pictures put back${fix.left ? `, ${fix.left} left as they were` : ''}, ${fix.hidden} layout prompts hidden`)
+      return fix.svg
     } catch (err) {
       console.warn(`Slideshow ${objectPath}: pictures left as LibreOffice wrote them — ${err.message}`)
+      return svg
     }
-    const end = svg.lastIndexOf('</svg>')
-    const { error } = await storage.from('smartlms').upload(objectPath, svg.slice(0, end) + SHOW_CONTROLLER + svg.slice(end))
-    if (error) throw error
-    return { showUrl: publicUrlFor(objectPath) }
   } finally {
     await fs.remove(tempDir).catch(() => {})
   }
 }
 
+// The drawn slideshow → storage: its pictures as small files beside it, the
+// Prev / Next controller inside it. The show itself is put in place last and in
+// one step, since its being there is what tells the viewer it is ready.
+async function storeShow(drawn, objectPath) {
+  const target = diskPathFor(objectPath)
+  const picturesDir = diskPathFor(showPicturesFor(objectPath))
+  const work = `${target}.${crypto.randomBytes(4).toString('hex')}`
+  let svg = drawn
+  try {
+    await fs.ensureDir(path.dirname(target))
+    await fs.writeFile(`${work}.in`, drawn)
+    const took = await takeOutPicturesOfFile(`${work}.in`, `${work}.out`, picturesDir, `${path.basename(picturesDir)}/`)
+    svg = await fs.readFile(`${work}.out`, 'utf8')
+    console.log(`Slideshow ${objectPath}: ${took.pictures} pictures, ${(took.before / 1048576).toFixed(1)} MB → ${(took.after / 1048576).toFixed(1)} MB`)
+  } catch (err) {
+    // Slow to open, but whole: the pictures stay inside the SVG
+    console.warn(`Slideshow ${objectPath}: pictures left inside — ${err.message}`)
+    await fs.remove(picturesDir).catch(() => {})
+  }
+  try {
+    const end = svg.lastIndexOf('</svg>')
+    await fs.writeFile(`${work}.in`, svg.slice(0, end) + SHOW_CONTROLLER + svg.slice(end))
+    await fs.move(`${work}.in`, target, { overwrite: true })
+  } finally {
+    await Promise.all([`${work}.in`, `${work}.out`].map(f => fs.remove(f).catch(() => {})))
+  }
+  return { showUrl: publicUrlFor(objectPath) }
+}
+
 // One LibreOffice run per deck at a time; a request for a deck that is already
 // converting joins that run. A failure that comes from the deck is remembered
 // before the run counts as finished.
-function startShowConversion(pptUrl) {
+function startShowConversion(pptUrl, turn = FIRST) {
   const objectPath = showPathFor(pptUrl)
   const flightKey = `show:${objectPath}`
-  if (inFlightConversions.has(flightKey)) return inFlightConversions.get(flightKey)
+  if (inFlightConversions.has(flightKey)) {
+    if (turn === FIRST) {
+      libreOffice.hurry(flightKey)
+      showPictures.hurry(flightKey)
+    }
+    return inFlightConversions.get(flightKey)
+  }
 
   const promise = (async () => {
-    const buffer = await loadDeck(pptUrl)
-    const m = pptUrl.split('?')[0].match(/\.([a-zA-Z0-9]+)$/)
     try {
-      const result = await convertDocumentToShow({ buffer, ext: m ? m[1].toLowerCase() : 'pptx', objectPath })
-      storage.from('smartlms').remove(olderShowPaths(pptUrl)).catch(() => {})
-      return result
+      const drawn = await readOlderDrawing(pptUrl) || await libreOffice.run(flightKey, turn, async () => {
+        const m = pptUrl.split('?')[0].match(/\.([a-zA-Z0-9]+)$/)
+        return drawShow({ buffer: await loadDeck(pptUrl), ext: m ? m[1].toLowerCase() : 'pptx', objectPath })
+      })
+      return await showPictures.run(flightKey, turn, () => storeShow(drawn, objectPath))
     } catch (err) {
       if (err.showReason) await rememberShowFailure(pptUrl, err).catch(() => {})
       throw err
@@ -397,10 +642,25 @@ function startShowConversion(pptUrl) {
   return promise
 }
 
+/**
+ * An uploaded deck's first opening should not wait, so what its viewer shows is
+ * made right after the upload: on a "LibreOffice" course the slideshow (Course
+ * Setup › Resource Type › PPT › Viewer), then — for every course, as before —
+ * the slide images and the glossary's word map. Runs in the background; the
+ * upload never waits for it or fails because of it.
+ */
+async function prepareDeckForViewing({ url, ext, viewer }) {
+  if (viewer === 'libreoffice') {
+    await startShowConversion(url, SOON).catch(err => console.warn('Background slideshow failed:', err.message))
+  }
+  await convertDocumentToSlides({ ext, cacheKey: url }).catch(err => console.warn('Background slide conversion failed:', err.message))
+}
+
 // POST /api/ppt/convert-show { pptUrl }
 //   200 { success: true, showUrl }   the slideshow is ready
 //   202 { pending: true }            still converting — ask again
-//   422 { failed: true, error }      this deck can't be shown (remembered)
+//   422 { failed: true, reason, error }   this deck can't be shown (remembered);
+//       reason 'damaged' = no viewer can open this file
 async function convertPptToShow(req, res) {
   const pptUrl = req.body?.pptUrl
   if (!pptUrl) return res.status(400).json({ success: false, error: 'pptUrl is required' })
@@ -408,11 +668,13 @@ async function convertPptToShow(req, res) {
   try {
     const objectPath = showPathFor(pptUrl)
     if (await fs.pathExists(diskPathFor(objectPath))) {
+      dropOlderShows(pptUrl).catch(() => {})
+      await renewController(objectPath).catch(err => console.warn(`Slideshow ${objectPath}: script not renewed — ${err.message}`))
       return res.json({ success: true, showUrl: publicUrlFor(objectPath), fromCache: true })
     }
     const failure = await readShowFailure(pptUrl)
     if (failure) {
-      return res.status(422).json({ success: false, failed: true, error: SHOW_FAILURE_MESSAGES[failure.reason] || SHOW_FAILURE_MESSAGES.failed })
+      return res.status(422).json({ success: false, failed: true, reason: failure.reason, error: SHOW_FAILURE_MESSAGES[failure.reason] || SHOW_FAILURE_MESSAGES.failed })
     }
 
     let timer
@@ -424,7 +686,7 @@ async function convertPptToShow(req, res) {
     res.json({ success: true, showUrl: result.showUrl })
   } catch (err) {
     if (!err.showReason) console.error('❌ PPT slideshow conversion error:', err.message)
-    res.status(err.showReason ? 422 : 500).json({ success: false, failed: !!err.showReason, error: err.message })
+    res.status(err.showReason ? 422 : 500).json({ success: false, failed: !!err.showReason, reason: err.showReason, error: err.message })
   }
 }
 
@@ -517,16 +779,7 @@ async function convertDocumentToPdf({ buffer, ext, objectPath, url }) {
     await fs.ensureDir(tempDir)
     const inputPath = path.join(tempDir, `document.${inputExt}`)
     await prepareFile(buffer, inputExt, inputPath)
-    // A profile of its own per run (copied from a kept template, as the
-    // slideshow does), so two runs — or a LibreOffice left running — never
-    // take each other's job.
-    const profileDir = path.join(tempDir, 'lo-profile')
-    if (await fs.pathExists(DOC_PROFILE_TEMPLATE)) await fs.copy(DOC_PROFILE_TEMPLATE, profileDir).catch(() => {})
-    const output = await runSoffice(
-      [`-env:UserInstallation=${pathToFileURL(profileDir).href}`, '--headless', '--norestore', '--convert-to', 'pdf', '--outdir', tempDir, inputPath],
-      DOC_PDF_TIMEOUT_MS
-    )
-    if (!await fs.pathExists(DOC_PROFILE_TEMPLATE)) await fs.copy(profileDir, DOC_PROFILE_TEMPLATE).catch(() => {})
+    const output = await runWithOwnProfile(tempDir, DOC_PROFILE_TEMPLATE, ['--convert-to', 'pdf', '--outdir', tempDir, inputPath], DOC_PDF_TIMEOUT_MS)
 
     const pdf = await fs.readFile(path.join(tempDir, 'document.pdf')).catch(() => null)
     if (!pdf || pdf.subarray(0, 5).toString('latin1') !== '%PDF-') {
@@ -613,6 +866,7 @@ async function convertDocToPdf(req, res) {
 // pile up. Safe to fire-and-forget.
 async function cleanupConvertedSlides(pptUrl) {
   if (!pptUrl) return
+  fs.remove(diskPathFor(showPicturesFor(showPathFor(pptUrl)))).catch(() => {})
   storage.from('smartlms').remove([showPathFor(pptUrl), showFailurePathFor(pptUrl), ...olderShowPaths(pptUrl), docPdfPathFor(pptUrl), docPdfFailurePathFor(pptUrl)]).catch(() => {})
   const cached = await PptCache.findOneAndDelete({ pptUrl })
   if (cached) await removeSlideImages(cached.slideImages)
@@ -683,7 +937,7 @@ async function convertPptToImages(req, res) {
       }
     }
 
-    const conversion = convertDocumentToSlides({ buffer, ext, cacheKey })
+    const conversion = convertDocumentToSlides({ buffer, ext, cacheKey, turn: FIRST })
     let result
     if (stale) {
       let timer
@@ -708,4 +962,4 @@ async function convertPptToImages(req, res) {
   }
 }
 
-module.exports = { convertPptToImages, convertDocumentToSlides, cleanupConvertedSlides, convertPptToShow, convertDocToPdf, startDocPdfConversion, isDocFile }
+module.exports = { convertPptToImages, convertDocumentToSlides, cleanupConvertedSlides, convertPptToShow, convertDocToPdf, startDocPdfConversion, isDocFile, prepareDeckForViewing }

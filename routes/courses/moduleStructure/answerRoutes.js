@@ -22,6 +22,11 @@ const {
   approveResume,
   rejectResume,
 } = require("../../../controllers/courses/moduleStructure/attemptController");
+const {
+  claimExamDevice,
+  releaseExamDevice,
+  listExamDeviceLocks,
+} = require("../../../controllers/courses/moduleStructure/examDeviceLockController");
 const { userAuth } = require("../../../middlewares/userAuth");
 
 const {
@@ -46,6 +51,11 @@ router.post("/courses/attempt/restart-mock", userAuth, restartMockAttempt);
 router.post("/courses/attempt/request-resume", userAuth, requestResume);
 router.post("/courses/attempt/approve-resume", userAuth, approveResume);
 router.post("/courses/attempt/reject-resume", userAuth, rejectResume);
+// One system per test (We Do and You Do): the open test page claims it, any
+// other system the student logs in on is refused. See utils/examDeviceLock.js.
+router.post("/courses/attempt/device-claim", userAuth, claimExamDevice);
+router.post("/courses/attempt/device-release", userAuth, releaseExamDevice);
+router.get("/courses/attempt/device-locks", userAuth, listExamDeviceLocks);
 
 router.get("/users/answer/:courseId", userAuth, getAllUsers);
 

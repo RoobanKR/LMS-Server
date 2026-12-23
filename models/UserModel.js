@@ -633,7 +633,9 @@ const notificationSchema = new mongoose.Schema({
     // enum keeps the historical rows valid and lets future notifications
     // point at the right entity type instead of getting misfiled as
     // 'assignment'.
-    enum: ['course', 'assignment', 'exercise', 'question', 'announcement', 'enrollment', 'system'],
+    // 'feedback': a feedback form opened for the student's batch
+    // (utils/feedbackStudentNotify.js).
+    enum: ['course', 'assignment', 'exercise', 'question', 'announcement', 'enrollment', 'system', 'feedback'],
     default: 'enrollment'
   },
   relatedEntityId: {

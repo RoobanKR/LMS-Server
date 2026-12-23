@@ -18,6 +18,9 @@ const { trialIdsOf } = require("../../../utils/trialUsers");
 const AssessmentAcknowledgement = require("../../../models/Courses/moduleStructure/AssessmentAcknowledgementModel");
 const { timerSnapshot, countedAcknowledgement } = require("../../../utils/liveDashboardTiming");
 const socketIO = require("../../../utils/socket");
+const activityLog = require("../../../utils/assessmentActivityLog");
+const { misuseEnds } = require("../../../utils/misuseEnd");
+const { isStaffUser } = require("../../../utils/staffAccess");
 
 // A batch's `users[]` is NOT a student list. Enrolling staff there is
 // deliberate — a trainer serves several batches and attendance's role
@@ -243,6 +246,16 @@ function seedProgressFromAnswers(entry, totalQuestions) {
   };
 }
 
+// Unlocked, and the retake not begun: the record holds only the previous
+// attempt's answers (kept to pre-fill the retake), so the row reads Not
+// Started again instead of Started (or Completed, once the window closed).
+function isAwaitingRetake(entry) {
+  const unlockedAt = entry?.retestWindow?.unlockedAt ? new Date(entry.retestWindow.unlockedAt).getTime() : NaN;
+  if (!Number.isFinite(unlockedAt)) return false;
+  if ((entry.testSubmissions || 0) > 0 || String(entry.status || "") !== "in-progress") return false;
+  return !(entry.questions || []).some((q) => new Date(q?.submittedAt || 0).getTime() > unlockedAt);
+}
+
 // Duration (seconds) a student spent on the assessment = submit − start.
 // Prefer the live ExamSession (joinedAt → submittedAt); fall back to the
 // authoritative closed `exercise_start` ActivityLog (details.duration); last
@@ -276,6 +289,10 @@ function fmtActivity(d) {
     return "—";
   }
 }
+
+// Shared with studentFiles.js (Download files): one rule for where an exercise
+// is found and who counts as a student.
+Object.assign(exports, { resolveExercise, isStudentParticipant, plainText });
 
 // ─── GET /api/assessment/live-dashboard ──────────────────────────────────────
 exports.getLiveDashboard = async (req, res) => {
@@ -426,6 +443,19 @@ exports.getLiveDashboard = async (req, res) => {
       if (!durationByStudent.has(sid)) durationByStudent.set(sid, log.details?.duration);
     }
 
+    // Ended by a security rule, and which one (utils/misuseEnd.js).
+    const misuseByStudent = await misuseEnds({
+      assessmentId,
+      rows: participants.map((u) => {
+        const id = u._id.toString();
+        return {
+          studentId: id,
+          session: sessionByStudent.get(id) || null,
+          entry: findPersistedExerciseEntry(userById.get(id) || {}, courseId, assessmentId, resolvedCategory),
+        };
+      }),
+    });
+
   const students = participants.map((u) => {
   const id = u._id.toString();
 
@@ -447,6 +477,7 @@ exports.getLiveDashboard = async (req, res) => {
     // never renders "—" for a legitimately enrolled learner.
     studentDisplayId: u.rollNumber || u.userId || "",
     acknowledgedAt: ackByStudent.get(id) || null,
+    misuseEnd: misuseByStudent.get(id) || null,
   };
   if (session) {
     const completed = session.completedCount || 0;
@@ -497,6 +528,15 @@ exports.getLiveDashboard = async (req, res) => {
       terminationReason:
         session.terminationReason || null,
 
+      // Security › Prevent Tab Switching: how often the test tab was left.
+      tabSwitchCount: session.tabSwitchCount || 0,
+      tabSwitchLimit: session.tabSwitchLimit ?? null,
+      lastTabSwitchAt: session.lastTabSwitchAt || null,
+      // Other security settings: tries by kind, and the latest one.
+      securityViolations: session.securityViolations || {},
+      lastViolationAt: session.lastViolationAt || null,
+      lastViolationType: session.lastViolationType || null,
+
       // Timer column: started time + the student's own clock right now.
       ...timerSnapshot(session, nowMs),
     };
@@ -516,6 +556,8 @@ exports.getLiveDashboard = async (req, res) => {
 
   return {
     ...basicStudentInfo,
+
+    ...(isAwaitingRetake(entry) ? { awaitingRetake: true } : {}),
 
     totalQuestions,
 
@@ -701,6 +743,9 @@ exports.acknowledgeAssessment = async (req, res) => {
       if (!e || e.code !== 11000) throw e;
       doc = await AssessmentAcknowledgement.findOneAndUpdate(filter, { $set: update.$set }, { new: true }).lean();
     }
+    void activityLog.record({
+      assessmentId: id, studentId, courseId, type: "instructions_ack", at: now, ...activityLog.systemOf(req),
+    });
     const win = await exerciseWindow(id, nodeType, nodeId, category);
     const at = countedAcknowledgement(doc, win.startDate, win.endDate);
     if (at) {
@@ -816,6 +861,62 @@ exports.getMessages = async (req, res) => {
   } catch (err) {
     console.error("getMessages error:", err);
     return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// POST /api/assessment/messages  { assessmentId, studentId, text, kind? }
+// Staff write to one student from the Live Dashboard. It goes to their
+// notifications, so a student whose test has ended (Terminated, Completed)
+// still gets it, and pops up at once on a test page they have open — the
+// same event the proctor's socket message uses.
+// kind "retest-request": the dashboard's Request for Retest.
+exports.sendMessage = async (req, res) => {
+  try {
+    if (!(await isStaffUser(req.user))) {
+      return res.status(403).json({ success: false, message: "Only staff can send messages" });
+    }
+    const { assessmentId, studentId, kind } = req.body || {};
+    const text = String(req.body?.text || "").trim().slice(0, 1000);
+    if (!assessmentId || !studentId || !text) {
+      return res.status(400).json({ success: false, message: "assessmentId, studentId and text are required" });
+    }
+    if (!mongoose.isValidObjectId(String(studentId))) {
+      return res.status(404).json({ success: false, message: "Student not found" });
+    }
+    const student = await User.findById(String(studentId)).populate("role", "originalRole renameRole roleValue");
+    if (!student || !isStudentParticipant(student)) {
+      return res.status(404).json({ success: false, message: "Student not found" });
+    }
+    const senderName = `${req.user.firstName || ""} ${req.user.lastName || ""}`.trim() || req.user.email || "Trainer";
+    const id = String(assessmentId);
+    await student.addNotification({
+      title: kind === "retest-request" ? "Retest requested" : `Message from ${senderName}`,
+      message: text,
+      type: "info",
+      relatedEntity: "assignment",
+      relatedEntityId: mongoose.isValidObjectId(id) ? new mongoose.Types.ObjectId(id) : undefined,
+      // Not "retest_request": that kind is a student's own request, which the
+      // bell opens as one to answer.
+      metadata: { kind: "trainer_message", exerciseId: id, senderName },
+    });
+    const payload = {
+      _id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      assessmentId: id,
+      studentId: String(studentId),
+      senderName,
+      message: text,
+      scope: "individual",
+      createdAt: new Date().toISOString(),
+    };
+    try {
+      const io = socketIO.getIO();
+      io.to(`user-${studentId}`).emit("student:message", payload);
+      io.to(`assessment_${id}_teachers`).emit("dashboard:message_sent", payload);
+    } catch { /* socket not up — the notification is there */ }
+    return res.status(200).json({ success: true, message: payload });
+  } catch (err) {
+    console.error("sendMessage error:", err);
+    return res.status(500).json({ success: false, message: "Failed to send the message" });
   }
 };
 

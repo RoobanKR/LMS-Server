@@ -78,6 +78,21 @@ const examSessionSchema = new mongoose.Schema(
       enum: ["submit", "timer", "security", null],
       default: null,
     },
+    // The security rule that ended the attempt ("Terminated" on the Live
+    // Dashboard), saved as it ends: code (tabSwitch, noFace, multipleFaces,
+    // other), the page's own reason, and the count against the limit. Null:
+    // submitted, timed out, still under way, or ended before this was kept.
+    // See utils/misuseEnd.js.
+    misuseEnd: {
+      type: new mongoose.Schema({
+        code:   { type: String, required: true },
+        reason: { type: String, default: "" },
+        count:  { type: Number, default: null },
+        limit:  { type: Number, default: null },
+        at:     { type: Date, default: null },
+      }, { _id: false }),
+      default: null,
+    },
 
     isOnline:       { type: Boolean, default: true },
     lastActivityAt: { type: Date, default: Date.now },
@@ -113,6 +128,27 @@ const examSessionSchema = new mongoose.Schema(
     // proctoring warnings/violations they have accumulated.
     isSharingScreen: { type: Boolean, default: false },
     warningCount:    { type: Number, default: 0 },
+
+    // ── Tab switches (Security › Prevent Tab Switching) ─────────────────────
+    // Every time the test tab is hidden. Counted here across reloads, so the
+    // trainer's live dashboard can flag the row (liveDashboardSocket.js
+    // `student:tab_switch`); the limit is the test's own "Allow up to".
+    tabSwitchCount:  { type: Number, default: 0 },
+    tabSwitchLimit:  { type: Number, default: null },
+    lastTabSwitchAt: { type: Date, default: null },
+    // When the count reached the limit (not stamped while the page runs in
+    // test mode). An attempt still active a little later is ended by the
+    // server (utils/attemptSecurityEnd.js), and never offered as Resume.
+    tabLimitReachedAt: { type: Date, default: null },
+
+    // ── Other security settings ──────────────────────────────────────────────
+    // Tries of what an enabled setting blocks (copy / paste, developer tools,
+    // print, refresh, Back, leaving fullscreen) and failed face checks, by
+    // kind, plus the latest one, so the trainer's live dashboard can flag the
+    // row (liveDashboardSocket.js `student:security_violation`).
+    securityViolations: { type: Map, of: Number, default: undefined },
+    lastViolationAt:    { type: Date, default: null },
+    lastViolationType:  { type: String, default: null },
   },
   { timestamps: true }
 );

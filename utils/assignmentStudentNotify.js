@@ -402,6 +402,7 @@ function assignmentNotifyPlugin(schema, { entityType }) {
 }
 
 module.exports = {
+  formatWhen,
   assignmentNotifyPlugin,
   assignmentNotifyBlocker,
   sendAssignmentAvailable,

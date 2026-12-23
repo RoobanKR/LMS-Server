@@ -40,8 +40,11 @@ const StudentQuestionActivity = require('../../../models/Courses/moduleStructure
 const User = require('../../../models/UserModel');
 const QuestionDraft = require('../../../models/QuestionDraftModel');
 const socketIO = require('../../../utils/socket');
+// The Live Dashboard's Activity log (best effort, never fails a request).
+const activityLog = require('../../../utils/assessmentActivityLog');
 const { enforceYouDoStartTime } = require('../../../utils/youDoStartGate');
 const { enforceYouDoEndTime, enforceYouDoResumeTime, findRetestWindow } = require('../../../utils/youDoWindowGate');
+const examDeviceLock = require('../../../utils/examDeviceLock');
 
 // The caller's own unlock window for the instructions page, or null.
 async function ownRetestWindow(userId, exerciseId, courseId) {
@@ -53,6 +56,8 @@ async function ownRetestWindow(userId, exerciseId, courseId) {
   }
 }
 const attemptClock = require('../../../utils/attemptClock');
+const securityEnd = require('../../../utils/attemptSecurityEnd');
+const { misuseEndOf, recordReason } = require('../../../utils/misuseEnd');
 const { timerSnapshot } = require('../../../utils/liveDashboardTiming');
 const { attemptsAllowedOf } = require('../../../utils/attemptLimit');
 
@@ -156,6 +161,10 @@ function serialiseAttempt(session) {
     resumeState: session.resumeState || 'active',
     resumeRequestedAt: session.resumeRequestedAt || null,
     resumeApprovedAt: session.resumeApprovedAt || null,
+    // Tab switches this attempt has used (Security › Prevent Tab Switching),
+    // counted by liveDashboardSocket.js `student:tab_switch` across reloads.
+    // A reopened test page carries on from here instead of from 0.
+    tabSwitchCount: Math.max(0, Math.floor(Number(session.tabSwitchCount) || 0)),
   };
 }
 
@@ -264,6 +273,21 @@ exports.startAttempt = async (req, res) => {
     if (early) return res.status(early.status).json(early.body);
 
     const now = new Date();
+
+    // ── Open on another system ──────────────────────────────────────────────
+    // The test page claims the test for its system before it starts it
+    // (utils/examDeviceLock.js); a start from any other system the student is
+    // logged in on is refused here too, so the attempt and its clock are only
+    // ever driven from one system. A page that sends no deviceId (opened
+    // before this shipped) is let through.
+    const deviceId = examDeviceLock.cleanId(req.body?.deviceId);
+    if (deviceId && await examDeviceLock.isLockedUser(req.user)) {
+      const holder = await examDeviceLock.examDeviceHolder({
+        studentId: userId, exerciseId: String(exerciseId), deviceId, now,
+      });
+      if (holder) return res.status(409).json(examDeviceLock.lockedBody(holder, now));
+    }
+
     let existing = await ExamSession.findOne({ assessmentId: String(exerciseId), studentId: userId });
 
     // ── Retake after a coordinator Unlock ───────────────────────────────────
@@ -330,6 +354,25 @@ exports.startAttempt = async (req, res) => {
       });
       if (late) return res.status(late.status).json(late.body);
 
+      // ── Tab-switch allowance used up ────────────────────────────────────
+      // The page did not end it (utils/attemptSecurityEnd.js): it ends now,
+      // as a security termination, and is never reopened.
+      if (securityEnd.tabLimitDue(existing, now.getTime())) {
+        await existing.save();
+        // retryFor 0: ended now, even when the judge of the code fails.
+        const closed = await securityEnd.endTabLimitAttempt({
+          assessmentId: existing.assessmentId, studentId: existing.studentId, now: now.getTime(), retryFor: 0,
+        });
+        const ended = closed || await ExamSession.findById(existing._id);
+        return res.json({
+          success: true,
+          attempt: serialiseAttempt(ended || existing),
+          canResume: false,
+          requiresApproval: false,
+          serverNow: now,
+        });
+      }
+
       // ── Resume ──────────────────────────────────────────────────────────
       // Closing and reopening the test resumes it straight away (2026-12-06),
       // with the time left when it was closed. No approval state keeps a
@@ -337,6 +380,10 @@ exports.startAttempt = async (req, res) => {
       // (sessions left in awaiting_approval), not a trainer's Reject — when
       // the list offers Start, Start works.
       const wasGated = existing.resumeState !== 'active';
+      // How long the test was away (closed, offline, the system switched
+      // off): its last heartbeat until now. The Activity log shows it.
+      const lastBeatMs = existing.lastBeatAt ? new Date(existing.lastBeatAt).getTime() : NaN;
+      const awaySeconds = Number.isFinite(lastBeatMs) ? Math.max(0, Math.floor((now.getTime() - lastBeatMs) / 1000)) : null;
       existing.resumeState = 'active';
       existing.isOnline = true;
       existing.lastActivityAt = now;
@@ -346,6 +393,11 @@ exports.startAttempt = async (req, res) => {
       await existing.save();
       if (wasGated) broadcastResumeStateChange(existing);
       broadcastTimer(existing);
+      void activityLog.record({
+        assessmentId: String(exerciseId), studentId: userId, courseId, type: 'attempt_resumed', at: now,
+        seconds: awaySeconds,
+        ...activityLog.systemOf(req),
+      });
       return res.json({
         success: true,
         attempt: serialiseAttempt(existing),
@@ -391,6 +443,10 @@ exports.startAttempt = async (req, res) => {
       ...place,
     });
     broadcastTimer(created);
+    void activityLog.record({
+      assessmentId: String(exerciseId), studentId: userId, courseId, type: 'attempt_started', at: now,
+      ...activityLog.systemOf(req),
+    });
 
     return res.json({
       success: true,
@@ -489,8 +545,10 @@ exports.listOpenAttempts = async (req, res) => {
     if (ids.length) {
       const sessions = await ExamSession.find({
         studentId: userId, assessmentId: { $in: ids }, status: 'active',
-      }).select('assessmentId startedAt joinedAt totalDurationSeconds usedSeconds activeSince lastBeatAt lastSubmittedAt serverExpiresAt currentQuestionId').lean();
+      }).select('assessmentId startedAt joinedAt totalDurationSeconds usedSeconds activeSince lastBeatAt lastSubmittedAt serverExpiresAt currentQuestionId tabLimitReachedAt').lean();
       for (const s of sessions) {
+        // Its tab-switch allowance is used up: it is being ended, never resumed.
+        if (s.tabLimitReachedAt) continue;
         const total = Number(s.totalDurationSeconds);
         attempts[String(s.assessmentId)] = {
           remainingSeconds: attemptClock.remainingSeconds(s, now.getTime()),
@@ -546,11 +604,31 @@ exports.heartbeatAttempt = async (req, res) => {
     if (!exerciseId) return res.status(400).json({ success: false, message: 'exerciseId is required' });
     const session = await ExamSession.findOne({ assessmentId: String(exerciseId), studentId: userId });
     if (!session) return res.json({ success: true, ignored: 'no attempt' });
-    if (session.status !== 'active') return res.json({ success: true, ignored: 'terminal', attemptStatus: session.status });
+    if (session.status !== 'active') {
+      return res.json({
+        success: true, ignored: 'terminal', attemptStatus: session.status,
+        terminationReason: session.terminationReason || null,
+      });
+    }
     const now = new Date();
+    // Offline before (the server paused the clock for it): this beat says the
+    // page is back, usually seconds before its socket reconnects. Not the
+    // last beat of a page closing (`leaving`), nor one that lands in the few
+    // seconds before the server confirms a page gone (the clock still runs).
+    const clockWasPaused = attemptClock.isPaused(session);
+    const backFromOffline = session.isOnline === false && clockWasPaused && req.body?.leaving !== true;
     attemptClock.beat(session, now);
     session.lastActivityAt = now;
     await session.save();
+    if (backFromOffline) {
+      const io = socketIO.getIO && socketIO.getIO();
+      if (io) {
+        // Lazy: liveDashboardSocket loads at boot after the routes.
+        await require('../../../utils/liveDashboardSocket')
+          .markBackOnline(io, { assessmentId: String(exerciseId), studentId: userId, now, clockWasPaused, system: activityLog.systemOf(req) })
+          .catch((e) => console.error('[attempt.heartbeat] back online:', e.message));
+      }
+    }
     return res.json({
       success: true,
       remainingSeconds: attemptClock.remainingSeconds(session, now.getTime()),
@@ -567,7 +645,7 @@ exports.heartbeatAttempt = async (req, res) => {
 exports.finaliseAttempt = async (req, res) => {
   try {
     const userId = String(req.user?._id || '');
-    const { exerciseId, terminationReason = 'submit' } = req.body || {};
+    const { exerciseId, terminationReason = 'submit', autoReason } = req.body || {};
     if (!userId) return res.status(401).json({ success: false, message: 'Unauthenticated' });
     if (!exerciseId) return res.status(400).json({ success: false, message: 'exerciseId is required' });
 
@@ -585,6 +663,17 @@ exports.finaliseAttempt = async (req, res) => {
     session.terminationReason = terminationReason === 'timer' ? 'timer'
       : terminationReason === 'security' ? 'security'
       : 'submit';
+    // A security limit ended it: the page hands the test in the same way as at
+    // time-up, only its reason tells them apart. Kept on the attempt for the
+    // Live Dashboard's Terminated list. A page that sent no reason here filed
+    // it with the answers just before.
+    if (session.terminationReason !== 'submit') {
+      const why = typeof autoReason === 'string' && autoReason.trim()
+        ? autoReason.trim()
+        : await recordReason({ User, studentId: userId, exerciseId, session });
+      session.misuseEnd = misuseEndOf({ session, reason: why, security: session.terminationReason === 'security', now: now.getTime() });
+      if (session.misuseEnd) session.terminationReason = 'security';
+    }
     session.submittedAt = now;
     session.inProgress = false;
     session.lastActivityAt = now;
@@ -594,6 +683,15 @@ exports.finaliseAttempt = async (req, res) => {
     session.lastSubmittedAt = now;
     await session.save();
     broadcastTimer(session);
+    // `autoReason`: what ended it on its own (time up, a security limit).
+    void activityLog.record({
+      assessmentId: session.assessmentId, studentId: userId, courseId: session.courseId,
+      type: 'test_finished', at: now,
+      detail: session.terminationReason === 'submit'
+        ? ''
+        : (typeof autoReason === 'string' && autoReason.trim() ? autoReason.trim() : 'Submitted automatically'),
+      ...activityLog.systemOf(req),
+    });
 
     // Tell the trainer pages (Live Dashboard, Manage Users) at once. Every
     // test page submits through here, but only some also send the socket
@@ -610,6 +708,7 @@ exports.finaliseAttempt = async (req, res) => {
         submitted: true,
         attemptStatus: 'submitted',
         terminationReason: session.terminationReason,
+        misuseEnd: session.misuseEnd || null,
         durationSeconds: Number.isFinite(sec) && sec >= 0 ? sec : null,
       });
     } catch (e) {
@@ -895,3 +994,141 @@ exports.stampLastSubmittedAt = async (assessmentId, studentId, when = new Date()
     console.error('[attempt.stampLastSubmittedAt] error:', err);
   }
 };
+
+// ─── Is this test over for the student? ────────────────────────────────────
+// Read before a test page opens (examDeviceLockController: device-claim and
+// device-locks), so a test handed in on one system says "already submitted"
+// on every other one instead of opening — by the rule the student's
+// assessment list uses (client assessments.tsx, getTestSubmissions and
+// limitReached), so the page never disagrees with the list:
+//   • the attempt was handed in or ended (ExamSession submitted / terminated;
+//     /start never reopens it);
+//   • the answer record says handed in (testSubmissions, or status completed /
+//     submitted / solved / terminated);
+//   • a question of it was submitted: the list then shows "Submitted" with no
+//     Resume. `handedIn: false` on the answer, so the caller can let the same
+//     tab that had the test open carry on after a reload mid-test.
+// A Mock test is over once handed in (its Retest resets the record first); a
+// Final once its attempts are used. A coordinator Unlock (retestWindow.
+// unlockedAt) makes everything before it not count. You Do only — never
+// Practice, which works like a We Do assignment (submit again any time).
+// Returns null (the test can open) or { reason: 'submitted' | 'ended',
+// handedIn, mock, message }. Never throws: an error is null.
+const SUBMITTED_QUESTION = new Set(['solved', 'submitted', 'evaluated', 'completed']);
+const HANDED_IN_STATUS = new Set(['completed', 'submitted', 'solved', 'terminated']);
+const ASSESSMENT_KEYS = new Set(['assessment', 'assessments', 'assesment', 'assesments']);
+const subKey = (v) => String(v || '').trim().toLowerCase().replace(/\s+/g, '_');
+const isYouDo = (v) => /^you[\s_-]?do$/i.test(String(v || ''));
+
+// The student's You Do answer record for the test (the course named first),
+// and the bucket holding it; `weDo` when it sits under We Do instead.
+function findYouDoEntry(userDoc, exerciseId, courseId) {
+  const target = String(exerciseId);
+  const courses = (userDoc?.courses || []).filter((c) => c && c.courseId);
+  const ordered = courseId
+    ? [...courses.filter((c) => String(c.courseId) === String(courseId)), ...courses.filter((c) => String(c.courseId) !== String(courseId))]
+    : courses;
+  let weDo = false;
+  for (const course of ordered) {
+    for (const cat of ['You_Do', 'We_Do']) {
+      const buckets = course?.answers?.[cat];
+      if (!buckets) continue;
+      const pairs = typeof buckets.entries === 'function' ? Array.from(buckets.entries()) : Object.entries(buckets);
+      for (const [bucketKey, arr] of pairs) {
+        if (!Array.isArray(arr)) continue;
+        const entry = arr.find((e) => e?.exerciseId && String(e.exerciseId) === target);
+        if (!entry) continue;
+        if (cat === 'You_Do') return { entry, bucketKey, courseId: String(course.courseId) };
+        weDo = true;
+      }
+    }
+  }
+  return { entry: null, bucketKey: null, courseId: null, weDo };
+}
+
+function doneMessage(reason, mock) {
+  if (reason === 'ended') {
+    return mock
+      ? 'This attempt has ended. Take the mock test again with Retest on the assessment list.'
+      : 'This test has ended for you.';
+  }
+  return mock
+    ? 'You have already submitted this mock test. Take it again with Retest on the assessment list.'
+    : 'You have already submitted this test.';
+}
+
+async function testDoneFor({ userId, exerciseId, courseId, nodeId, nodeType, subcategory, category, userDoc } = {}) {
+  try {
+    if (!userId || !exerciseId) return null;
+    if (category && !isYouDo(category)) return null;
+    const [session, user] = await Promise.all([
+      ExamSession.findOne({ assessmentId: String(exerciseId), studentId: String(userId) }).lean(),
+      userDoc ? Promise.resolve(userDoc) : User.findById(userId).select('courses').lean(),
+    ]);
+    const found = findYouDoEntry(user, exerciseId, courseId);
+    // Not a You Do test of this student's: nothing to say (We Do, or a test
+    // never opened).
+    if (!found.entry && (found.weDo || !session || (session.category && !isYouDo(session.category)))) return null;
+    const bucket = subcategory || session?.subcategory || found.bucketKey || '';
+    if (subKey(bucket) === 'practice') return null;
+
+    const entry = found.entry;
+    const unlockedAt = entry?.retestWindow?.unlockedAt ? new Date(entry.retestWindow.unlockedAt) : null;
+
+    // The exercise: whether it is a Mock, and how many attempts a Final has.
+    const place = {
+      nodeId: nodeId || session?.nodeId || null,
+      nodeType: nodeType || session?.nodeType || null,
+      subcategory: bucket,
+    };
+    let exercisePromise = null;
+    const exercise = () => {
+      if (!exercisePromise) {
+        exercisePromise = place.nodeId && place.nodeType && place.subcategory
+          ? findExerciseOnNode({ exerciseId, ...place, category: 'You_Do', anyBucket: true }).catch(() => null)
+          : Promise.resolve(null);
+      }
+      return exercisePromise;
+    };
+    const isMock = async () => {
+      const ex = await exercise();
+      return ASSESSMENT_KEYS.has(subKey(bucket)) && String(ex?.exerciseInformation?.testType || '').toLowerCase() !== 'final';
+    };
+
+    // 1. The attempt itself is closed, and no Unlock came after it.
+    if (session && session.status && session.status !== 'active') {
+      const endedAt = session.submittedAt || session.updatedAt || null;
+      const retaken = unlockedAt && (!endedAt || unlockedAt > new Date(endedAt));
+      if (!retaken) {
+        const reason = session.status === 'terminated' && session.terminationReason !== 'timer' && session.terminationReason !== 'submit'
+          ? 'ended' : 'submitted';
+        const mock = await isMock();
+        return { reason, handedIn: true, mock, message: doneMessage(reason, mock) };
+      }
+    }
+    if (!entry) return null;
+
+    // 2. The answer record (an Unlock resets its counters and status).
+    const counter = Math.max(0, Number(entry.testSubmissions) || 0);
+    const status = String(entry.status || '').toLowerCase();
+    const handedIn = counter > 0 || HANDED_IN_STATUS.has(status);
+    const questionSubmitted = !handedIn && (entry.questions || []).some((q) => {
+      if (!SUBMITTED_QUESTION.has(String(q?.status || '').toLowerCase())) return false;
+      if (!unlockedAt) return true;
+      const at = new Date(q?.submittedAt || q?.updatedAt || 0);
+      return at > unlockedAt;
+    });
+    if (!handedIn && !questionSubmitted) return null;
+
+    const mock = await isMock();
+    const submissions = handedIn ? Math.max(1, counter) : 1;
+    // A Final is over once its attempts are used (one with the limit off).
+    if (!mock && submissions < attemptsAllowedOf(await exercise())) return null;
+    const reason = status === 'terminated' ? 'ended' : 'submitted';
+    return { reason, handedIn, mock, message: doneMessage(reason, mock) };
+  } catch (err) {
+    console.error('[attempt.testDoneFor] error:', err);
+    return null;
+  }
+}
+exports.testDoneFor = testDoneFor;

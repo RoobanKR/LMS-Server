@@ -48,6 +48,7 @@ const { cleanLanguageVersions } = require("../../../services/codeJudge");
 // Tests read out with their node's current skills (Python → Java follows the module).
 const { applySkillsToExercise, skillsForNode } = require("../../../utils/nodeSkills");
 const { isStaffUser } = require("../../../utils/staffAccess");
+const { closeAttempt } = require("../../../utils/attemptSecurityEnd");
 const { attemptFacts } = require("../../../utils/attemptState");
 const { trialIdsOf } = require('../../../utils/trialUsers');
 const { othersDescriptionFields } = require('../../../utils/othersDescription');
@@ -169,6 +170,24 @@ const pickChannels = (incoming, existing) => ({
   gmail: incoming?.gmail ?? existing?.gmail ?? false,
   whatsapp: incoming?.whatsapp ?? existing?.whatsapp ?? false,
 });
+
+// Notifications › Student settings ({ showAnswers, showMarks, marksOnly }):
+// what a student may open from ⋮ once they have handed the exercise in —
+// their answers (with the marks too when showMarks), or the marks alone. The
+// two never both hold; neither = no button. The incoming value when sent, else
+// the stored one, else neither.
+const pickStudentReview = (incoming, existing) => {
+  const src = incoming && typeof incoming === 'object' ? incoming : (existing || {});
+  const showAnswers = src.showAnswers === true;
+  return {
+    showAnswers,
+    showMarks: showAnswers && src.showMarks === true,
+    marksOnly: !showAnswers && src.marksOnly === true,
+    // The View Result button on the student's submitted test (18 Dec 2026):
+    // shown only when ticked.
+    viewResult: src.viewResult === true,
+  };
+};
 
 const normalizeHints = (hints, { keepIds = false } = {}) =>
   (Array.isArray(hints) ? hints : [])
@@ -1302,6 +1321,7 @@ exports.addExercise = async (req, res) => {
         gmail: notifSettings.notifyStudentChannels?.gmail ?? false,
         whatsapp: notifSettings.notifyStudentChannels?.whatsapp ?? false,
       },
+      studentReview: pickStudentReview(notifSettings.studentReview),
     };
 
     // ── Build gradeSettings with auto-computed values ──────────────────────
@@ -2046,6 +2066,7 @@ exports.updateExercise = async (req, res) => {
           gmail: parsedNotifSettings.notifyStudentChannels?.gmail ?? ex.notifyStudentChannels?.gmail ?? false,
           whatsapp: parsedNotifSettings.notifyStudentChannels?.whatsapp ?? ex.notifyStudentChannels?.whatsapp ?? false,
         },
+        studentReview: pickStudentReview(parsedNotifSettings.studentReview, ex.studentReview),
       };
 
       // Keep legacy field in sync
@@ -2706,6 +2727,27 @@ exports.lockExercise = async (req, res) => {
       return res.status(400).json({ message: [{ key: "error", value: "Missing required fields" }] });
     }
 
+    // Who may change what. A student may only END their own test: status
+    // `terminated` or `completed`, never clearing `isLocked` (what the test
+    // pages send). Another user's record (`targetUserId`), or anything that
+    // re-opens a test (the Grading Console's Unlock: `in-progress` with
+    // `isLocked: false`), is staff-only. Without this a student could lock a
+    // classmate's test, or reopen their own after a security limit ended it.
+    let _callerStaff = null;
+    const callerIsStaff = async () => {
+      if (_callerStaff === null) _callerStaff = await isStaffUser(req.user);
+      return _callerStaff;
+    };
+    const ownRecord = String(userId) === String(req.user._id);
+    const endsTest = (status === 'terminated' || status === 'completed')
+      && (isLocked === undefined || isLocked === true || isLocked === 'true');
+    if (!ownRecord && !(await callerIsStaff())) {
+      return res.status(403).json({ message: [{ key: "error", value: "Not authorized to change another user's exercise status" }] });
+    }
+    if (!endsTest && !(await callerIsStaff())) {
+      return res.status(403).json({ message: [{ key: "error", value: "Only staff can unlock or reopen an exercise" }] });
+    }
+
     const user = await User.findById(userId);
     if (!user) return res.status(404).json({ message: [{ key: "error", value: "User not found" }] });
 
@@ -2729,6 +2771,14 @@ exports.lockExercise = async (req, res) => {
     // 3. Get Exercises Array
     let exercisesArray = categoryMap.get(subcategory) || [];
     if (exercisesArray.toObject) exercisesArray = exercisesArray.toObject();
+
+    // A terminated test stays terminated for a student: their own call may
+    // end it again, never rewrite it as `completed`. An Unlock or a retest
+    // (both staff) sets it back to `in-progress` first.
+    const _current = exercisesArray.find(ex => ex.exerciseId && ex.exerciseId.toString() === exerciseId);
+    if (_current && _current.status === 'terminated' && status !== 'terminated' && !(await callerIsStaff())) {
+      return res.status(403).json({ message: [{ key: "error", value: "This exercise was terminated; only staff can change it" }] });
+    }
 
     // 4. Handle Screen Recording Upload from Form-Data
     let screenRecordingUrl = null;
@@ -2803,6 +2853,29 @@ exports.lockExercise = async (req, res) => {
 
     await user.save();
     console.log("✅ Exercise status updated successfully", updatedExercise);
+
+    // A You Do test ended by the page (a security limit, time-up): the
+    // attempt ends too, so the student's list never offers "Resume
+    // Assessment" for it and the Live Dashboard stops showing "Started"
+    // (utils/attemptSecurityEnd.js). Only the caller's own attempt, or a
+    // student's by staff. Never fails the lock.
+    const endsAttempt = categoryKey === 'You_Do'
+      && (status === 'terminated' || (status === 'completed' && _isAutoSubmit));
+    if (endsAttempt) {
+      try {
+        if (ownRecord || await callerIsStaff()) {
+          await closeAttempt({
+            assessmentId: exerciseId,
+            studentId: userId,
+            terminationReason: /time|expired/i.test(String(reason || autoSubmitReason || '')) ? 'timer' : 'security',
+            reason: _autoReason,
+          });
+        }
+      } catch (e) {
+        console.error("Lock Exercise: closing the attempt failed:", e && e.message);
+      }
+    }
+
     return res.status(200).json({
       message: [{ key: "success", value: "Exercise status updated successfully" }],
       data: updatedExercise
@@ -9278,6 +9351,41 @@ exports.uploadQuestionImage = async (req, res) => {
 };
 
 // ─── Upload question file attachment to Supabase ──────────────────────────────
+// Every kind the "Other" question form offers (pdf, docx, xlsx, pptx, image,
+// zip, txt, csv, mp4 — OthersAddQuestionForm SUPPORTED_FILE_TYPES), by file
+// extension. ZIP and video were offered there but refused here.
+const QUESTION_FILE_EXTS = new Set([
+  '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.txt', '.csv',
+  '.jpg', '.jpeg', '.png', '.gif', '.webp', '.zip', '.rar', '.7z', '.mp4', '.mov', '.avi',
+]);
+const QUESTION_FILE_MIME_TO_EXT = {
+  'application/pdf': '.pdf',
+  'application/msword': '.doc',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
+  'application/vnd.ms-excel': '.xls',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx',
+  'application/vnd.ms-powerpoint': '.ppt',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': '.pptx',
+  'text/plain': '.txt',
+  'text/csv': '.csv',
+  'application/csv': '.csv',
+  'image/jpeg': '.jpg',
+  'image/png': '.png',
+  'image/gif': '.gif',
+  'image/webp': '.webp',
+  'video/mp4': '.mp4',
+  'video/quicktime': '.mov',
+  'video/x-msvideo': '.avi',
+  'application/zip': '.zip',
+  'application/x-zip-compressed': '.zip',
+  'application/x-rar-compressed': '.rar',
+  'application/vnd.rar': '.rar',
+  'application/x-7z-compressed': '.7z',
+};
+// The most one file may be, whatever the question allows: express-fileupload's
+// own limit (server.js). The question's smaller limit is checked on the page.
+const QUESTION_FILE_MAX_MB = 100;
+
 exports.uploadQuestionFile = async (req, res) => {
   try {
     const file = req.files?.file;
@@ -9285,62 +9393,26 @@ exports.uploadQuestionFile = async (req, res) => {
       return res.status(400).json({ success: false, message: 'No file provided' });
     }
 
-    const ALLOWED_MIME_TYPES = [
-      'application/pdf',
-      'application/msword',
-      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-      'application/vnd.ms-excel',
-      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-      'application/vnd.ms-powerpoint',
-      'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-      'text/plain',
-      'text/csv',
-      'image/jpeg',
-      'image/png',
-      'image/gif',
-      'image/webp',
-    ];
-
-    if (!ALLOWED_MIME_TYPES.includes(file.mimetype)) {
+    // The name's extension when it is one we take: the browser's MIME type is
+    // empty or generic for .rar / .7z, and Windows calls a .csv an Excel file.
+    // A name without a known extension goes by its MIME type.
+    const nameExt = path.extname(file.name || '').toLowerCase();
+    const correctExt = QUESTION_FILE_EXTS.has(nameExt) ? nameExt : QUESTION_FILE_MIME_TO_EXT[file.mimetype];
+    if (!correctExt) {
       return res.status(400).json({ success: false, message: 'File type not allowed' });
     }
 
-    const MAX_SIZE_BYTES = 20 * 1024 * 1024; // 20 MB
-    if (file.size > MAX_SIZE_BYTES) {
-      return res.status(400).json({ success: false, message: 'File too large (max 20 MB)' });
+    if (file.size > QUESTION_FILE_MAX_MB * 1024 * 1024) {
+      return res.status(400).json({ success: false, message: `File too large (max ${QUESTION_FILE_MAX_MB} MB)` });
     }
 
-    const timestamp = Date.now();
-
-    // ── Always derive the extension from the MIME type (not from the filename).
-    // Filenames can arrive mangled (spaces, encoding quirks, wrong extension) but
-    // the browser MIME type is always reliable.
-    const MIME_TO_EXT = {
-      'application/pdf': '.pdf',
-      'application/msword': '.doc',
-      'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
-      'application/vnd.ms-excel': '.xls',
-      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx',
-      'application/vnd.ms-powerpoint': '.ppt',
-      'application/vnd.openxmlformats-officedocument.presentationml.presentation': '.pptx',
-      'text/plain': '.txt',
-      'text/csv': '.csv',
-      'image/jpeg': '.jpg',
-      'image/png': '.png',
-      'image/gif': '.gif',
-      'image/webp': '.webp',
-      'video/mp4': '.mp4',
-      'video/quicktime': '.mov',
-      'application/zip': '.zip',
-      'application/x-zip-compressed': '.zip',
-    };
-
-    const correctExt = MIME_TO_EXT[file.mimetype] || path.extname(file.name || '').toLowerCase() || '';
     // Strip the (potentially wrong) extension from the original name, keep only the stem
     const rawStem = path.basename(file.name || 'upload', path.extname(file.name || ''));
     const cleanStem = rawStem.replace(/[^a-zA-Z0-9_-]/g, '_').replace(/_+/g, '_').slice(0, 100);
     const cleanName = cleanStem + correctExt;           // e.g. "ProblemStatementsforReact.docx"
-    const fileName = `${timestamp}_${cleanName}`;
+    // Time + a random part: a class uploading "Assignment.pdf" together never
+    // meets on one name (the second upload would be refused).
+    const fileName = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}_${cleanName}`;
     const filePath = `question/others/attachments/${fileName}`;
 
     const { error } = await storage
@@ -9766,6 +9838,7 @@ exports.addYouDoExercise = async (req, res) => {
       notifyStudentChannels: pickChannels(notifSettings.notifyStudentChannels),
       notifyGradersSubmissionsChannels: pickChannels(notifSettings.notifyGradersSubmissionsChannels),
       notifyGradersLateSubmissionsChannels: pickChannels(notifSettings.notifyGradersLateSubmissionsChannels),
+      studentReview: pickStudentReview(notifSettings.studentReview),
     };
 
     // ── Build gradeSettings ────────────────────────────────────────────────
@@ -10493,6 +10566,7 @@ exports.updateYouDoExercise = async (req, res) => {
         notifyStudentChannels: pickChannels(parsedNotifSettings.notifyStudentChannels, ex.notifyStudentChannels),
         notifyGradersSubmissionsChannels: pickChannels(parsedNotifSettings.notifyGradersSubmissionsChannels, ex.notifyGradersSubmissionsChannels),
         notifyGradersLateSubmissionsChannels: pickChannels(parsedNotifSettings.notifyGradersLateSubmissionsChannels, ex.notifyGradersLateSubmissionsChannels),
+        studentReview: pickStudentReview(parsedNotifSettings.studentReview, ex.studentReview),
       };
       updatedExercise.notificatonandGradeSettings = {
         notifyUsers: updatedExercise.notificationSettings.notifyUsers,
@@ -12155,8 +12229,9 @@ exports.resolveQuestionQuery = async (req, res) => {
 
 
 // ─── Hide from students / Show to students (assessment card ⋮) ──────────────
-// PUT /you-do/exercise/visibility/:type/:id/:exerciseId   body { subcategory, show }
-// Sets `hiddenFromStudents` on that one You Do exercise wherever it lives: the
+// PUT /you-do/exercise/visibility/:type/:id/:exerciseId   body { subcategory, show, section? }
+// `section` is 'We_Do' or 'You_Do' (default, for clients that don't send it).
+// Sets `hiddenFromStudents` on that one exercise wherever it lives: the
 // shared `pedagogy` or a batch's `batchPedagogy.<batchId>` (found by id, as
 // the approval actions do). Students then never receive it:
 // isExerciseStudentVisible drops it from getAllCoursesData's student scrub,
@@ -12168,11 +12243,15 @@ exports.setYouDoExerciseVisibility = async (req, res) => {
     const { type, id, exerciseId } = req.params;
     const subcategory = req.body?.subcategory || req.query?.subcategory;
     const rawShow = req.body?.show;
+    const section = req.body?.section || 'You_Do';
     if (!modelMap[type]) {
       return res.status(400).json({ message: [{ key: 'error', value: `Invalid entity type: ${type}` }] });
     }
     if (!subcategory || !exerciseId) {
       return res.status(400).json({ message: [{ key: 'error', value: 'subcategory and exerciseId are required' }] });
+    }
+    if (section !== 'We_Do' && section !== 'You_Do') {
+      return res.status(400).json({ message: [{ key: 'error', value: 'section must be We_Do or You_Do' }] });
     }
     if (rawShow === undefined || rawShow === null) {
       return res.status(400).json({ message: [{ key: 'error', value: 'show (true / false) is required' }] });
@@ -12187,9 +12266,9 @@ exports.setYouDoExerciseVisibility = async (req, res) => {
     if (!entity) {
       return res.status(404).json({ message: [{ key: 'error', value: `${type} with ID ${id} not found` }] });
     }
-    const located = locateExerciseContainer(entity, 'You_Do', subcategory, exerciseId);
+    const located = locateExerciseContainer(entity, section, subcategory, exerciseId);
     if (!located) {
-      return res.status(404).json({ message: [{ key: 'error', value: 'Assessment not found' }] });
+      return res.status(404).json({ message: [{ key: 'error', value: section === 'We_Do' ? 'Exercise not found' : 'Assessment not found' }] });
     }
     const { container, basePath, exercises, index, exercise } = located;
 
@@ -12203,17 +12282,17 @@ exports.setYouDoExerciseVisibility = async (req, res) => {
       exercise.hiddenFromStudentsBy = req.user?.email || null;
     }
     exercises[index] = exercise;
-    const map = container.You_Do;
+    const map = container[section];
     if (typeof map.set === 'function') map.set(subcategory, exercises);
     else map[subcategory] = exercises;
-    entity.markModified(`${basePath}.You_Do`);
-    entity.markModified(`${basePath}.You_Do.${subcategory}`);
+    entity.markModified(`${basePath}.${section}`);
+    entity.markModified(`${basePath}.${section}.${subcategory}`);
     entity.updatedBy = req.user?.email || 'system';
     entity.updatedAt = new Date();
     await entity.save();
 
     return res.status(200).json({
-      message: [{ key: 'success', value: show ? 'Students can see this assessment again' : 'Assessment hidden from students' }],
+      message: [{ key: 'success', value: show ? 'Students can see this again' : 'Hidden from students' }],
       data: { exerciseId: String(exerciseId), hiddenFromStudents: !show },
     });
   } catch (err) {

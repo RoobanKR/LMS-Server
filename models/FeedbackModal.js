@@ -53,6 +53,13 @@ const studentResponseSchema = new mongoose.Schema({
         type: Date,
         default: Date.now
     },
+    // How many times this student has submitted. A form allows `maxAttempts`
+    // submissions; a repeat attempt replaces the answers above (one response
+    // per student, so reports count each student once) and bumps this.
+    attemptCount: {
+        type: Number,
+        default: 1
+    },
     ipAddress: String,
     userAgent: String
 });
@@ -97,7 +104,7 @@ const feedbackQuestionSchema = new mongoose.Schema({
     // 'number' to preserve current behaviour for existing documents.
     ratingStyle: {
         type: String,
-        enum: ['number', 'star', 'emoji'],
+        enum: ['number', 'star', 'emoji', 'slider'],
         default: 'number'
     },
     // For text questions
@@ -158,10 +165,10 @@ const feedbackSchema = new mongoose.Schema({
             default: ['Poor', 'Fair', 'Good', 'Very Good', 'Excellent']
         },
         // Form-level rating type — how the scale is presented (number / star /
-        // emoji). Rating questions added later default to this style.
+        // emoji / slider). Rating questions added later default to this style.
         ratingStyle: {
             type: String,
-            enum: ['number', 'star', 'emoji'],
+            enum: ['number', 'star', 'emoji', 'slider'],
             default: 'number'
         },
         // 'single': every rating question uses ratingStyle. 'custom': each
@@ -172,7 +179,7 @@ const feedbackSchema = new mongoose.Schema({
             default: 'single'
         },
         allowedRatingStyles: {
-            type: [{ type: String, enum: ['number', 'star', 'emoji'] }],
+            type: [{ type: String, enum: ['number', 'star', 'emoji', 'slider'] }],
             default: ['number']
         }
     },
@@ -231,6 +238,13 @@ const feedbackSchema = new mongoose.Schema({
         default: true
     },
     isPublished: {
+        type: Boolean,
+        default: false
+    },
+    // Saved half way: the form's "Save & Next" stores it step by step, and it
+    // stays a draft until "Create Feedback". A draft is never published or
+    // announced, whatever its dates say. Older forms have no field: not drafts.
+    isDraft: {
         type: Boolean,
         default: false
     },
@@ -296,6 +310,19 @@ const feedbackSchema = new mongoose.Schema({
         type: String,
         default: ''
     },
+    // Every trainer the form is about — a batch can be taught by several.
+    // The three single fields above stay what existing readers use: the first
+    // trainer's id and email, and all the names joined ("Asha K, Ravi M").
+    // Older forms have an empty list and only the single fields.
+    trainers: {
+        type: [{
+            _id: false,
+            trainerId: { type: mongoose.Schema.Types.ObjectId, default: null },
+            trainerName: { type: String, default: '' },
+            trainerEmail: { type: String, default: '' }
+        }],
+        default: []
+    },
     createdAt: {
         type: Date,
         default: Date.now
@@ -311,7 +338,26 @@ const feedbackSchema = new mongoose.Schema({
     updatedBy: {
         type: String,
         default: 'self'
-    }
+    },
+    // The one-time "feedback form open" notification to the form's batch
+    // (utils/feedbackStudentNotify.js). `sentAt` is the claim: null until the
+    // form is first open with questions, then never null again.
+    studentNotification: {
+        sentAt: { type: Date, default: null },
+        recipients: { type: Number, default: 0 },
+        delivered: { type: Number, default: 0 }
+    },
+    // "Feedback pending" reminders sent from Student Responses
+    // (utils/feedbackStudentNotify.js remindFeedbackStudents): per student,
+    // when the last one went and how many have gone.
+    studentReminders: [{
+        _id: false,
+        studentId: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+        lastAt: { type: Date },
+        count: { type: Number, default: 0 },
+        claimToken: { type: String },
+        claimedAt: { type: Date }
+    }]
 });
 
 // Indexes
@@ -411,6 +457,16 @@ feedbackSchema.pre('save', function(next) {
     next();
 });
 
+// A save that leaves the form open to students — created live, its questions
+// saved, switched back on — tells its batch, once. A form starting within the
+// next minute gets a timer for its exact start instead. Fire-and-forget: the
+// notifier never throws, and the save has already succeeded.
+feedbackSchema.post('save', function(doc) {
+    const notify = require('../utils/feedbackStudentNotify');
+    notify.scheduleFeedbackStart(doc);
+    notify.notifyFeedbackOpen(doc);
+});
+
 // Method to check if student has already responded
 feedbackSchema.methods.hasStudentResponded = function(studentId) {
     return this.studentResponses.some(
@@ -418,12 +474,10 @@ feedbackSchema.methods.hasStudentResponded = function(studentId) {
     );
 };
 
-// Method to add student response with validation
-feedbackSchema.methods.addStudentResponse = function(studentId, studentName, studentEmail, answers, isAnonymous = false, overallReason = '') {
-    if (this.hasStudentResponded(studentId)) {
-        throw new Error('Student has already submitted feedback for this course');
-    }
-    
+// Validate a submission and build the response to store — without storing
+// it. addStudentResponse pushes a first one; a repeat attempt (see
+// submitStudentResponse) writes it over the student's previous response.
+feedbackSchema.methods.buildStudentResponse = function(studentId, studentName, studentEmail, answers, isAnonymous = false, overallReason = '') {
     // Validate required questions
     const requiredQuestions = this.questions.filter(q => q.isRequired);
     const answeredQuestionTexts = new Set(answers.map(a => a.questionText));
@@ -487,7 +541,15 @@ feedbackSchema.methods.addStudentResponse = function(studentId, studentName, stu
         isAnonymous,
         submittedAt: new Date()
     };
-    
+    return studentResponse;
+};
+
+// Method to add student response with validation
+feedbackSchema.methods.addStudentResponse = function(studentId, studentName, studentEmail, answers, isAnonymous = false, overallReason = '') {
+    if (this.hasStudentResponded(studentId)) {
+        throw new Error('Student has already submitted feedback for this course');
+    }
+    const studentResponse = this.buildStudentResponse(studentId, studentName, studentEmail, answers, isAnonymous, overallReason);
     this.studentResponses.push(studentResponse);
     return studentResponse;
 };
@@ -533,6 +595,9 @@ feedbackSchema.methods.computeAutoStatus = function() {
     if (hasEnded) {
         isActive = false;
         isPublished = false;
+    } else if (this.isDraft) {
+        // not finished yet - students never see it
+        isPublished = false;
     } else if (hasStarted) {
         isActive = true;
         isPublished = true;
@@ -566,12 +631,18 @@ feedbackSchema.methods.applyAutoStatus = function() {
 feedbackSchema.statics.syncAllStatuses = async function() {
     const now = new Date();
 
-    // 1) Activate/publish feedbacks whose startDate has arrived and haven't ended
+    // 1) Activate/publish feedbacks whose startDate has arrived and haven't ended.
+    // Both conditions in one $and: as two `$or` keys of one object literal, the
+    // second silently replaced the first, so forms that had already ended were
+    // switched on here every minute (and off again by step 2).
     const activated = await this.updateMany(
         {
             startDate: { $lte: now },
-            $or: [{ endDate: null }, { endDate: { $exists: false } }, { endDate: { $gt: now } }],
-            $or: [{ isActive: false }, { isPublished: false }]
+            isDraft: { $ne: true },
+            $and: [
+                { $or: [{ endDate: null }, { endDate: { $exists: false } }, { endDate: { $gt: now } }] },
+                { $or: [{ isActive: false }, { isPublished: false }] }
+            ]
         },
         { $set: { isActive: true, isPublished: true, updatedAt: now, updatedBy: 'auto-scheduler' } }
     );

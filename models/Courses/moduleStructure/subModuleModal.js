@@ -511,6 +511,11 @@ const notificationSettingsSchema = new mongoose.Schema(
     notifyStudentChannels: { dashboard: Boolean, gmail: Boolean, whatsapp: Boolean },
     notifyGradersSubmissionsChannels: { dashboard: Boolean, gmail: Boolean, whatsapp: Boolean },
     notifyGradersLateSubmissionsChannels: { dashboard: Boolean, gmail: Boolean, whatsapp: Boolean },
+    // Notifications › Student settings: what a student may open from ⋮ once
+    // they have handed the exercise in. One of two: their answers (with the
+    // marks too when showMarks), or the marks alone. No defaults: an exercise
+    // saved before this existed reads as neither, so students get no button.
+    studentReview: { showAnswers: Boolean, showMarks: Boolean, marksOnly: Boolean, viewResult: Boolean },
   },
   { _id: false }
 );
@@ -809,6 +814,11 @@ const exerciseSchema = new mongoose.Schema(
     evaluationMethod: { type: evaluationMethodSchema, default: null },
     availabilityPeriod: availabilityPeriodSchema,
     approvalWorkflow: { type: approvalWorkflowSchema, default: null },
+    // Trainer's ⋮ "Hide from students". Declared because We_Do exercises are
+    // hydrated: undeclared, the flag is neither saved nor readable as a property.
+    hiddenFromStudents: { type: Boolean },
+    hiddenFromStudentsAt: { type: Date },
+    hiddenFromStudentsBy: { type: String },
     notificationSettings: { type: notificationSettingsSchema },
     gradeSettings: { type: gradeSettingsSchema },
     additionalOptions: { type: additionalOptionsSchema },
