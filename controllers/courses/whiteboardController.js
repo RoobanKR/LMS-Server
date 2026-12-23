@@ -7,7 +7,7 @@ const { courseOf } = require("./strictModeController");
 // Whiteboard (see utils/whiteboard.js) on the existing socket connection:
 //   trainer   board:open  { courseId, fileId, kind, have }  -> { ok, state }
 //             board:op    { courseId, fileId, op }
-//             board:leave { courseId, fileId }
+//             board:leave { courseId, fileId, forget }    forget: the drawing is done with
 //   student   board:watch { courseId, fileId, kind }        -> { ok, state | null }
 //             board:unwatch { courseId, fileId }
 //   from here board:state { fileId, state | null }          whose board, all of it
@@ -118,6 +118,7 @@ exports.registerWhiteboardSocket = (socket) => {
     leave(key);
     // Closed on purpose: the students' view goes back to the file right away
     if (b && !b.sockets.size) b.shown = false;
+    if (b && d.forget === true) wb.forget(key, b);
     chooseAll(key);
   });
 

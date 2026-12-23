@@ -77,6 +77,8 @@ const {
 const { resolvePedagogyScope } = require('../../../utils/pedagogyScope');
 const { withoutTrialParticipants, trialIdsOf } = require('../../../utils/trialUsers');
 const { isStudentRequester, isExerciseStudentVisible, isExerciseHiddenFromStudents } = require('../../../utils/approvalWorkflow');
+const { isStudentView } = require('../../../utils/studentView');
+const { isTrainerRoleName, roleNameOf } = require('../../../utils/courseVisibility');
 // Topic-completion aggregator — server is authoritative for the sidebar tick.
 // Called after pedagogy filtering (approval + batch scoping) so its counts
 // match exactly what the client renders.
@@ -792,7 +794,7 @@ exports.getAllCoursesData = async (req, res) => {
     // Staff keep the full roster, minus the password hash and the stored login
     // tokens, which no screen reads. Anonymous callers never reach this: the
     // route requires a signed-in user (requireUser, 2026-12-14).
-    const studentCaller = !pedagogyOnly && !!req.user && await isStudentRequester(req.user);
+    const studentCaller = !pedagogyOnly && !!req.user && (isStudentView() || await isStudentRequester(req.user));
 
     const course = pedagogyOnly
       ? await CourseStructure.findById(courseId).lean()
@@ -928,14 +930,16 @@ exports.getAllCoursesData = async (req, res) => {
     // Assessment card ⋮ "Hide from students": students (and anonymous
     // callers) never receive a hidden exercise; staff keep it, flagged, so
     // the trainer's card can say "Hidden" and offer "Show to students".
-    const dropHiddenForCaller = !req.user || await isStudentRequester(req.user);
+    // Student View (staff checking their work) is a student here too, except
+    // that a test still waiting for approval shows: checking it comes first.
+    const dropHiddenForCaller = !req.user || isStudentView() || await isStudentRequester(req.user);
     const filterExerciseList = (exercises) => {
       if (!Array.isArray(exercises)) return exercises;
       return exercises.filter((ex) => {
         if (dropHiddenForCaller && isExerciseHiddenFromStudents(ex)) return false;
         const wf = ex?.approvalWorkflow;
         if (!wf || !wf.steps || wf.steps.length === 0) return true;
-        if (wf.studentVisible) return true;
+        if (wf.studentVisible || isStudentView()) return true;
         if (!callerRoleId) return false;
         const idx = (wf.currentStep || 1) - 1;
         const step = wf.steps[idx];
@@ -1115,7 +1119,7 @@ exports.getCoursesDataForReview = async (req, res) => {
     const exerciseVisibleToCaller = (ex) => {
       const wf = ex?.approvalWorkflow;
       if (!wf || !Array.isArray(wf.steps) || wf.steps.length === 0) return true;
-      if (wf.studentVisible) return true;
+      if (wf.studentVisible || isStudentView()) return true;
       if (gateEmail && ex.createdBy && ex.createdBy === gateEmail) return true;
       if (!gateRoleId) return false;
       const step = wf.steps[(wf.currentStep || 1) - 1];
@@ -1542,7 +1546,7 @@ exports.getNodePedagogy = async (req, res) => {
     const exerciseVisibleToCaller = (ex) => {
       const wf = ex?.approvalWorkflow;
       if (!wf || !Array.isArray(wf.steps) || wf.steps.length === 0) return true;
-      if (wf.studentVisible) return true;
+      if (wf.studentVisible || isStudentView()) return true;
       if (gateEmail && ex.createdBy && ex.createdBy === gateEmail) return true;
       if (!gateRoleId) return false;
       const step = wf.steps[(wf.currentStep || 1) - 1];
@@ -2015,7 +2019,9 @@ exports.studentDashboardAnalyticsOptimized = async (req, res) => {
     const mine = req.query.mine === '1' || req.query.mine === 'true';
     // Courses hidden from trainers and students stay off their dashboard.
     const courseMatch = { institution, ...(await require('../../../utils/courseVisibility').hiddenCourseFilter(req.user)) };
-    if (mine) {
+    // Student View: a trainer's roster courses as above; a role on no roster
+    // (admin, coordinator, POC…) has every course it can see.
+    if (mine && !(isStudentView() && !isTrainerRoleName(await roleNameOf(req.user)))) {
       const enrolled = await CourseStructure.find({
         institution,
         'batchAndParticipants.users.user': req.user._id,

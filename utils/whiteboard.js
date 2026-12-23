@@ -6,7 +6,8 @@
 //
 // Kept in memory, like Strict mode (strictMode.js): there is one server
 // process, and an open viewer sends its drawing again after a restart. Nothing
-// is written to the database.
+// is written to the database: a drawing the trainer saves stays in their own
+// browser until 8 that night (client whiteboard/localBoards.ts).
 
 // Closed (or silent) this long, the drawing is thrown away. Until then a
 // trainer who opens the file again goes on with it.
@@ -163,6 +164,15 @@ function close(b, socketId, now = Date.now()) {
   b.closedAt = now;
 }
 
+// The trainer closed the whiteboard (Save or Don't save): nothing is left here,
+// unless another of their tabs has it open.
+function forget(key, b) {
+  const boards = files.get(key);
+  if (b.sockets.size || boards?.get(b.userId) !== b) return;
+  boards.delete(b.userId);
+  if (!boards.size) files.delete(key);
+}
+
 // Whose board the students on `groups` (batch ids; none = any) see: a trainer
 // of their batch before an admin who has the file open too, and of two the one
 // who drew last. A board whose viewer is gone counts for `graceMs` more: a
@@ -181,4 +191,4 @@ function sweep(now = Date.now()) {
   }
 }
 
-module.exports = { open, close, apply, stateOf, boardFor, sweep, files, KEEP_MS };
+module.exports = { open, close, forget, apply, stateOf, boardFor, sweep, files, KEEP_MS };

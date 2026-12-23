@@ -1,5 +1,7 @@
 const express = require("express");
 const connectDB = require("./config/db");
+// Before the routes: it guards the storage and mail modules they load.
+const studentView = require("./utils/studentView");
 const cors = require("cors");
 const compression = require("compression");
 const app = express();
@@ -248,6 +250,8 @@ io.use((socket, next) => {
   }
 });
 
+studentView.attachSocket(io);
+
 io.on('connection', (socket) => {
   if (socket.userId) {
     console.log(`User connected: ${socket.userId}`);
@@ -326,6 +330,9 @@ io.on('connection', (socket) => {
 });
 
 // ─── Routes ───────────────────────────────────────────────────────────────────
+// Staff checking their work as a student: the routes run, nothing is stored.
+app.use(studentView.studentViewRequests);
+
 app.get("/", (req, res) => res.send("API Running"));
 
 app.use("/", institutionRoutes);
