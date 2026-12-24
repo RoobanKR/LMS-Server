@@ -65,6 +65,7 @@ const StudentQuestionActivity = require("../models/Courses/moduleStructure/Stude
 const StudentResponse = require("../models/Courses/moduleStructure/StudentResponseSchema");
 const QuestionDraft = require("../models/QuestionDraftModel");
 const OTP = require("../models/OTPModel");
+const PasswordReset = require("../models/PasswordResetModel");
 const NotificationCount = require("../models/NotificationCountModal");
 
 // Client-owned
@@ -239,6 +240,7 @@ function buildDeleteOperations(scope) {
   add("studentResponses", StudentResponse, { student: { $in: userIds } }, userIds);
   add("questionDrafts", QuestionDraft, { userId: { $in: userIds } }, userIds);
   add("otps", OTP, { userId: { $in: userIds } }, userIds);
+  add("passwordResets", PasswordReset, { userId: { $in: userIds } }, userIds);
   add("notifications", NotificationCount, { userId: { $in: userIds } }, userIds);
 
   // ── The client's own records, last ─────────────────────────────────────
