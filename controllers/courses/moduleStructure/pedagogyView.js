@@ -7,6 +7,7 @@ const SubTopic1 = mongoose.model('SubTopic1');
 const CourseStructure = mongoose.model('Course-Structure');
 const LevelView = require('../../../models/Courses/moduleStructure/levelModel');
 const User = require("../../../models/UserModel");
+const { tellAnswered } = require("../../../utils/fileAnswers");
 const Role = require('../../../models/RoleModel');
 // Blank input/expectedOutput on hidden test cases before a student read
 // response leaves this server. Author-like roles still see the real fields.
@@ -6826,7 +6827,7 @@ exports.deleteFileMCQQuestion = async (req, res) => {
 exports.upsertStudentFileProgress = async (req, res) => {
   try {
     const { type, id } = req.params;
-    let { tabType, subcategory, folderPath, fileId, fileName, highestPageReached, totalPages, attendedPageNumber, courseId, answers } = req.body;
+    let { tabType, subcategory, folderPath, fileId, fileName, highestPageReached, totalPages, attendedPageNumber, courseId, answers, partial } = req.body;
     const studentId = req.user?._id?.toString() || req.user?.id?.toString() || req.body.studentId;
 
     if (typeof folderPath === 'string') {
@@ -6851,6 +6852,20 @@ exports.upsertStudentFileProgress = async (req, res) => {
           submittedAt:    new Date(),
         }))
       : [];
+
+    // One answer of a quiz still going on: kept at once, so the trainer's Live
+    // MCQ window counts it. The page counts as attended when the quiz is done.
+    if (partial) {
+      if (!answerRecords.length || !mongoose.Types.ObjectId.isValid(courseId) || !['I_Do', 'We_Do', 'You_Do'].includes(tabType) || !/^[a-f\d]{24}$/i.test(String(fileId))) {
+        return res.status(400).json({ success: false, message: [{ key: 'error', value: 'Missing answers or courseId' }] });
+      }
+      await User.updateOne(
+        { _id: new mongoose.Types.ObjectId(studentId), 'courses.courseId': new mongoose.Types.ObjectId(courseId) },
+        { $push: { [`courses.$.answers.${tabType}.${fileId}.answers`]: { $each: answerRecords } } }
+      );
+      tellAnswered(fileId);
+      return res.status(200).json({ success: true });
+    }
 
     let progressData = {
       fileName:             fileName || '',
@@ -6979,6 +6994,7 @@ exports.upsertStudentFileProgress = async (req, res) => {
           { _id: new mongoose.Types.ObjectId(studentId), 'courses.courseId': new mongoose.Types.ObjectId(courseId) },
           updateOps
         );
+        if (answerRecords.length) tellAnswered(fileId);
         console.log('[FileMCQ] lms-users updated:', { studentId, courseId, tabType, fileId, completionPercentage: computedPercentage, attendedPages: computedAttendedPages });
       } catch (lmsErr) {
         console.warn('[FileMCQ] lms-users write failed (non-fatal):', lmsErr.message);

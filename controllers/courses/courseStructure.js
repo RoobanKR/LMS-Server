@@ -14,6 +14,7 @@ const SubTopic1 = mongoose.model("SubTopic1");
 const ProgramCalendar = require("../../models/Courses/ProgramCalendarModel");
 const ServiceMapping = require("../../models/ServiceMappingModel");
 const { pocCourseFilter, scopeHasCourse } = require("../../utils/pocScope");
+const { forgetCourse } = require("./strictModeController");
 const {
   groupLabel,
   sectionGroupsForCourse,
@@ -424,6 +425,11 @@ exports.createCourseStructure = async (req, res) => {
       for (const kind of ['ppt', 'pdf']) {
         const raw = req.body[`${prefix}[${kind}][whiteboard]`];
         if (raw !== undefined) result[kind].whiteboard = raw === 'true' || raw === true;
+      }
+      // Every type › Private help (off unless turned on)
+      for (const kind of ['ppt', 'pdf', 'video', 'word', 'image', 'zip', 'url']) {
+        const raw = req.body[`${prefix}[${kind}][privateHelp]`];
+        if (raw !== undefined) result[kind].privateHelp = raw === 'true' || raw === true;
       }
 
       // Parse image fields
@@ -1012,6 +1018,11 @@ exports.updateCourseStructure = async (req, res) => {
         const raw = req.body[`${prefix}[${kind}][whiteboard]`];
         if (raw !== undefined) result[kind].whiteboard = raw === 'true' || raw === true;
       }
+      // Every type › Private help (off unless turned on)
+      for (const kind of ['ppt', 'pdf', 'video', 'word', 'image', 'zip', 'url']) {
+        const raw = req.body[`${prefix}[${kind}][privateHelp]`];
+        if (raw !== undefined) result[kind].privateHelp = raw === 'true' || raw === true;
+      }
 
       // Parse image fields
       if (req.body[`${prefix}[image][enabled]`] !== undefined) {
@@ -1503,6 +1514,7 @@ exports.updateCourseStructure = async (req, res) => {
         message: [{ key: "error", value: "Course not found" }],
       });
     }
+    forgetCourse(updatedCourse._id);
     await refreshSectionGroups(updatedCourse._id, req.user?.id);
     
     console.log("Course updated successfully:", {

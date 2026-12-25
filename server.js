@@ -66,6 +66,7 @@ const strictModeRoutes = require('./routes/courses/strictModeRoutes');
 const livePollRoutes = require('./routes/courses/livePollRoutes');
 const slideToolRoutes = require('./routes/courses/slideToolRoutes');
 const { registerLivePollSocket } = require('./controllers/courses/livePollController');
+const { registerFileAnswersSocket } = require('./utils/fileAnswers');
 const { registerWhiteboardSocket } = require('./controllers/courses/whiteboardController');
 const testYourSkillsRoutes = require('./routes/courses/moduleStructure/testYourSkillsRoutes');
 const retestRoutes = require('./routes/courses/moduleStructure/retestRoutes');
@@ -155,6 +156,8 @@ app.use('/api/code-files', (req, res, next) => codeFilesJson(req, res, (err) => 
 // 64 KB, checked in exerciseAndQuestion.js) and the update call sends the
 // question twice (nested and top level), which can pass the 100 KB default.
 app.use(['/question-add', '/question-update', '/api/db'], express.json({ limit: '1mb' }));
+// A whiteboard drawing saved as a teacher note (boardNoteController.js)
+app.use('/board-notes', express.json({ limit: '16mb' }));
 app.use(express.json({ extended: false }));
 // Allowed browser origins. The built-in list is the Vercel deployments plus
 // local dev; CORS_ORIGINS adds any others (comma-separated) so a new host does
@@ -272,6 +275,9 @@ io.on('connection', (socket) => {
 
   // ── Live poll: the vote page and the trainer's poll window (poll-<code>) ──
   registerLivePollSocket(socket);
+
+  // ── Live MCQ window: a student answered a question of this file ──────────
+  registerFileAnswersSocket(socket);
 
   // ── Whiteboard: the trainer's drawing on a slide / page, live to the class ──
   registerWhiteboardSocket(socket);

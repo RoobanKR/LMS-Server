@@ -12,6 +12,7 @@ const { courseOf } = require("./strictModeController");
 //             board:unwatch { courseId, fileId }
 //   from here board:state { fileId, state | null }          whose board, all of it
 //             board:op    { fileId, op }                    one change
+//             board:notes { fileId }                        the saved notes changed
 // Only trainers and admins get a board of their own: board:op from a socket
 // that was not let in by board:open is ignored.
 
@@ -48,6 +49,11 @@ setInterval(() => {
   wb.sweep();
   for (const key of watchers.keys()) chooseAll(key);
 }, 10 * 1000).unref();
+
+// A teacher note was saved, renamed or deleted: the open viewers read them again
+exports.tellNotes = (courseId, fileId) => {
+  for (const socket of (watchers.get(`${courseId}:${fileId}`) || new Map()).keys()) socket.emit("board:notes", { fileId });
+};
 
 const reply = (ack, data) => { if (typeof ack === "function") ack(data); };
 

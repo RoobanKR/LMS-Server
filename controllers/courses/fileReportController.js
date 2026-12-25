@@ -59,6 +59,12 @@ const inSection = (section, fileId) => {
   return null;
 };
 
+/** The module, sub module, topic or sub topic a file is in, with that tab's content. */
+const loadNode = async (nodeId, tab) =>
+  isId(nodeId) && TABS.includes(tab)
+    ? (await Promise.all(nodeModels().map((M) => M.findById(nodeId).select(`title courses pedagogy.${tab} batchPedagogy`).lean()))).find(Boolean) || null
+    : null;
+
 /** The file, and the batch whose own copy it is ("" = shared by all batches). */
 function findFile(node, tab, fileId) {
   const shared = inSection(node?.pedagogy?.[tab], fileId);
@@ -209,9 +215,7 @@ exports.fileReport = async (req, res) => {
     const tab = TABS.includes(req.query.tabType) ? req.query.tabType : "I_Do";
     if (!isId(nodeId) || !isId(fileId)) return res.status(400).json(msg("The file is not known"));
 
-    const nodes = await Promise.all(nodeModels().map((M) =>
-      M.findById(nodeId).select(`title courses pedagogy.${tab} batchPedagogy`).lean()));
-    const node = nodes.find(Boolean);
+    const node = await loadNode(nodeId, tab);
     const found = node && findFile(node, tab, fileId);
     if (!found) return res.status(404).json(msg("This file is no longer in the course"));
     const { file, batchKey } = found;
@@ -281,4 +285,4 @@ exports.fileReport = async (req, res) => {
   }
 };
 
-exports.helpers = { findFile, mcqsOf, codingOf, latestAnswers };
+exports.helpers = { findFile, loadNode, mcqsOf, codingOf, latestAnswers };

@@ -59,6 +59,7 @@ const newEntry = (userId, now) => ({
   tabs: new Map(), // viewer id -> last seen
   places: new Map(), // viewer id -> the place on show in it
   lead: "", // …the one the class follows: the last that moved
+  quiz: 0, // the slide whose Live MCQ window is open in it: its students get the questions now
   closedAt: 0,
 });
 
@@ -106,7 +107,8 @@ const placeOf = (e) => e.places.get(e.tabs.has(e.lead) ? e.lead : [...e.tabs.key
 // A trainer's viewer says where it is.
 //   who = { userId, groups }   groups: ids of the batches they teach in the
 //                              course; none = not on a batch (an admin): all
-//   r   = { tab, position, paged, playing, beat, on, was }
+//   r   = { tab, position, paged, playing, beat, on, was, quiz }
+//         quiz = the Live MCQ window of this slide is open
 //         beat = nothing new, only "still open"; on = the switch was used;
 //         was = { on, limit } as this viewer last heard it, for a class this
 //         server no longer knows (restarted while the viewer stayed open)
@@ -131,6 +133,7 @@ function report(fileId, who, r, now = Date.now()) {
   if (!e.tabs.has(e.lead) || (before !== undefined && before !== r.position) || typeof r.on === "boolean") e.lead = tab;
   e.tabs.set(tab, now);
   e.places.set(tab, r.position);
+  if (e.lead === tab) e.quiz = r.paged && r.quiz ? r.position : 0;
   if (!r.beat || e.position === null) move(e, r.position, !!r.playing, now);
   if (typeof r.on === "boolean") {
     // Switched on again: the class starts from the slide on show
@@ -159,6 +162,7 @@ function leave(fileId, userId, tab, now = Date.now()) {
   const e = files.get(String(fileId))?.staff.get(String(userId));
   if (!e || !e.tabs.has(String(tab))) return null;
   const keep = e.tabs.size === 1 ? placeToKeep(fileId, e, now) : null;
+  if (e.lead === String(tab)) e.quiz = 0;
   e.places.delete(String(tab));
   e.tabs.delete(String(tab));
   if (!e.tabs.size) close(e, now);
@@ -191,6 +195,7 @@ function classOf(fileId, groups, now) {
     limit,
     place: placeOf(leader),
     leader: leader.userId,
+    quiz: leader.quiz && leader.quiz === placeOf(leader) ? leader.quiz : 0,
     paged: leader.paged,
     playing: counted.some((e) => e.playing && e.position >= limit),
     over: now - Math.max(...here.map((e) => e.activeAt)) > OVER_MS,
@@ -204,7 +209,7 @@ function forStudent(fileId, groups, now = Date.now()) {
   if (!c || !c.on || (c.over && !c.paged)) return { held: false, at: now };
   // Left open for an hour: as if closed there
   if (c.over) return { held: true, closed: true, limit: c.place, at: now };
-  return { held: true, limit: c.limit, place: c.place, playing: c.playing, at: now };
+  return { held: true, limit: c.limit, place: c.place, playing: c.playing, ...(c.quiz ? { quiz: c.quiz } : {}), at: now };
 }
 
 // What a trainer's viewer shows: the class's switch and how far its students may go.

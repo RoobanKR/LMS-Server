@@ -177,6 +177,9 @@ const fileResourceSchema = new mongoose.Schema({
   // PPT / PDF — the trainer can write on the slide / page and on blank boards,
   // and the students in the class see it live (utils/whiteboard.js)
   whiteboard: { type: Boolean, default: false },
+  // Every type — students can raise a hand in it, seen by the trainers only
+  // (controllers/courses/raisedHandController.js)
+  privateHelp: { type: Boolean, default: false },
   allowedFormats: [{ type: String }]
 }, { _id: false });
  
@@ -194,7 +197,7 @@ const resourceConfigSchema = new mongoose.Schema({
   word: fileResourceSchema,
   image: fileResourceSchema,
   zip: fileResourceSchema,
-  url: { enabled: { type: Boolean, default: false } },
+  url: { enabled: { type: Boolean, default: false }, privateHelp: { type: Boolean, default: false } },
   aiChat:  { enabled: { type: Boolean, default: false } },
   aiSummary:  { enabled: { type: Boolean, default: false } },
   notes: { enabled: { type: Boolean, default: false } },

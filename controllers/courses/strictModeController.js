@@ -13,6 +13,8 @@ const StrictPlace = require("../../models/Courses/StrictPlaceModel");
 
 const msg = (value, key = "error") => ({ message: [{ key, value }] });
 const KINDS = ["ppt", "pdf", "word", "video"];
+// Private help is there for every type (raisedHandController.js)
+const HELP_KINDS = [...KINDS, "image", "zip", "url"];
 
 // Which types have strict mode on in this course, and who is on which batch.
 // Every open viewer asks again and again, so this is read once a minute. Only
@@ -21,14 +23,17 @@ const KINDS = ["ppt", "pdf", "word", "video"];
 const COURSE_TTL_MS = 60 * 1000;
 const OFF_TTL_MS = 5 * 1000;
 const courses = new Map();
-// `flag`: "strictMode", or "whiteboard" (whiteboardController.js reads it here too).
+// `flag`: "strictMode", "whiteboard" or "privateHelp" (their controllers read it here
+// too; private help asks for all types at once, without a `kind`).
 const courseOf = async (courseId, kind, flag = "strictMode") => {
   const key = String(courseId || "");
-  if (!mongoose.Types.ObjectId.isValid(key) || !KINDS.includes(kind)) return null;
+  const help = flag === "privateHelp";
+  if (!mongoose.Types.ObjectId.isValid(key) || !(help || KINDS.includes(kind))) return null;
   const known = courses.get(key);
-  if (known && Date.now() - known.at < ((flag === "whiteboard" ? known.board : known.on)[kind] ? COURSE_TTL_MS : OFF_TTL_MS)) return known;
+  const isOn = known && (help ? known.help.length > 0 : (flag === "whiteboard" ? known.board : known.on)[kind]);
+  if (known && Date.now() - known.at < (isOn ? COURSE_TTL_MS : OFF_TTL_MS)) return known;
   const doc = await CourseStructure.findById(key)
-    .select("resourcesType.iDo batchAndParticipants._id batchAndParticipants.archivedBySync batchAndParticipants.users.user batchAndParticipants.users.status")
+    .select("institution resourcesType.iDo batchAndParticipants._id batchAndParticipants.archivedBySync batchAndParticipants.users.user batchAndParticipants.users.status")
     .lean();
   if (!doc) return null;
   const on = {}, board = {};
@@ -46,7 +51,9 @@ const courseOf = async (courseId, kind, flag = "strictMode") => {
       batches.set(id, [...(batches.get(id) || []), String(b._id)]);
     }
   }
-  const course = { at: Date.now(), on, board, batchesOf: (userId) => batches.get(String(userId)) || [],
+  const course = { at: Date.now(), on, board, institution: doc.institution ? String(doc.institution) : "",
+    help: HELP_KINDS.filter((k) => doc.resourcesType?.iDo?.[k]?.enabled === true && doc.resourcesType.iDo[k].privateHelp === true),
+    batchesOf: (userId) => batches.get(String(userId)) || [],
     batchIds: (doc.batchAndParticipants || []).filter((b) => !b.archivedBySync).map((b) => String(b._id)) };
   courses.set(key, course);
   return course;
@@ -132,7 +139,7 @@ setInterval(async () => {
   for (const [id, c] of courses) if (Date.now() - c.at > 10 * COURSE_TTL_MS) courses.delete(id);
 }, SWEEP_MS).unref();
 
-// PUT /strict-mode/:fileId?courseId=&kind=  { tab, position, playing, beat, on, was, leave, closed }
+// PUT /strict-mode/:fileId?courseId=&kind=  { tab, position, playing, beat, on, was, quiz, leave, closed }
 // A trainer's (or admin's) viewer: where it is, its switch, or that it was closed
 // (`closed`: with Yes on "Close at slide 30?", 30 being `position`).
 exports.reportClass = async (req, res) => {
@@ -173,6 +180,7 @@ exports.reportClass = async (req, res) => {
       beat: b.beat === true,
       on: b.on,
       was: b.was,
+      quiz: b.quiz === true,
     });
     // Switched off: the whole file is open, after the class too
     if (b.on === false && paged) await openAll(fileId, theirs);
@@ -203,3 +211,5 @@ exports.readClass = async (req, res) => {
 };
 
 exports.courseOf = courseOf;
+/** The course was saved: its settings are read again at once. */
+exports.forgetCourse = (courseId) => courses.delete(String(courseId));

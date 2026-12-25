@@ -6,8 +6,9 @@
 //
 // Kept in memory, like Strict mode (strictMode.js): there is one server
 // process, and an open viewer sends its drawing again after a restart. Nothing
-// is written to the database: a drawing the trainer saves stays in their own
-// browser until 8 that night (client whiteboard/localBoards.ts).
+// is written to the database here. A drawing the trainer saves as a note is
+// (boardNoteController.js); one only kept for the day stays in their own browser
+// until 8 that night (client whiteboard/localBoards.ts).
 
 // Closed (or silent) this long, the drawing is thrown away. Until then a
 // trainer who opens the file again goes on with it.
@@ -191,4 +192,12 @@ function sweep(now = Date.now()) {
   }
 }
 
-module.exports = { open, close, forget, apply, stateOf, boardFor, sweep, files, KEEP_MS };
+// A whole drawing to keep as a note (boardNoteController.js), cleaned the same way.
+function cleanDrawing(pages, boards) {
+  const b = newBoard("", null);
+  for (const [page, items] of Object.entries(pages && typeof pages === "object" ? pages : {})) apply(b, { a: "put", page, items });
+  apply(b, { a: "view", boards });
+  return { pages: stateOf(b).pages, boards: b.boards };
+}
+
+module.exports = { cleanDrawing, open, close, forget, apply, stateOf, boardFor, sweep, files, KEEP_MS };
