@@ -139,8 +139,8 @@ setInterval(async () => {
   for (const [id, c] of courses) if (Date.now() - c.at > 10 * COURSE_TTL_MS) courses.delete(id);
 }, SWEEP_MS).unref();
 
-// PUT /strict-mode/:fileId?courseId=&kind=  { tab, position, playing, beat, on, was, quiz, leave, closed }
-// A trainer's (or admin's) viewer: where it is, its switch, or that it was closed
+// PUT /strict-mode/:fileId?courseId=&kind=  { tab, position, playing, beat, on, way, was, quiz, leave, closed }
+// A trainer's (or admin's) viewer: where it is, its switch, the way picked in its ⋮, or that it was closed
 // (`closed`: with Yes on "Close at slide 30?", 30 being `position`).
 exports.reportClass = async (req, res) => {
   try {
@@ -179,6 +179,7 @@ exports.reportClass = async (req, res) => {
       playing: b.playing === true,
       beat: b.beat === true,
       on: b.on,
+      way: b.way,
       was: b.was,
       quiz: b.quiz === true,
     });

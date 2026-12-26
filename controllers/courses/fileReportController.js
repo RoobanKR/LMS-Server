@@ -99,6 +99,7 @@ const mcqsOf = (file) =>
       kind: "mcq",
       position: placeOfMcq(q),
       title: str(q.mcqQuestion?.questionTitle),
+      topic: str(q.mcqQuestion?.topic),
       options: (q.mcqQuestion?.options || []).map((o) => ({ text: optionText(o), correct: !!o?.isCorrect, ...(o?.imageUrl ? { image: o.imageUrl } : {}) })),
     }));
 
@@ -152,6 +153,18 @@ function latestAnswers(records, questions) {
       at: at ? new Date(at).toISOString() : null,
     };
   });
+}
+
+/** These people's latest answers to the MCQs of a file. */
+async function answersOf(userIds, courseId, tab, fileId, mcqs) {
+  if (!mcqs.length || !userIds.length || !TABS.includes(tab) || !isId(fileId)) return [];
+  const rows = await User.aggregate([
+    { $match: { _id: { $in: userIds } } },
+    { $project: { c: { $filter: { input: { $ifNull: ["$courses", []] }, as: "c", cond: { $eq: [{ $toString: "$$c.courseId" }, courseId] } } } } },
+    { $project: { records: { $map: { input: "$c", as: "c", in: `$$c.answers.${tab}.${fileId}.answers` } } } },
+  ]);
+  return rows.flatMap((row) =>
+    latestAnswers((row.records || []).filter(Array.isArray).flat(), mcqs).map((a) => ({ studentId: str(row._id), ...a })));
 }
 
 // ── The students ────────────────────────────────────────────────────────────
@@ -229,14 +242,8 @@ exports.fileReport = async (req, res) => {
     const exercises = await SlideExercise.find({ entityId: nodeId, fileId, isActive: { $ne: false } }).sort({ position: 1 }).lean();
     const coding = codingOf(exercises);
 
-    const [answerRows, runRows] = await Promise.all([
-      mcqs.length && userIds.length
-        ? User.aggregate([
-            { $match: { _id: { $in: userIds } } },
-            { $project: { c: { $filter: { input: { $ifNull: ["$courses", []] }, as: "c", cond: { $eq: [{ $toString: "$$c.courseId" }, courseId] } } } } },
-            { $project: { records: { $map: { input: "$c", as: "c", in: `$$c.answers.${tab}.${fileId}.answers` } } } },
-          ])
-        : [],
+    const [answers, runRows] = await Promise.all([
+      answersOf(userIds, courseId, tab, fileId, mcqs),
       coding.length && userIds.length
         ? SlideExerciseAttempt.aggregate([
             { $match: { exerciseId: { $in: exercises.map((e) => e._id) }, userId: { $in: userIds } } },
@@ -254,8 +261,6 @@ exports.fileReport = async (req, res) => {
         : [],
     ]);
 
-    const answers = answerRows.flatMap((row) =>
-      latestAnswers((row.records || []).filter(Array.isArray).flat(), mcqs).map((a) => ({ studentId: str(row._id), ...a })));
     const codeKeys = new Set(coding.map((q) => `${q.exerciseId}:${q.id}`));
     const runs = runRows
       .filter((r) => codeKeys.has(`${str(r._id.e)}:${str(r._id.q)}`))
@@ -285,4 +290,4 @@ exports.fileReport = async (req, res) => {
   }
 };
 
-exports.helpers = { findFile, loadNode, mcqsOf, codingOf, latestAnswers };
+exports.helpers = { findFile, loadNode, mcqsOf, codingOf, latestAnswers, answersOf };

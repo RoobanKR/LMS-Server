@@ -7,7 +7,7 @@ const SubTopic1 = mongoose.model('SubTopic1');
 const CourseStructure = mongoose.model('Course-Structure');
 const LevelView = require('../../../models/Courses/moduleStructure/levelModel');
 const User = require("../../../models/UserModel");
-const { tellAnswered } = require("../../../utils/fileAnswers");
+const { tellAnswered, tellMcqsChanged } = require("../../../utils/fileAnswers");
 const Role = require('../../../models/RoleModel');
 // Blank input/expectedOutput on hidden test cases before a student read
 // response leaves this server. Author-like roles still see the real fields.
@@ -6289,8 +6289,31 @@ async function uploadImageToSupabase(file, folderPath) {
   }
 }
 
+// A class finishes a slide's quiz in the same seconds in which the trainer may be
+// saving the next MCQ, and each of these rewrites the node's whole list of files:
+// of two at once the second was refused (VersionError), so an MCQ was not saved, or
+// a student's finished slide was not counted. Now one after the other, per node,
+// the trainer before the students still waiting.
+const lines = new Map(); // node id -> who waits while one is being saved
+const inTurn = (handler, first = false) => async (req, res) => {
+  const id = String(req.params.id);
+  const line = lines.get(id);
+  if (line) await new Promise((go) => (first ? line.unshift(go) : line.push(go)));
+  else lines.set(id, []);
+  try {
+    return await handler(req, res);
+  } finally {
+    const next = lines.get(id).shift();
+    if (next) next();
+    else lines.delete(id);
+  }
+};
+
+// What an MCQ is about, as the trainer typed it: on the question and on each answer to it
+const topicText = (v) => (typeof v === 'string' ? v.replace(/\s+/g, ' ').trim().slice(0, 100) : '');
+
 // Add MCQ question to a file
-exports.addMCQQuestionToFile = async (req, res) => {
+exports.addMCQQuestionToFile = inTurn(async (req, res) => {
   try {
     const { type, id } = req.params; // type: module/submodule/topic/subtopic
 
@@ -6455,8 +6478,8 @@ exports.addMCQQuestionToFile = async (req, res) => {
         })
       );
 
-      // Process question image if any
-      let questionImageUrl = null;
+      // Process question image if any: its address (the form has uploaded it) or the file itself
+      let questionImageUrl = questionData.questionImageUrl || null;
       const questionImageField = `question_${i}_image`;
       const questionImageFile = req.files?.[questionImageField];
 
@@ -6486,6 +6509,7 @@ exports.addMCQQuestionToFile = async (req, res) => {
         pageNumber: questionData.pageNumber || questionData.videoTimestamp || questionData.timestamp || 0,
         mcqQuestion: {
           questionTitle: questionData.mcqQuestionTitle,
+          topic: topicText(questionData.mcqQuestionTopic) || undefined,
           explanation: questionData.mcqQuestionDescription || '',
           options: formattedOptions,
           correctAnswers: questionData.mcqQuestionCorrectAnswers,
@@ -6529,6 +6553,7 @@ exports.addMCQQuestionToFile = async (req, res) => {
 
     // Save the entity
     await entity.save();
+    tellMcqsChanged(fileId);
 
     return res.status(200).json({
       success: true,
@@ -6558,7 +6583,7 @@ exports.addMCQQuestionToFile = async (req, res) => {
       message: [{ key: "error", value: "Internal server error" }]
     });
   }
-};
+}, true);
 
 // ─── getExerciseSubmissionStatus ─────────────────────────────────────────────
 // GET /analytics/exercise-submission-status
@@ -6696,7 +6721,7 @@ exports.getFileMCQQuestions = async (req, res) => {
 };
 
 // ─── UPDATE FILE MCQ QUESTION ─────────────────────────────────────────────────
-exports.updateFileMCQQuestion = async (req, res) => {
+exports.updateFileMCQQuestion = inTurn(async (req, res) => {
   try {
     const { type, id } = req.params;
     let { tabType, subcategory, folderPath, fileId, questionId, questionData } = req.body;
@@ -6746,7 +6771,12 @@ exports.updateFileMCQQuestion = async (req, res) => {
       mcqQuestion: {
         ...((existing.mcqQuestion && existing.mcqQuestion.toObject) ? existing.mcqQuestion.toObject() : existing.mcqQuestion || {}),
         questionTitle: questionData.mcqQuestionTitle || existing.mcqQuestion.questionTitle,
+        topic: topicText(questionData.mcqQuestionTopic) || existing.mcqQuestion.topic,
         explanation: questionData.mcqQuestionDescription || existing.mcqQuestion.explanation || '',
+        // Empty = the picture was taken away; not sent = as it was
+        ...(typeof questionData.questionImageUrl === 'string'
+          ? { questionImage: questionData.questionImageUrl ? { imageUrl: questionData.questionImageUrl, alignment: 'center', sizePercent: 60 } : undefined }
+          : {}),
         options: updatedOptions,
         correctAnswers: questionData.mcqQuestionCorrectAnswers || existing.mcqQuestion.correctAnswers,
         mcqQuestionType: questionData.mcqQuestionType || existing.mcqQuestion.mcqQuestionType,
@@ -6766,16 +6796,17 @@ exports.updateFileMCQQuestion = async (req, res) => {
     }
 
     await entity.save();
+    tellMcqsChanged(fileId);
 
     return res.status(200).json({ success: true, message: [{ key: 'success', value: 'Question updated' }], data: file.mcqQuestions[qIdx] });
   } catch (err) {
     console.error('Error updating file MCQ question:', err);
     return res.status(500).json({ success: false, message: [{ key: 'error', value: err.message }] });
   }
-};
+}, true);
 
 // ─── DELETE FILE MCQ QUESTION ─────────────────────────────────────────────────
-exports.deleteFileMCQQuestion = async (req, res) => {
+exports.deleteFileMCQQuestion = inTurn(async (req, res) => {
   try {
     const { type, id } = req.params;
     let { tabType, subcategory, folderPath, fileId, questionId } = req.body;
@@ -6816,15 +6847,16 @@ exports.deleteFileMCQQuestion = async (req, res) => {
     }
 
     await entity.save();
+    tellMcqsChanged(fileId);
     return res.status(200).json({ success: true, message: [{ key: 'success', value: 'Question deleted' }] });
   } catch (err) {
     console.error('Error deleting file MCQ question:', err);
     return res.status(500).json({ success: false, message: [{ key: 'error', value: err.message }] });
   }
-};
+}, true);
 
 // ─── UPSERT STUDENT FILE PROGRESS ────────────────────────────────────────────
-exports.upsertStudentFileProgress = async (req, res) => {
+const upsertStudentFileProgress = async (req, res) => {
   try {
     const { type, id } = req.params;
     let { tabType, subcategory, folderPath, fileId, fileName, highestPageReached, totalPages, attendedPageNumber, courseId, answers, partial } = req.body;
@@ -6845,6 +6877,7 @@ exports.upsertStudentFileProgress = async (req, res) => {
           pageNumber:     pg,
           questionId:     a.questionId ? new mongoose.Types.ObjectId(a.questionId) : undefined,
           questionTitle:  a.questionTitle || '',
+          topic:          topicText(a.topic),
           selectedChoice: a.selectedChoice || '',
           correctChoice:  a.correctChoice || '',
           isCorrect:      !!a.isCorrect,
@@ -7007,6 +7040,9 @@ exports.upsertStudentFileProgress = async (req, res) => {
     return res.status(500).json({ success: false, message: [{ key: 'error', value: err.message }] });
   }
 };
+// One answer goes straight to the student's own record: no waiting
+const finishInTurn = inTurn(upsertStudentFileProgress);
+exports.upsertStudentFileProgress = (req, res) => (req.body?.partial ? upsertStudentFileProgress : finishInTurn)(req, res);
 
 
 // ─── GET STUDENT FILE PROGRESS ────────────────────────────────────────────────
@@ -7264,14 +7300,22 @@ exports.getStudentFileProgress = async (req, res) => {
     const progress = (file.studentFileProgress || []).find(p => p.studentId === studentId);
 
     // All unique page/slide numbers that have MCQs on this file
+    const questions = (file.mcqQuestions || []).filter(q => q.isActive !== false);
     const allMcqPages = [...new Set(
-      (file.mcqQuestions || [])
-        .filter(q => q.isActive !== false)
+      questions
         .map(q => {
           const raw = q.pageNumber || q.videoTimestamp || q.timestamp || 0;
           return typeof raw === 'number' ? Math.round(raw) : parseInt(String(raw)) || 0;
         })
     )].filter(p => p > 0);
+
+    // The student's viewer (quiz/useFileQuiz.ts) asks each question once, on its
+    // slide: the questions as they are now, and which of them this student has
+    // answered. Without the answers it goes by attemptedPages.
+    const { answersOf, mcqsOf } = require('../fileReportController').helpers;
+    const mine = await answersOf([new mongoose.Types.ObjectId(studentId)], String(entity.courses), tabType, fileId, mcqsOf(file))
+      .then(list => list.map(({ questionId, pick, correct }) => ({ questionId, pick, correct })))
+      .catch(err => { console.warn('[FileMCQ] own answers not read (non-fatal):', err.message); });
 
     return res.status(200).json({
       success: true,
@@ -7284,6 +7328,8 @@ exports.getStudentFileProgress = async (req, res) => {
         totalMcqPages: allMcqPages.length,
         allMcqPages,
         completionPercentage: progress?.completionPercentage || 0,
+        questions,
+        mine,
       },
     });
   } catch (err) {

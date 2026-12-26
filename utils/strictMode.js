@@ -2,7 +2,8 @@
 // Course Setup › Resource Type › PPT / PDF / Word / Video › Strict mode. While a
 // trainer or admin has such a file open, the students' slides and pages are the
 // trainer's own (`place`: forward and back with them), and a video can't be
-// played past the second the class has reached (`limit`). The viewers report here
+// played past the second the class has reached (`limit`). Slides can also be held
+// "up to" the trainer's (see WAYS). The viewers report here
 // through controllers/courses/strictModeController.js; this file only keeps who
 // has which file open where, and answers how far a student may go.
 //
@@ -29,6 +30,11 @@ const OVER_MS = 60 * 60 * 1000;
 // A student's viewer asks again every 40 s; silent this long it is closed.
 const STUDENT_GONE_MS = 100 * 1000;
 
+// How a class is held on slides, as chosen in the ⋮ beside the switch:
+//   same  the students are on the trainer's slide, forward and back with them
+//   upto  they may look back at earlier slides too, but not ahead of the trainer
+const WAYS = ["same", "upto"];
+
 // fileId -> {
 //   staff:    Map<userId, entry>              (see newEntry)
 //   students: Map<userId, { groups, seen }>   who is looking at it
@@ -48,6 +54,8 @@ const newEntry = (userId, now) => ({
   openedAt: now,
   on: true, // as Course Setup says, until the switch in the viewer is used
   switchedAt: 0, // …when that was (0 = never)
+  way: "same", // how the class is held (WAYS)
+  wayAt: 0, // …when another one was picked during the class (0 = never)
   position: null, // slide / page / second on show now; null = not open
   since: now, // …since when (a video: since when it plays on without a jump)
   reportedAt: now,
@@ -107,11 +115,13 @@ const placeOf = (e) => e.places.get(e.tabs.has(e.lead) ? e.lead : [...e.tabs.key
 // A trainer's viewer says where it is.
 //   who = { userId, groups }   groups: ids of the batches they teach in the
 //                              course; none = not on a batch (an admin): all
-//   r   = { tab, position, paged, playing, beat, on, was, quiz }
+//   r   = { tab, position, paged, playing, beat, on, way, was, quiz }
 //         quiz = the Live MCQ window of this slide is open
 //         beat = nothing new, only "still open"; on = the switch was used;
-//         was = { on, limit } as this viewer last heard it, for a class this
-//         server no longer knows (restarted while the viewer stayed open)
+//         way = one of WAYS was picked;
+//         was = { on, limit, way } as this viewer last heard it, for a class this
+//         server doesn't know: just opened (the way this trainer picked last
+//         time), or the server restarted while the viewer stayed open
 function report(fileId, who, r, now = Date.now()) {
   const { staff } = fileOf(fileId);
   const id = String(who.userId);
@@ -124,6 +134,7 @@ function report(fileId, who, r, now = Date.now()) {
         e.on = false;
         e.switchedAt = now;
       }
+      if (WAYS.includes(r.was.way)) e.way = r.was.way;
     }
   }
   e.groups = who.groups && who.groups.length ? who.groups.map(String) : null;
@@ -143,6 +154,11 @@ function report(fileId, who, r, now = Date.now()) {
     }
     e.on = r.on;
     e.switchedAt = now;
+    e.activeAt = now;
+  }
+  if (WAYS.includes(r.way)) {
+    e.way = r.way;
+    e.wayAt = now;
     e.activeAt = now;
   }
 }
@@ -183,7 +199,8 @@ function classOf(fileId, groups, now) {
   // One switch for the class: the last one to use it decides, also an admin who
   // comes in later. Untouched it is on.
   const began = Math.min(...leading.map((e) => e.openedAt));
-  const used = here.filter((e) => e.switchedAt >= began).sort((a, b) => b.switchedAt - a.switchedAt)[0];
+  const last = (at) => here.filter((e) => e[at] >= began).sort((a, b) => b[at] - a[at])[0];
+  const used = last("switchedAt");
   const lastMove = Math.max(...leading.map((e) => e.movedAt));
   const counted = leading.filter((e) => lastMove - e.movedAt < IDLE_MS);
   const limit = Math.max(...counted.map((e) => Math.max(e.position, reachedOf(e, now))));
@@ -194,6 +211,7 @@ function classOf(fileId, groups, now) {
     on: used ? used.on : true,
     limit,
     place: placeOf(leader),
+    way: (last("wayAt") || leader).way,
     leader: leader.userId,
     quiz: leader.quiz && leader.quiz === placeOf(leader) ? leader.quiz : 0,
     paged: leader.paged,
@@ -203,20 +221,20 @@ function classOf(fileId, groups, now) {
 }
 
 // What a student's viewer needs: the slide the class is on (a video: how far
-// they may go), or that they are free.
+// they may go) and whether they may look back from it, or that they are free.
 function forStudent(fileId, groups, now = Date.now()) {
   const c = classOf(fileId, groups, now);
   if (!c || !c.on || (c.over && !c.paged)) return { held: false, at: now };
   // Left open for an hour: as if closed there
   if (c.over) return { held: true, closed: true, limit: c.place, at: now };
-  return { held: true, limit: c.limit, place: c.place, playing: c.playing, ...(c.quiz ? { quiz: c.quiz } : {}), at: now };
+  return { held: true, limit: c.limit, place: c.place, playing: c.playing, ...(c.paged && c.way === "upto" ? { way: c.way } : {}), ...(c.quiz ? { quiz: c.quiz } : {}), at: now };
 }
 
-// What a trainer's viewer shows: the class's switch and how far its students may go.
+// What a trainer's viewer shows: the class's switch, how it is held and how far its students may go.
 function forTrainer(fileId, userId, now = Date.now()) {
   const e = files.get(String(fileId))?.staff.get(String(userId));
   const c = e && classOf(fileId, e.groups, now);
-  return c ? { on: c.on, limit: c.limit, place: c.place, at: now } : null;
+  return c ? { on: c.on, limit: c.limit, place: c.place, way: c.way, at: now } : null;
 }
 
 // A student's viewer has the file open.

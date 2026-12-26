@@ -400,6 +400,7 @@ const fileMcqAnswerSchema = new mongoose.Schema({
   pageNumber:     { type: Number },
   questionId:     { type: mongoose.Schema.Types.ObjectId },
   questionTitle:  { type: String, default: '' },
+  topic:          { type: String, default: '' },
   selectedChoice: { type: String, default: '' },
   correctChoice:  { type: String, default: '' },
   isCorrect:      { type: Boolean, default: false },

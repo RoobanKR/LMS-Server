@@ -1,8 +1,8 @@
 // ─── Whiteboard: the trainer's drawing on a PPT / PDF ───────────────────────
 // Course Setup › Resource Type › PPT / PDF › Whiteboard. What a trainer writes
-// on a slide or page (pen, highlighter, shapes, text) and on blank boards,
-// kept for as long as the class lasts, so a student who joins late gets all of
-// it. Who may draw and who sees whose board: whiteboardController.js.
+// (pen, highlighter, shapes, text) on the whiteboard under each slide or page,
+// or on the slide itself, kept for as long as the class lasts, so a student who
+// joins late gets all of it. Who may draw and who sees whose board: whiteboardController.js.
 //
 // Kept in memory, like Strict mode (strictMode.js): there is one server
 // process, and an open viewer sends its drawing again after a restart. Nothing
@@ -23,8 +23,9 @@ const MAX_TEXT = 1000;
 const MAX_BOARDS = 30;
 
 const TYPES = ["pen", "hl", "line", "arrow", "rect", "oval", "text"];
-// p12 = slide / page 12, w2 = blank board 2
-const PAGE = /^[pw][1-9]\d{0,3}$/;
+// p12 = on slide / page 12 itself, b12-1 = the first whiteboard under it, w2 = a
+// board that belongs to no slide (Office Online, and before slides had their own)
+const PAGE = /^(?:[pw][1-9]\d{0,3}|b[1-9]\d{0,3}-[1-9]\d?)$/;
 const ID = /^[\w-]{1,32}$/;
 
 // `${courseId}:${fileId}` -> Map<trainer's user id, board>
@@ -37,9 +38,10 @@ const newBoard = (userId, groups) => ({
   rev: 0, // changes so far: a viewer that counted the same has everything
   pages: new Map(), // page -> Map<item id, item>
   numbers: 0,
-  shown: false, // the toolbar is open: the students see it
-  board: 0, // the blank board on show, 0 = the file
-  boards: 0, // how many blank boards there are
+  shown: false, // the whiteboard is open: the students see it
+  sheet: 0, // which of the slide's whiteboards is on show
+  board: 0, // instead of it, a board of no slide; 0 = none
+  boards: 0, // how many of those there are
   place: null, // the slide / page the trainer is on
   activeAt: Date.now(),
   sockets: new Set(),
@@ -99,7 +101,7 @@ const put = (b, page, item) => {
 //   { a: "put",  page, items }           new or changed items
 //   { a: "more", page, id, p }           a stroke goes on
 //   { a: "del",  page, ids }
-//   { a: "view", shown, board, boards, place }
+//   { a: "view", shown, sheet, board, boards, place }
 //   { a: "reset" }                       the viewer sends everything again
 function apply(b, op, now = Date.now()) {
   b.rev += 1;
@@ -115,6 +117,7 @@ function apply(b, op, now = Date.now()) {
     b.shown = op.shown === true;
     b.boards = n(op.boards);
     b.board = Math.min(n(op.board), b.boards);
+    b.sheet = n(op.sheet);
     b.place = PAGE.test(op.place) ? op.place : null;
     return { a: "view", ...viewOf(b) };
   }
@@ -139,7 +142,7 @@ function apply(b, op, now = Date.now()) {
   return null;
 }
 
-const viewOf = (b) => ({ shown: b.shown, board: b.board, boards: b.boards, place: b.place });
+const viewOf = (b) => ({ shown: b.shown, sheet: b.sheet, board: b.board, boards: b.boards, place: b.place });
 
 const stateOf = (b) => ({
   epoch: b.epoch,

@@ -13,7 +13,7 @@ const BoardNoteSchema = new mongoose.Schema(
     // The batches it is for; empty = everyone in the course (an admin's note)
     groups: { type: [String], default: [] },
     boards: { type: Number, default: 0 },
-    // { p3: [items], w1: [items] } as JSON, gzipped
+    // { "b3-1": [items], p3: [items] } as JSON, gzipped (the keys: utils/whiteboard.js)
     drawing: { type: Buffer, required: true },
   },
   { timestamps: true }

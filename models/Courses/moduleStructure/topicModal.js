@@ -945,6 +945,10 @@ const fileMcqQuestionSchema = new mongoose.Schema(
     videoTimestamp: { type: Number, required: true, min: 0 },
     mcqQuestion: {
       questionTitle: { type: String },
+      // What the question is about; the MCQ report counts by it
+      topic: { type: String },
+      // The picture with the question
+      questionImage: { imageUrl: { type: String }, alignment: { type: String }, sizePercent: { type: Number } },
       options: [fileMCOptionSchema],
       correctAnswers: [{ type: String }],
       mcqQuestionType: {
