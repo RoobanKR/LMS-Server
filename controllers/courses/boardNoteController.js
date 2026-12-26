@@ -45,17 +45,20 @@ const asker = async (req) => {
   return { courseId: String(courseId), fileId: String(req.params.fileId), userId: String(req.user._id), staff, groups, writes: staff && !poc, admin: staff && !poc && !groups.length };
 };
 
-const run = (writes, work) => async (req, res) => {
+const run = (writes, work, failed = writes ? "Could not save the note" : "Could not load the notes") => async (req, res) => {
   try {
     const who = await asker(req);
     if (!who) return writes ? res.status(403).json(msg("Whiteboard is off for this file type in Course Setup")) : res.json({ data: { notes: [] } });
-    if (writes && !who.writes) return res.status(403).json(msg("Only trainers and admins can save notes"));
+    if (writes && !who.writes) return res.status(403).json(msg("Only trainers and admins can write on the whiteboard"));
     return await work(req, res, who);
   } catch (err) {
     console.error("board notes:", err);
-    return res.status(500).json(msg(writes ? "Could not save the note" : "Could not load the notes"));
+    return res.status(500).json(msg(failed));
   }
 };
+// For the photos and files of the drawings too (boardFileController.js)
+exports.byTrainer = (work, failed) => run(true, work, failed);
+exports.msg = msg;
 
 const drawingOf = async (body) => {
   const { pages, boards } = cleanDrawing(body?.pages, body?.boards);

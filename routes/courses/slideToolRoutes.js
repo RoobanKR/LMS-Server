@@ -3,6 +3,7 @@ const router = express.Router();
 const { userAuth } = require("../../middlewares/userAuth");
 const { listSlidePolls, saveSlidePoll } = require("../../controllers/courses/slidePollController");
 const { listNotes, addNote, changeNote, deleteNote } = require("../../controllers/courses/boardNoteController");
+const { addFile } = require("../../controllers/courses/boardFileController");
 const { fileReport } = require("../../controllers/courses/fileReportController");
 const { listHands, myHand, raiseHand, lowerHand } = require("../../controllers/courses/raisedHandController");
 
@@ -16,6 +17,8 @@ router.get("/board-notes/:fileId", userAuth, listNotes);
 router.post("/board-notes/:fileId", userAuth, addNote);
 router.put("/board-notes/:fileId/:noteId", userAuth, changeNote);
 router.delete("/board-notes/:fileId/:noteId", userAuth, deleteNote);
+// A photo or file for the whiteboard
+router.post("/board-files/:fileId", userAuth, addFile);
 
 // Private help: a student's raised hand, and the trainers' list of them
 router.get("/raised-hands/:courseId", userAuth, listHands);

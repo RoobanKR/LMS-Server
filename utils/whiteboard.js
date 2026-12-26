@@ -1,8 +1,10 @@
 // ─── Whiteboard: the trainer's drawing on a PPT / PDF ───────────────────────
 // Course Setup › Resource Type › PPT / PDF › Whiteboard. What a trainer writes
-// (pen, highlighter, shapes, text) on the whiteboard under each slide or page,
-// or on the slide itself, kept for as long as the class lasts, so a student who
-// joins late gets all of it. Who may draw and who sees whose board: whiteboardController.js.
+// (pen, highlighter, shapes, text, photos, attached files) on the whiteboard beside
+// each slide or page, or on the slide itself, kept for as long as the class lasts, so a
+// student who joins late gets all of it. Who may draw and who sees whose board:
+// whiteboardController.js. Photos and files are uploads (boardFileController.js): the
+// drawing holds their address only.
 //
 // Kept in memory, like Strict mode (strictMode.js): there is one server
 // process, and an open viewer sends its drawing again after a restart. Nothing
@@ -22,8 +24,18 @@ const MAX_NUMBERS = 1500000; // on the whole board
 const MAX_TEXT = 1000;
 const MAX_BOARDS = 30;
 
-const TYPES = ["pen", "hl", "line", "arrow", "rect", "oval", "text"];
-// p12 = on slide / page 12 itself, b12-1 = the first whiteboard under it, w2 = a
+// As in the client's whiteboard/boardStore.ts
+const SHAPES = [
+  "oval", "rect", "round", "tri", "diamond", "hex",
+  "line", "dash", "arc", "elbow", "larrow", "arrow", "arrow2", "carrow",
+  "cyl", "para", "trap", "doc", "bubble", "cloud", "star", "heart",
+];
+const FILES = ["img", "file"];
+const TYPES = new Set(["pen", "hl", "text", ...SHAPES, ...FILES]);
+// Where boardFileController.js puts them: no address of anywhere else gets on a board
+const FILE_PATH = /^board-files\/[a-f\d]{24}\/[\w-][\w.-]{0,180}$/i;
+const MAX_NAME = 200;
+// p12 = on slide / page 12 itself, b12-1 = the first whiteboard of it, w2 = a
 // board that belongs to no slide (Office Online, and before slides had their own)
 const PAGE = /^(?:[pw][1-9]\d{0,3}|b[1-9]\d{0,3}-[1-9]\d?)$/;
 const ID = /^[\w-]{1,32}$/;
@@ -61,7 +73,7 @@ const pointsOf = (list, room) => {
 
 // Only what a drawing is made of gets through to the students.
 const cleanItem = (raw) => {
-  if (!raw || !ID.test(raw.id) || !TYPES.includes(raw.t) || !/^#[0-9a-f]{6}$/i.test(raw.c)) return null;
+  if (!raw || !ID.test(raw.id) || !TYPES.has(raw.t) || !/^#[0-9a-f]{6}$/i.test(raw.c)) return null;
   const w = Number(raw.w), z = Number(raw.z);
   const p = pointsOf(raw.p, MAX_POINTS);
   if (!(w > 0 && w <= 200) || !Number.isFinite(z) || !p || p.length < 2) return null;
@@ -69,6 +81,10 @@ const cleanItem = (raw) => {
   if (raw.t === "text") {
     if (typeof raw.s !== "string" || !raw.s.trim()) return null;
     item.s = raw.s.slice(0, MAX_TEXT);
+  } else if (FILES.includes(raw.t)) {
+    if (p.length !== 4 || typeof raw.u !== "string" || !FILE_PATH.test(raw.u)) return null;
+    item.u = raw.u;
+    item.s = String(raw.s ?? "").replace(/\s+/g, " ").trim().slice(0, MAX_NAME) || "File";
   }
   return item;
 };
