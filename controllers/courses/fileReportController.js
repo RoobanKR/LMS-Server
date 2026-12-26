@@ -10,11 +10,12 @@ const { trialIdsOf } = require("../../utils/trialUsers");
 // The report inside a PPT / PDF / Word / video viewer: how the class did on the
 // MCQs and coding exercises of this one file.
 //
-//   GET /file-report/:nodeId?fileId=&tabType=
+//   GET /file-report/:nodeId?fileId=&tabType=&withTrial=
 //
 // It answers with the file's questions, the students they were for, and each
 // student's latest answer / runs; the page (file-report/reportModel.ts) does
-// the counting. Read only.
+// the counting. Read only. The Live MCQ window asks for the trial participants
+// too (`withTrial=1`, as the Live Dashboard does): marked, and never counted.
 //
 // Where things are kept:
 //   MCQ questions   on the file itself (mcqQuestions)
@@ -169,9 +170,9 @@ async function answersOf(userIds, courseId, tab, fileId, mcqs) {
 
 // ── The students ────────────────────────────────────────────────────────────
 // As in the Live Dashboard: a trainer sees the batches they teach, everyone
-// else the whole course; trial participants are left out. A batch's own copy
-// of a file is only for that batch.
-async function classOf(user, courseId, batchKey) {
+// else the whole course; trial participants are left out, or marked. A batch's
+// own copy of a file is only for that batch.
+async function classOf(user, courseId, batchKey, withTrial) {
   const course = await CourseStructure.findById(courseId)
     .select("courseName institution batchAndParticipants")
     .populate({
@@ -201,8 +202,9 @@ async function classOf(user, courseId, batchKey) {
     const id = str(b._id);
     for (const { user: u } of b.users || []) {
       const uid = str(u?._id);
-      if (!uid || trial.has(uid) || !isStudentParticipant(u)) continue;
-      any = true;
+      const isTrial = trial.has(uid);
+      if (!uid || (isTrial && !withTrial) || !isStudentParticipant(u)) continue;
+      if (!isTrial) any = true;
       if (!students.has(uid)) {
         students.set(uid, {
           id: uid,
@@ -210,6 +212,7 @@ async function classOf(user, courseId, batchKey) {
           regNo: str(u.rollNumber).trim() || str(u.userId).trim(),
           email: str(u.email),
           batchIds: [],
+          ...(isTrial ? { isTrial } : {}),
         });
       }
       const s = students.get(uid);
@@ -234,7 +237,7 @@ exports.fileReport = async (req, res) => {
     const { file, batchKey } = found;
     const courseId = str(Array.isArray(node.courses) ? node.courses[0] : node.courses);
 
-    const who = await classOf(req.user, courseId, batchKey);
+    const who = await classOf(req.user, courseId, batchKey, req.query.withTrial === "1");
     if (who.error) return res.status(who.status).json(msg(who.error));
     const userIds = who.students.map((s) => new mongoose.Types.ObjectId(s.id));
 

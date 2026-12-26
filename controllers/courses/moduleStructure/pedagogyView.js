@@ -8,6 +8,7 @@ const CourseStructure = mongoose.model('Course-Structure');
 const LevelView = require('../../../models/Courses/moduleStructure/levelModel');
 const User = require("../../../models/UserModel");
 const { tellAnswered, tellMcqsChanged } = require("../../../utils/fileAnswers");
+const { isStaffUser } = require("../../../utils/staffAccess");
 const Role = require('../../../models/RoleModel');
 // Blank input/expectedOutput on hidden test cases before a student read
 // response leaves this server. Author-like roles still see the real fields.
@@ -6855,6 +6856,28 @@ exports.deleteFileMCQQuestion = inTurn(async (req, res) => {
   }
 }, true);
 
+// What a student hands in is kept in their own record of the course. Someone
+// enrolled from the course page has none until the first thing they hand in, and
+// an update of `courses.$` then changes nothing: the answer was lost while the
+// student read "Saved". So it is made here, for the students on the course's roster.
+// → false: not a student of this course, nothing was stored.
+const inCourseRecord = async (user, studentId, courseId, update) => {
+  const _id = new mongoose.Types.ObjectId(studentId);
+  const course = new mongoose.Types.ObjectId(courseId);
+  const write = async () => (await User.updateOne({ _id, 'courses.courseId': course }, update)).matchedCount > 0;
+  if (await write()) return true;
+  if (await isStaffUser(user)) return false;
+  if (!(await CourseStructure.exists({ _id: course, 'batchAndParticipants.users.user': _id }))) return false;
+  // Two answers in the same moment: only one of them makes it
+  await User.updateOne(
+    { _id, 'courses.courseId': { $ne: course } },
+    { $push: { courses: { courseId: course, lastAccessed: new Date() } } }
+  );
+  return write();
+};
+const notInCourse = (res) =>
+  res.status(403).json({ success: false, message: [{ key: 'error', value: 'Not saved: you are not a student of this course' }] });
+
 // ─── UPSERT STUDENT FILE PROGRESS ────────────────────────────────────────────
 const upsertStudentFileProgress = async (req, res) => {
   try {
@@ -6892,10 +6915,10 @@ const upsertStudentFileProgress = async (req, res) => {
       if (!answerRecords.length || !mongoose.Types.ObjectId.isValid(courseId) || !['I_Do', 'We_Do', 'You_Do'].includes(tabType) || !/^[a-f\d]{24}$/i.test(String(fileId))) {
         return res.status(400).json({ success: false, message: [{ key: 'error', value: 'Missing answers or courseId' }] });
       }
-      await User.updateOne(
-        { _id: new mongoose.Types.ObjectId(studentId), 'courses.courseId': new mongoose.Types.ObjectId(courseId) },
-        { $push: { [`courses.$.answers.${tabType}.${fileId}.answers`]: { $each: answerRecords } } }
-      );
+      const kept = await inCourseRecord(req.user, studentId, courseId, {
+        $push: { [`courses.$.answers.${tabType}.${fileId}.answers`]: { $each: answerRecords } },
+      });
+      if (!kept) return notInCourse(res);
       tellAnswered(fileId);
       return res.status(200).json({ success: true });
     }
@@ -7023,14 +7046,16 @@ const upsertStudentFileProgress = async (req, res) => {
             [`${basePath}.answers`]: { $each: answerRecords },
           };
         }
-        await User.updateOne(
-          { _id: new mongoose.Types.ObjectId(studentId), 'courses.courseId': new mongoose.Types.ObjectId(courseId) },
-          updateOps
-        );
-        if (answerRecords.length) tellAnswered(fileId);
+        const kept = await inCourseRecord(req.user, studentId, courseId, updateOps);
+        if (answerRecords.length) {
+          if (!kept) return notInCourse(res);
+          tellAnswered(fileId);
+        }
         console.log('[FileMCQ] lms-users updated:', { studentId, courseId, tabType, fileId, completionPercentage: computedPercentage, attendedPages: computedAttendedPages });
       } catch (lmsErr) {
-        console.warn('[FileMCQ] lms-users write failed (non-fatal):', lmsErr.message);
+        console.warn('[FileMCQ] lms-users write failed:', lmsErr.message);
+        // Answers came with it: the viewer must not say "Saved"
+        if (answerRecords.length) return res.status(500).json({ success: false, message: [{ key: 'error', value: 'The answers could not be saved' }] });
       }
     }
 
@@ -7313,9 +7338,15 @@ exports.getStudentFileProgress = async (req, res) => {
     // slide: the questions as they are now, and which of them this student has
     // answered. Without the answers it goes by attemptedPages.
     const { answersOf, mcqsOf } = require('../fileReportController').helpers;
-    const mine = await answersOf([new mongoose.Types.ObjectId(studentId)], String(entity.courses), tabType, fileId, mcqsOf(file))
+    const mcqs = mcqsOf(file);
+    const mine = await answersOf([new mongoose.Types.ObjectId(studentId)], String(entity.courses), tabType, fileId, mcqs)
       .then(list => list.map(({ questionId, pick, correct }) => ({ questionId, pick, correct })))
       .catch(err => { console.warn('[FileMCQ] own answers not read (non-fatal):', err.message); });
+    // The PDF / Word viewer goes by the finished pages. One without a single answer
+    // was finished before answers were kept for this student (inCourseRecord), or its
+    // questions are new since: asked again, as the trainer's window says "Not yet".
+    const answered = mine && new Set(mine.map(a => mcqs.find(q => q.id === a.questionId)?.position));
+    const lost = (page) => answered && allMcqPages.includes(page) && !answered.has(page);
 
     return res.status(200).json({
       success: true,
@@ -7323,7 +7354,7 @@ exports.getStudentFileProgress = async (req, res) => {
         fileName: progress?.fileName || file.fileName || '',
         highestPageReached: progress?.highestPageReached || 0,
         totalPages: progress?.totalPages || 0,
-        attemptedPages: progress?.attemptedPages || [],
+        attemptedPages: (progress?.attemptedPages || []).filter(p => !lost(p)),
         markerAnswers: progress?.markerAnswers || [],   // [{ pageNumber, submittedAt }]
         totalMcqPages: allMcqPages.length,
         allMcqPages,
