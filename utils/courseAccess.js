@@ -5,6 +5,8 @@
 // as `accessControl` on the course. A course with nothing set is open, so
 // courses made before this existed are unchanged.
 //
+// A student whose own enrolment is suspended or dropped is refused the same way.
+//
 // Only STUDENTS are held to it: trainers and admins keep the course for
 // marking and reports. The course stays on the student's list, shown as
 // closed; what is refused is opening it and starting a test in it.
@@ -21,6 +23,7 @@ const closedReason = (access, now = new Date()) => {
 };
 
 const MESSAGES = {
+  enrolment: "You're not allowed in this course. Please contact administration.",
   disabled: "Access to this course is turned off. Please contact administration.",
   not_started: "This course is not open yet.",
   ended: "Access to this course has ended. Please contact administration.",
@@ -34,9 +37,26 @@ const closedBody = (reason, access) => ({
   message: MESSAGES[reason],
 });
 
-/** The 403 body when `user` is a student and the course is closed, else null. */
-const closedForUser = async (user, access) => {
-  const reason = closedReason(access);
+// Same rule as the client's enrollmentStatusOf: a student sits in one batch per
+// phase, so an active (or completed) enrolment anywhere keeps the course open.
+// No status, or not on the roster at all, is not a block.
+const enrolmentBlocked = (course, userId) => {
+  const held = new Set();
+  for (const batch of course?.batchAndParticipants || []) {
+    for (const entry of batch?.users || []) {
+      if (entry?.status && String(entry.user?._id || entry.user || "") === String(userId)) {
+        held.add(String(entry.status).toLowerCase());
+      }
+    }
+  }
+  return held.size > 0 && !held.has("active") && !held.has("completed");
+};
+
+/** The 403 body when `user` is a student who may not open this course, else
+ *  null. Needs accessControl and batchAndParticipants on the course. */
+const closedForUser = async (user, course) => {
+  const access = course?.accessControl;
+  const reason = enrolmentBlocked(course, user?._id) ? "enrolment" : closedReason(access);
   if (!reason) return null;
   // Required here: approvalWorkflow pulls in models and mail.
   const { isStudentRequester } = require("./approvalWorkflow");
@@ -49,8 +69,10 @@ const refuseClosedCourse = (courseIdOf = (req) => req.params.courseId) => async 
     const courseId = String(courseIdOf(req) || "");
     // A missing or malformed id is the controller's to answer.
     if (!mongoose.Types.ObjectId.isValid(courseId)) return next();
-    const course = await CourseStructure.findById(courseId).select("accessControl").lean();
-    const closed = await closedForUser(req.user, course?.accessControl);
+    const course = await CourseStructure.findById(courseId)
+      .select("accessControl batchAndParticipants.users.user batchAndParticipants.users.status")
+      .lean();
+    const closed = await closedForUser(req.user, course);
     return closed ? res.status(403).json(closed) : next();
   } catch (error) {
     console.error("refuseClosedCourse:", error.message);

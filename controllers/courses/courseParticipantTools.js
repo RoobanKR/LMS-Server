@@ -96,6 +96,69 @@ exports.messageParticipants = async (req, res) => {
   }
 };
 
+const ENROLMENT_STATUSES = ["active", "suspended", "completed", "dropped"];
+
+// PUT /courses/:courseId/participants/status  { userIds, status, batchId? }
+// The row's Status switch for many people at once, in the batch on screen
+// (every batch without batchId). Students only: "Select all" also ticks the
+// batch's trainers, and suspending those would take the course from them.
+exports.setParticipantsStatus = async (req, res) => {
+  try {
+    const { status, batchId } = req.body || {};
+    if (!ENROLMENT_STATUSES.includes(status)) return fail(res, 400, "Pick a valid status");
+    if (batchId && !mongoose.Types.ObjectId.isValid(batchId)) return fail(res, 400, "Invalid batch");
+    const wanted = new Set((Array.isArray(req.body?.userIds) ? req.body.userIds : []).map(String));
+    if (!wanted.size) return fail(res, 400, "Select at least one participant");
+
+    const course = await findOwnCourse(req, "batchAndParticipants._id batchAndParticipants.users.user");
+    if (!course) return fail(res, 404, "Course not found");
+    const enrolled = [...new Set(
+      (course.batchAndParticipants || [])
+        .filter((b) => !batchId || String(b._id) === String(batchId))
+        .flatMap((b) => (b.users || []).map((u) => String(u.user || "")))
+        .filter((id) => wanted.has(id))
+    )];
+
+    const { isStudentRequester } = require("../../utils/approvalWorkflow");
+    const users = await User.find({ _id: { $in: enrolled } }).select("role").populate("role").lean();
+    const students = [];
+    for (const u of users) if (await isStudentRequester(u)) students.push(u._id);
+    if (!students.length) return fail(res, 400, "Select at least one student. For a trainer, use the Status switch in their row.");
+
+    const now = new Date();
+    // Straight to the entries, so two admins saving together cannot undo each other.
+    await CourseStructure.updateOne(
+      { _id: course._id },
+      {
+        $set: {
+          "batchAndParticipants.$[b].users.$[u].status": status,
+          "batchAndParticipants.$[b].users.$[u].updatedAt": now,
+          updatedAt: now,
+          updatedBy: String(req.user._id),
+        },
+      },
+      {
+        arrayFilters: [
+          { "b.users.0": { $exists: true }, ...(batchId ? { "b._id": new mongoose.Types.ObjectId(batchId) } : {}) },
+          { "u.user": { $in: students } },
+        ],
+      }
+    );
+
+    const n = students.length;
+    const staff = users.length - n;
+    return res.status(200).json({
+      success: true,
+      updated: n,
+      message: `${n} student${n === 1 ? "" : "s"} set to ${status}`
+        + (staff ? `. ${staff} staff not changed` : ""),
+    });
+  } catch (error) {
+    console.error("Error changing participants' status:", error);
+    return fail(res, 500, "Failed to change the status");
+  }
+};
+
 const accessView = (access) => ({
   disabled: access?.disabled === true,
   startAt: access?.startAt || null,

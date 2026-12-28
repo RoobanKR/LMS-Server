@@ -18,7 +18,7 @@ const {
   getApprovalHierarchy,
   updateApprovalHierarchy,
 } = require("../../controllers/courses/courseStructure");
-const { messageParticipants, getCourseAccess, setCourseAccess } = require("../../controllers/courses/courseParticipantTools");
+const { messageParticipants, setParticipantsStatus, getCourseAccess, setCourseAccess } = require("../../controllers/courses/courseParticipantTools");
 const router = express.Router();
 
 // Per-route, not `router.use`, because this router owns several path prefixes
@@ -40,6 +40,7 @@ router.put('/update-enrollment/:courseId/:participantId', scoped, guardCourseWri
 router.put('/courses/:courseId/trial-participants', scoped, guardCourseWrite(), setTrialParticipants);
 // Participants page: mail the selected people, and who may open the course when.
 router.post('/courses/:courseId/participants/message', scoped, refuseStudents, guardCourseWrite(), messageParticipants);
+router.put('/courses/:courseId/participants/status', scoped, refuseStudents, guardCourseWrite(), setParticipantsStatus);
 router.get('/courses/:courseId/access', scoped, refuseStudents, guardCourseWrite(), getCourseAccess);
 router.put('/courses/:courseId/access', scoped, refuseStudents, guardCourseWrite(), setCourseAccess);
 

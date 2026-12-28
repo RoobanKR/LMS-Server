@@ -1520,7 +1520,7 @@ exports.getNodePedagogy = async (req, res) => {
       .select("batchResources batchAndParticipants batch skillingBatches batches accessControl")
       .lean();
 
-    const closed = await require("../../../utils/courseAccess").closedForUser(req.user, course?.accessControl);
+    const closed = await require("../../../utils/courseAccess").closedForUser(req.user, course);
     if (closed) return res.status(403).json(closed);
 
     if (course) {
