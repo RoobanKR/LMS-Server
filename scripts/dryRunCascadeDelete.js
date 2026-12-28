@@ -74,6 +74,7 @@ async function previewCourses(courseIdsIn) {
   }
   await count("retestRequests", "RetestRequest", { courseId: { $in: courseIds } });
   await count("programCalendars", "Program-Calendar", { courseId: { $in: courseIds } });
+  await count("sessionAllocations", "Session-Allocation", { courseId: { $in: courseIds } });
   await count("calendarSchedules", "CalendarSchedule", { courseId: { $in: courseIds } });
   await count("attendanceRecords", "StudentAttendance", { courseId: { $in: courseIds } });
   await count("groups", "Course-Group", { course: { $in: courseIds } });

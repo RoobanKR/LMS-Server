@@ -65,6 +65,7 @@ const C = {
   questionDrafts: "questiondrafts",
   retestRequests: "retestrequests",
   programCalendars: "program-calendars",
+  sessionAllocations: "session-allocations",
   calendarSchedules: "calendarschedules",
   attendance: "studentattendances",
   groups: "course-groups",
@@ -307,6 +308,7 @@ async function buildCourseSteps(courseIds, institution) {
   // ── Scheduling / operations / feedback
   push(C.retestRequests, { courseId: inCourses });
   push(C.programCalendars, { courseId: inCourses });
+  push(C.sessionAllocations, { courseId: inCourses });
   push(C.calendarSchedules, { courseId: inCourses });
   push(C.attendance, { courseId: inCourses });
   push(C.groups, { course: inCourses });
