@@ -498,6 +498,16 @@ const courseStructureSchema = new mongoose.Schema({
   }],
  
   batchAndParticipants: [batchSchema], // Array of batches
+
+  // When students may open the course (utils/courseAccess.js). Nothing set =
+  // open.
+  accessControl: {
+    disabled: { type: Boolean, default: false },
+    startAt: { type: Date, default: null },
+    endAt: { type: Date, default: null },
+    updatedBy: { type: mongoose.Schema.Types.ObjectId, ref: "LMS-User", default: null },
+    updatedAt: { type: Date, default: null },
+  },
  
   groups: [{
     type: mongoose.Schema.Types.ObjectId,
@@ -510,6 +520,21 @@ const courseStructureSchema = new mongoose.Schema({
     steps: { type: [approvalHierarchyStepSchema], default: [] },
     updatedBy: { type: mongoose.Schema.Types.ObjectId, ref: "LMS-User", default: null },
     updatedAt: { type: Date, default: null },
+  },
+
+  // Course Setup › Approvals: what of this course goes through the chain above
+  // before students see it (utils/courseApproval.js). Resources are the names
+  // of the I Do / We Do / You Do activities that need it.
+  approvalSettings: {
+    enabled: { type: Boolean, default: false },
+    courseStructure: { type: Boolean, default: true },
+    feedback: { type: Boolean, default: true },
+    programCalendar: { type: Boolean, default: false },
+    resources: {
+      I_Do: { type: [String], default: [] },
+      We_Do: { type: [String], default: [] },
+      You_Do: { type: [String], default: [] },
+    },
   },
  
   createdAt: {

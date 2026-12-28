@@ -87,6 +87,9 @@ const { isTrainerRoleName, roleNameOf } = require('../../../utils/courseVisibili
 const { computeCourseTopicProgress, findStudentAnswers } = require('../../../utils/topicCompletion');
 const { coursePhaseInfo } = require('../../../utils/coursePhases');
 // Tests read out with their node's current skills (Python → Java follows the module).
+const {
+  openApproval, openApprovals, saveWithApproval, forgetRefs, folderRefs, heldForCaller, dropHeldFromNode, dropHeldFromTree, nodeLine,
+} = require('../../../utils/courseApproval');
 const { applySkillsToTree, applySkillsToNodePedagogy, skillsForNode } = require('../../../utils/nodeSkills');
 
 const SLIDE_CONVERTIBLE_MIMES = [
@@ -514,6 +517,7 @@ async function performCascadeDeletion(model, deletedId) {
 
 async function cleanUpPedagogyReferences(model, deletedId) {
   try {
+    await forgetRefs([deletedId]); // nobody's to approve any more
 
     const fieldMap = {
       'Module1': 'module',
@@ -975,6 +979,9 @@ exports.getAllCoursesData = async (req, res) => {
     };
     if (Array.isArray(structuredCourse.modules)) {
       structuredCourse.modules.forEach(applyFilter);
+      // Modules, topics and material still waiting for approval (Course Setup ›
+      // Approvals): students don't get them.
+      structuredCourse.modules = dropHeldFromTree(structuredCourse.modules, await heldForCaller(req.user, courseId));
     }
 
     structuredCourse.resourceBatchContext =
@@ -1395,6 +1402,8 @@ exports.getAllCoursesDataLight = async (req, res) => {
       }),
     };
 
+    structuredCourse.modules = dropHeldFromTree(structuredCourse.modules, await heldForCaller(req.user, courseId));
+
     // ── Resources by Batch ─────────────────────────────────────────────────
     // No pedagogy rides on this payload, so there is nothing to scope — but
     // the page needs the CONFIG on its first paint to decide whether to render
@@ -1498,7 +1507,7 @@ exports.getNodePedagogy = async (req, res) => {
     // We only want pedagogy + a couple of small siblings; everything else on
     // the document (timestamps, large legacy arrays, etc.) is unnecessary.
     const node = await Model.findById(id)
-      .select("_id title pedagogy batchPedagogy testConfiguration courses")
+      .select("_id title pedagogy batchPedagogy testConfiguration courses moduleId subModuleId topicId")
       .lean();
 
     if (!node) {
@@ -1507,6 +1516,12 @@ exports.getNodePedagogy = async (req, res) => {
         message: `${type} not found`,
       });
     }
+
+    const held = await heldForCaller(req.user, node.courses);
+    if (nodeLine(node).some((ref) => held.has(String(ref)))) {
+      return res.status(403).json({ success: false, message: "This is waiting for approval and is not available yet." });
+    }
+    dropHeldFromNode(node, held);
 
     // ── Resources by Batch ─────────────────────────────────────────────────
     // This is the endpoint the Resources page hits every time the user picks a
@@ -1517,8 +1532,11 @@ exports.getNodePedagogy = async (req, res) => {
     // `scopeNodePedagogy` also DELETES `batchPedagogy` from the response, so
     // no other batch's material reaches the client at all.
     const course = await CourseStructure.findById(node.courses)
-      .select("batchResources batchAndParticipants batch skillingBatches batches")
+      .select("batchResources batchAndParticipants batch skillingBatches batches accessControl")
       .lean();
+
+    const closed = await require("../../../utils/courseAccess").closedForUser(req.user, course);
+    if (closed) return res.status(403).json(closed);
 
     if (course) {
       const requestedBatch = req.query.batchId || req.query.batchName;
@@ -2072,20 +2090,24 @@ exports.studentDashboardAnalyticsOptimized = async (req, res) => {
     const courseIds = courses.map(course => course._id.toString());
 
     // Get all module IDs for these courses with ALL fields
-    const allModules = await Module1.find({ courses: { $in: courseIds } })
+    // What is still waiting for approval is left out for students, counts
+    // included (Course Setup › Approvals).
+    const held = await heldForCaller(req.user, courseIds);
+    const notHeld = (node) => !held.has(String(node._id));
+    const allModules = (await Module1.find({ courses: { $in: courseIds } })
       .select('-__v -createdAt -updatedAt')
-      .lean();
+      .lean()).filter(notHeld);
 
     // Extract module IDs
     const moduleIds = allModules.map(module => module._id.toString());
 
     // Get all submodules for these modules with ALL fields
-    const allSubModules = await SubModule1.find({ moduleId: { $in: moduleIds } })
+    const allSubModules = (await SubModule1.find({ moduleId: { $in: moduleIds } })
       .select('-__v -createdAt -updatedAt')
-      .lean();
+      .lean()).filter(notHeld);
 
     // Get all topics for these modules and submodules with ALL fields
-    const [allTopics, allParticipants] = await Promise.all([
+    const [foundTopics, allParticipants] = await Promise.all([
       Topic1.find({
         $or: [
           { moduleId: { $in: moduleIds } },
@@ -2096,14 +2118,16 @@ exports.studentDashboardAnalyticsOptimized = async (req, res) => {
         .lean(),
       participantsPromise
     ]);
+    const allTopics = foundTopics.filter(notHeld);
 
     // Subtopics scoped to the topics just fetched — the same `topicId` match
     // the per-course assembly below applies. (This used to be an unfiltered
     // SubTopic1.find() that pulled every subtopic in the database, across
     // institutions, only to discard the foreign ones in memory.)
-    const allSubTopics = await SubTopic1.find({ topicId: { $in: allTopics.map(t => t._id) } })
+    const allSubTopics = (await SubTopic1.find({ topicId: { $in: allTopics.map(t => t._id) } })
       .select('-__v -createdAt -updatedAt')
-      .lean();
+      .lean()).filter(notHeld);
+    if (held.size) [allModules, allSubModules, allTopics, allSubTopics].flat().forEach((node) => dropHeldFromNode(node, held));
 
     // ── Approval gating (server-side) ──────────────────────────────────────
     // Students must not receive exercises that are still in the approval
@@ -3158,6 +3182,19 @@ exports.duplicateCourseHierarchy = async (req, res) => {
       });
     }
 
+    // The copies are new structure of the target course: held back for approval
+    // when it asks for that.
+    const createNode = (Model, nodeType, fields) => {
+      const node = new Model(fields);
+      return saveWithApproval({
+        courseId: newCourseId,
+        kind: "structure",
+        title: "Course structure",
+        refs: [{ refId: String(node._id), nodeType, title: node.title }],
+        user: req.user,
+      }, () => node.save());
+    };
+
     // 🔹 ID Maps
     const moduleIdMap = new Map();
     const subModuleIdMap = new Map();
@@ -3185,7 +3222,7 @@ exports.duplicateCourseHierarchy = async (req, res) => {
         .lean();
       const nextModuleIndex = lastModule ? lastModule.index + 1 : 1;
 
-      const newModule = await Module1.create({
+      const newModule = await createNode(Module1, "module", {
         institution: institutionId || mod.institution,
         courses: newCourseId,
         title: mod.title,
@@ -3213,7 +3250,7 @@ exports.duplicateCourseHierarchy = async (req, res) => {
             .lean();
           const nextSubIndex = lastSubModule ? lastSubModule.index + 1 : 1;
 
-          const newSubModule = await SubModule1.create({
+          const newSubModule = await createNode(SubModule1, "submodule", {
             institution: institutionId || sub.institution,
             courses: newCourseId,
             moduleId: newModule._id,
@@ -3241,7 +3278,7 @@ exports.duplicateCourseHierarchy = async (req, res) => {
                 .lean();
               const nextTopicIndex = lastTopic ? lastTopic.index + 1 : 1;
 
-              const newTopic = await Topic1.create({
+              const newTopic = await createNode(Topic1, "topic", {
                 institution: institutionId || topic.institution,
                 courses: newCourseId,
                 moduleId: newModule._id,
@@ -3270,7 +3307,7 @@ exports.duplicateCourseHierarchy = async (req, res) => {
                     .lean();
                   const nextSubTopicIndex = lastSubTopic ? lastSubTopic.index + 1 : 1;
 
-                  const newSubTopic = await SubTopic1.create({
+                  const newSubTopic = await createNode(SubTopic1, "subtopic", {
                     institution: institutionId || st.institution,
                     courses: newCourseId,
                     topicId: newTopic._id,
@@ -3305,7 +3342,7 @@ exports.duplicateCourseHierarchy = async (req, res) => {
             .lean();
           const nextTopicIndex = lastTopic ? lastTopic.index + 1 : 1;
 
-          const newTopic = await Topic1.create({
+          const newTopic = await createNode(Topic1, "topic", {
             institution: institutionId || topic.institution,
             courses: newCourseId,
             moduleId: newModule._id,
@@ -3333,7 +3370,7 @@ exports.duplicateCourseHierarchy = async (req, res) => {
                 .lean();
               const nextSubTopicIndex = lastSubTopic ? lastSubTopic.index + 1 : 1;
 
-              const newSubTopic = await SubTopic1.create({
+              const newSubTopic = await createNode(SubTopic1, "subtopic", {
                 institution: institutionId || st.institution,
                 courses: newCourseId,
                 topicId: newTopic._id,
@@ -3370,6 +3407,9 @@ exports.duplicateCourseHierarchy = async (req, res) => {
     });
   } catch (err) {
     console.error("Error duplicating course hierarchy:", err);
+    if (err.statusCode) {
+      return res.status(err.statusCode).json({ message: [{ key: "error", value: err.message }] });
+    }
     return res.status(500).json({
       message: [{ key: "error", value: "Internal server error" }],
     });
@@ -3991,6 +4031,12 @@ function extractFileNameFromUrl(url) {
 }
 
 exports.updateEntity = async (req, res) => {
+  // Material sent for approval by this request; taken back if it fails.
+  let approval = null;
+  const approvalSent = () => {
+    approval?.sent().catch((e) => console.warn("approval notify failed:", e.message));
+    approval = null;
+  };
   try {
     const { type, id } = req.params;
 
@@ -4052,6 +4098,7 @@ exports.updateEntity = async (req, res) => {
 
     const section = tabType;
     const name = subcategory;
+    const approvalOf = (refId, itemTitle) => resourceApproval(req, entity, type.slice(0, -1), section, name, refId, itemTitle);
 
     // ── Resources by Batch ─────────────────────────────────────────────────
     // `pedagogyRoot` is the I_Do/We_Do/You_Do container this upload belongs
@@ -4219,6 +4266,10 @@ if (isUpdate === 'true' && updateFileId) {
     const isVideo = fileToUpdate.mimetype && fileToUpdate.mimetype.startsWith('video/');
     let videoJobAfterSave = null;
 
+    // New content under an approved name is not approved content. Asked before
+    // the old file is removed, so a refusal leaves everything as it was.
+    approval = await openApproval(approvalOf(file._id, fileToUpdate.name));
+
     try {
       if (isVideo) {
         // Same as a new upload: store the original now, build the
@@ -4373,6 +4424,7 @@ if (isUpdate === 'true' && updateFileId) {
       entity.updatedAt = new Date();
 
       const savedEntity = await entity.save();
+      approvalSent();
       if (videoJobAfterSave) queueVideoRenditions({ ...videoJobAfterSave, type, entityId: entity._id, pedagogyPath, batchId: scopeBatchId, section, name, storageSection });
 
       console.log('✅ File content and metadata updated successfully:', updateFileId);
@@ -4384,6 +4436,7 @@ if (isUpdate === 'true' && updateFileId) {
 
     } catch (processError) {
       console.error('Error during file update:', processError);
+      await approval?.undo();
       return res.status(500).json({
         message: [{ key: "error", value: "Failed to process file update: " + processError.message }]
       });
@@ -4681,6 +4734,7 @@ if (action === 'updateFolder' && folderName) {
 
       await deleteFolderFilesRecursively(result.folder, fullPath);
 
+      const goneRefs = folderRefs(result.folder);
       if (Array.isArray(result.parent)) {
         result.parent.splice(result.index, 1);
       }
@@ -4690,6 +4744,7 @@ if (action === 'updateFolder' && folderName) {
       entity.updatedAt = Date.now();
 
       const updatedEntity = await entity.save();
+      await forgetRefs(goneRefs);
 
       return res.status(200).json({
         message: [{ key: "success", value: `Folder '${folderName}' deleted successfully` }],
@@ -4730,6 +4785,7 @@ if (action === 'updateFolder' && folderName) {
       entity.updatedAt = Date.now();
 
       const updatedEntity = await entity.save();
+      await forgetRefs([updateFileId]);
 
       return res.status(200).json({
         message: [{ key: "success", value: "File deleted successfully" }],
@@ -4817,6 +4873,9 @@ if (action === 'updateFolder' && folderName) {
         targetFolder.files = [];
       }
 
+      const newFileIds = new Map(files.map((f) => [f, new mongoose.Types.ObjectId()]));
+      approval = await openApprovals(files.map((f) => approvalOf(newFileIds.get(f), f.name)));
+
       const videoJobsAfterSave = [];
       for (let file of files) {
         const isVideo = file.mimetype && file.mimetype.startsWith('video/');
@@ -4828,7 +4887,7 @@ if (action === 'updateFolder' && folderName) {
           console.log(`🎬 Storing video: ${file.name} (${file.size} bytes); renditions follow in the background`);
           const originalUrl = await uploadVideoOriginal(file, type, storageSection, name, pathParts);
           const newFile = {
-            _id: new mongoose.Types.ObjectId(),
+            _id: newFileIds.get(file),
             fileName: file.name,
             fileType: file.mimetype,
             fileUrl: new Map([['base', originalUrl]]),
@@ -4918,7 +4977,7 @@ if (action === 'updateFolder' && folderName) {
           }
 
           const newFile = {
-            _id: new mongoose.Types.ObjectId(),
+            _id: newFileIds.get(file),
             fileName: displayFileName(file.name, correctExt),
             fileType: file.mimetype,
             fileUrl: fileUrlMap,
@@ -4954,6 +5013,7 @@ if (action === 'updateFolder' && folderName) {
       entity.updatedAt = new Date();
 
       const savedEntity = await entity.save();
+      approvalSent();
 
       // Renditions are built after the record exists; the reply does not wait.
       videoJobsAfterSave.forEach(j => queueVideoRenditions({ ...j, type, entityId: entity._id, pedagogyPath, batchId: scopeBatchId, section, name, storageSection }));
@@ -5059,7 +5119,7 @@ if (action === 'updateFolder' && folderName) {
       entity.updatedBy = req.user?.email || "roobankr5@gmail.com";
       entity.updatedAt = new Date();
 
-      await entity.save();
+      await saveWithApproval(approvalOf(newFile._id, newFile.fileName), () => entity.save());
 
       return res.status(200).json({
         message: [{ key: "success", value: "URL added successfully" }],
@@ -5080,11 +5140,25 @@ if (action === 'updateFolder' && folderName) {
 
   } catch (err) {
     console.error("Update error:", err);
+    await approval?.undo().catch((e) => console.error("approval undo failed:", e.message));
+    if (err.statusCode) {
+      return res.status(err.statusCode).json({ message: [{ key: "error", value: err.message }] });
+    }
     res.status(500).json({
       message: [{ key: "error", value: "Internal server error: " + err.message }]
     });
   }
 };
+
+/** What openApproval needs for a file, link or page of `entity`. */
+const resourceApproval = (req, entity, nodeType, tabType, subcategory, refId, title) => ({
+  courseId: entity.courses,
+  kind: "resource",
+  title: title || "Untitled",
+  refs: [{ refId: String(refId) }],
+  user: req.user,
+  location: { nodeType, nodeId: String(entity._id), nodeTitle: entity.title || "", tabType, subcategory },
+});
 
 // Helper function to find file in pedagogy structure
 // ── What a file edit must carry over ─────────────────────────────────────────
@@ -5590,10 +5664,10 @@ exports.createPage = async (req, res) => {
     entity.updatedAt = new Date();
 
     // ── 15. Save ──────────────────────────────────────────────────────────────
-    const savedEntity = await entity.save({
-      validateModifiedOnly: true,
-      validateBeforeSave: true,
-    });
+    const savedEntity = await saveWithApproval(
+      resourceApproval(req, entity, type, tabType, subcategory, newPage._id, newPage.title),
+      () => entity.save({ validateModifiedOnly: true, validateBeforeSave: true })
+    );
 
     return res.status(200).json({
       success: true,
@@ -5609,6 +5683,10 @@ exports.createPage = async (req, res) => {
 
   } catch (err) {
     console.error("Create page error:", err);
+
+    if (err.statusCode) {
+      return res.status(err.statusCode).json({ success: false, message: [{ key: "error", value: err.message }] });
+    }
 
     if (err.name === "ValidationError") {
       return res.status(400).json({
@@ -5939,6 +6017,7 @@ exports.deletePage = async (req, res) => {
     entity.updatedAt = new Date();
 
     await entity.save({ validateModifiedOnly: true });
+    await forgetRefs([pageId]);
 
     return res.status(200).json({
       success: true,
@@ -6122,7 +6201,15 @@ exports.updatePage = async (req, res) => {
     entity.updatedBy = req.user?.email || "system";
     entity.updatedAt = new Date();
 
-    await entity.save({ validateModifiedOnly: true });
+    // Changed content goes through approval again; a rename alone does not.
+    const save = () => entity.save({ validateModifiedOnly: true });
+    if (blocks !== undefined || pages || combinedCode || htmlContent) {
+      await saveWithApproval(
+        resourceApproval(req, entity, type, tabType, subcategory, pageId, targetContainer.pages[pageIndex].title), save
+      );
+    } else {
+      await save();
+    }
 
     return res.status(200).json({
       success: true,
@@ -6137,6 +6224,9 @@ exports.updatePage = async (req, res) => {
 
   } catch (err) {
     console.error("Update page error:", err);
+    if (err.statusCode) {
+      return res.status(err.statusCode).json({ success: false, message: [{ key: "error", value: err.message }] });
+    }
     if (err.name === "ValidationError") {
       return res.status(400).json({
         success: false,

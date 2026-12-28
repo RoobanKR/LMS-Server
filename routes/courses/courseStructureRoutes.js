@@ -1,5 +1,5 @@
 const express = require("express");
-const { userAuth } = require("../../middlewares/userAuth");
+const { userAuth, refuseStudents } = require("../../middlewares/userAuth");
 const { attachPocScope, guardCourseWrite, guardClientWrite } = require("../../middlewares/pocScope");
 const {
   createCourseStructure,
@@ -16,8 +16,10 @@ const {
   updateBatch,
   deleteBatch,
   getApprovalHierarchy,
+  getApproverOptions,
   updateApprovalHierarchy,
 } = require("../../controllers/courses/courseStructure");
+const { messageParticipants, setParticipantsStatus, getCourseAccess, setCourseAccess } = require("../../controllers/courses/courseParticipantTools");
 const router = express.Router();
 
 // Per-route, not `router.use`, because this router owns several path prefixes
@@ -37,11 +39,17 @@ router.delete("/delete/participant/:courseId/:userId", scoped, guardCourseWrite(
 router.delete("/delete-participants/multiple/:courseId", scoped, guardCourseWrite(), deleteMultipleParticipants);
 router.put('/update-enrollment/:courseId/:participantId', scoped, guardCourseWrite(), updateParticipantEnrollment);
 router.put('/courses/:courseId/trial-participants', scoped, guardCourseWrite(), setTrialParticipants);
+// Participants page: mail the selected people, and who may open the course when.
+router.post('/courses/:courseId/participants/message', scoped, refuseStudents, guardCourseWrite(), messageParticipants);
+router.put('/courses/:courseId/participants/status', scoped, refuseStudents, guardCourseWrite(), setParticipantsStatus);
+router.get('/courses/:courseId/access', scoped, refuseStudents, guardCourseWrite(), getCourseAccess);
+router.put('/courses/:courseId/access', scoped, refuseStudents, guardCourseWrite(), setCourseAccess);
 
 router.get("/courses/:courseId/batches", scoped, getCourseBatches);
 router.put("/courses/:courseId/batches/:batchId", scoped, guardCourseWrite(), updateBatch);
 router.delete("/courses/:courseId/batches/:batchId", scoped, guardCourseWrite(), deleteBatch);
 
+router.get('/approval-hierarchy/options', scoped, refuseStudents, getApproverOptions);
 router.get('/courses/:courseId/approval-hierarchy', scoped, getApprovalHierarchy);
 router.put('/courses/:courseId/approval-hierarchy', scoped, guardCourseWrite(), updateApprovalHierarchy);
 

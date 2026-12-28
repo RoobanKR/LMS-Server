@@ -1,6 +1,7 @@
  
  
 const SubModule = require('../../../models/Courses/moduleStructure/subModuleModal');
+const { saveWithApproval, forgetRefs } = require('../../../utils/courseApproval');
  
 // Create SubModule
 exports.createSubModule = async (req, res) => {
@@ -37,13 +38,22 @@ exports.createSubModule = async (req, res) => {
       createdBy:req.user.email
     });
  
-    const savedSubModule = await newSubModule.save();
+    const savedSubModule = await saveWithApproval({
+      courseId: newSubModule.courses,
+      kind: 'structure',
+      title: 'Course structure',
+      refs: [{ refId: String(newSubModule._id), nodeType: 'submodule', title: newSubModule.title }],
+      user: req.user,
+    }, () => newSubModule.save());
  
     return res.status(201).json({
       message: [{ key: 'success', value: 'SubModule created successfully' }],
       subModule: savedSubModule
     });
   } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({ message: [{ key: 'error', value: error.message }] });
+    }
     console.error("Error creating SubModule:", error);
     return res.status(500).json({ message: [{ key: 'error', value: 'Internal server error' }] });
   }
@@ -116,6 +126,7 @@ exports.updateSubModule = async (req, res) => {
 exports.deleteSubModule = async (req, res) => {
   try {
     const deletedSubModule = await SubModule.findByIdAndDelete(req.params.id);
+    await forgetRefs([req.params.id]);
  
     if (!deletedSubModule) {
       return res.status(404).json({ message: [{ key: 'error', value: 'SubModule not found' }] });

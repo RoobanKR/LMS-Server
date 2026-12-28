@@ -1595,13 +1595,13 @@ exports.getCourseStructure = async (req, res) => {
           .select(
             "courseName courseCode courseImage clientId clientName mappingId coursePath " +
             "serviceType serviceModal category courseLevel courseDuration " +
-            "status createdAt updatedAt institution approvalHierarchy " +
+            "status createdAt updatedAt institution approvalHierarchy approvalSettings " +
             "batchAndParticipants.users.user batchAndParticipants.users.isTrial" +
             // What batch-wise resources resolve against (reportExerciseCount).
             " batchAndParticipants._id batchAndParticipants.batchName batchAndParticipants.section " +
             "batchAndParticipants.archivedBySync batchResources" +
             (withEnrollment
-              ? " batchAndParticipants.users.status batch degree studentType " +
+              ? " accessControl batchAndParticipants.users.status batch degree studentType " +
                 "skillingBatches departmentSections clientConfigurations"
               : "")
           )
@@ -1642,7 +1642,7 @@ exports.getCourseStructure = async (req, res) => {
     // the institution's L&D role — but only if that role exists. Tell views
     // its name (or null) instead of letting them hardcode "L&D (default)".
     // Non-critical — swallow errors so the whole endpoint doesn't 500.
-    const [moduleCounts, hourTotals, exerciseNodes, calendarCourses, defaultApprover, submissionGroups] = await Promise.all([
+    const [moduleCounts, hourTotals, exerciseNodes, calendarCourses, defaultApprover, submissionGroups, structureStates] = await Promise.all([
       Module1.aggregate([
         { $match: { courses: { $in: courseIds } } },
         { $group: { _id: "$courses", count: { $sum: 1 } } },
@@ -1706,6 +1706,11 @@ exports.getCourseStructure = async (req, res) => {
       ]).catch((err) => {
         console.error("Error counting course submissions:", err);
         return [];
+      }),
+      // Course Actions stay locked until the structure is approved.
+      require("../../utils/courseApproval").structureApprovals(courseStructures).catch((err) => {
+        console.error("Error reading structure approvals:", err);
+        return new Map();
       }),
     ]);
     const moduleCountByCourse = new Map(
@@ -1826,6 +1831,7 @@ exports.getCourseStructure = async (req, res) => {
       // since been unenrolled cannot unlock a report with no one on it.
       const submitters = submittersByCourse.get(course._id.toString());
       const hasSubmissions = Boolean(submitters) && [...realLearners].some((id) => submitters.has(id));
+      const structureState = structureStates.get(String(course._id));
       return {
         ...base,
         moduleCount,
@@ -1842,6 +1848,8 @@ exports.getCourseStructure = async (req, res) => {
         hasProgramCalendar: calendarCourseIds.has(course._id.toString()),
         // The Report's gate: ≥1 enrolled learner has submitted something.
         hasSubmissions,
+        // null when this course's structure needs no approval.
+        structureApproval: structureState ? { status: structureState.status, unlocked: structureState.unlocked } : null,
       };
     });
 
@@ -3645,6 +3653,83 @@ const Role = require("../../models/RoleModel");
 // User is already required at the top of this file (const User = ...) — do
 // not re-declare here.
 
+/**
+ * Who can be picked as an approver: the institution's roles and, per role, the
+ * people holding it.
+ *
+ * Roles: every role of the institution. Approver roles like L&D usually aren't
+ * on the course roster, so an enrolled-only list would make them unpickable —
+ * and enrolled roles from OTHER institutions must not be offered because the
+ * PUT below rejects them. Students are excluded — the audience, not approvers —
+ * matched by roleValue (the stable identifier; display names are freely
+ * renameable), with the exact display name as fallback.
+ *
+ * People: only ACTIVE users, as { roleId: User[] } so the client filters
+ * instantly.
+ */
+const loadApproverDirectory = async (institution, courseId = null) => {
+  const seen = new Map();
+  const addRole = (r) => {
+    if (!r || !r._id) return;
+    const roleName = r.renameRole || r.originalRole || r.roleValue || "";
+    const roleValue = (r.roleValue || "").toLowerCase();
+    if (roleValue === "student" || roleName.trim().toLowerCase() === "student") return;
+    if (!roleName) return; // nameless role — unselectable, PUT would 400 anyway
+    seen.set(r._id.toString(), { roleId: r._id, roleName });
+  };
+
+  const availableUsersByRole = {};
+  if (institution) {
+    const [roles, users] = await Promise.all([
+      Role.find({ institution }).select("_id renameRole originalRole roleValue").lean(),
+      User.find({ institution, status: "active" }).select("_id firstName lastName email role").lean(),
+    ]);
+    roles.forEach(addRole);
+    users.forEach((u) => {
+      const rid = u.role ? u.role.toString() : "";
+      if (!seen.has(rid)) return;
+      (availableUsersByRole[rid] = availableUsersByRole[rid] || []).push({
+        userId: u._id,
+        name: [u.firstName, u.lastName].filter(Boolean).join(" ") || u.email || "Unnamed user",
+        email: u.email || "",
+      });
+    });
+    Object.values(availableUsersByRole).forEach((people) => people.sort((a, b) => a.name.localeCompare(b.name)));
+  } else if (courseId) {
+    // Legacy course without an institution ref — fall back to the roles of
+    // enrolled participants so the modal isn't empty. Rare path; only here
+    // do we pay for roster hydration.
+    const legacyCourse = await CourseStructure.findById(courseId)
+      .select("batchAndParticipants")
+      .populate({
+        path: "batchAndParticipants.users.user",
+        select: "_id firstName lastName role",
+        populate: { path: "role", select: "_id renameRole originalRole" },
+      })
+      .lean();
+    (legacyCourse?.batchAndParticipants || []).forEach((batch) => {
+      (batch.users || []).forEach((e) => addRole(e?.user?.role));
+    });
+  }
+  return { availableRoles: Array.from(seen.values()), availableUsersByRole };
+};
+
+// GET /approval-hierarchy/options
+// The same pickers for a course that is still being created.
+exports.getApproverOptions = async (req, res) => {
+  try {
+    const { cleanApprovalSettings } = require("../../utils/courseApproval");
+    const directory = await loadApproverDirectory(req.user.institution);
+    return res.status(200).json({
+      success: true,
+      data: { steps: [], source: "none", settings: cleanApprovalSettings(null), ...directory },
+    });
+  } catch (error) {
+    console.error("Error fetching approver options:", error);
+    return res.status(500).json({ success: false, message: "Failed to fetch approvers" });
+  }
+};
+
 // GET /courses/:courseId/approval-hierarchy
 // Returns the effective chain PLUS the two dropdowns the person-specific
 // hierarchy UI needs: institution roles (excluding Student) and, for each
@@ -3668,91 +3753,21 @@ exports.getApprovalHierarchy = async (req, res) => {
     // hundreds of users + nested roles) was only ever consumed by the legacy
     // no-institution fallback below, which now runs its own targeted query.
     const course = await CourseStructure.findById(courseId)
-      .select("approvalHierarchy institution")
+      .select("approvalHierarchy approvalSettings institution")
       .lean();
 
     if (!course) {
       return res.status(404).json({ success: false, message: "Course not found" });
     }
 
-    // Selectable approver roles: every role of this course's institution.
-    // Approver roles like L&D usually aren't on the course roster, so an
-    // enrolled-only list would make them unpickable — and enrolled roles from
-    // OTHER institutions must not be offered because the PUT below rejects
-    // them. Students are excluded — the audience, not approvers — matched by
-    // roleValue (the stable identifier; display names are freely renameable),
-    // with the exact display name as fallback.
-    const seen = new Map();
-    const addRole = (r) => {
-      if (!r || !r._id) return;
-      const roleName = r.renameRole || r.originalRole || r.roleValue || "";
-      const roleValue = (r.roleValue || "").toLowerCase();
-      if (roleValue === "student" || roleName.trim().toLowerCase() === "student") return;
-      if (!roleName) return; // nameless role — unselectable, PUT would 400 anyway
-      seen.set(r._id.toString(), { roleId: r._id, roleName });
-    };
-
-    // The three lookups below depend only on course.institution /
-    // approvalHierarchy — run them concurrently (they were serialized).
+    // The chain (the L&D default when the course has none of its own, so the
+    // client can show it) and the people to pick from are independent lookups.
     const { getEffectiveHierarchySteps } = require("../../utils/approvalWorkflow");
-    const [institutionRoles, activeUsers, effective] = await Promise.all([
-      course.institution
-        ? Role.find({ institution: course.institution })
-            .select("_id renameRole originalRole roleValue")
-            .lean()
-        : Promise.resolve(null),
-      course.institution
-        ? User.find({ institution: course.institution, status: "active" })
-            .select("_id firstName lastName email role")
-            .lean()
-        : Promise.resolve(null),
-      // When the course has no chain of its own, expose the L&D default so
-      // the client can show the effective chain ("L&D — default").
+    const { cleanApprovalSettings } = require("../../utils/courseApproval");
+    const [directory, effective] = await Promise.all([
+      loadApproverDirectory(course.institution, courseId),
       getEffectiveHierarchySteps(course),
     ]);
-
-    if (institutionRoles) {
-      institutionRoles.forEach(addRole);
-    } else {
-      // Legacy course without an institution ref — fall back to the roles of
-      // enrolled participants so the modal isn't empty. Rare path; only here
-      // do we pay for roster hydration.
-      const legacyCourse = await CourseStructure.findById(courseId)
-        .select("batchAndParticipants")
-        .populate({
-          path: "batchAndParticipants.users.user",
-          select: "_id firstName lastName role",
-          populate: { path: "role", select: "_id renameRole originalRole" },
-        })
-        .lean();
-      (legacyCourse?.batchAndParticipants || []).forEach((batch) => {
-        (batch.users || []).forEach((e) => addRole(e?.user?.role));
-      });
-    }
-
-    // People pickable per role. Institution-scoped for the same reason as
-    // roles — PUT rejects a userId from another institution. Only ACTIVE users
-    // so the manager doesn't wire the chain to a deactivated account. Users
-    // whose role isn't in `seen` (student, or a role not in the institution)
-    // are dropped — they'd be un-pickable anyway. `availableUsersByRole` is a
-    // { roleId: User[] } dictionary so the front-end filters instantly.
-    const availableUsersByRole = {};
-    if (activeUsers) {
-      activeUsers.forEach((u) => {
-        if (!u.role) return;
-        const rid = u.role.toString();
-        if (!seen.has(rid)) return;
-        (availableUsersByRole[rid] = availableUsersByRole[rid] || []).push({
-          userId: u._id,
-          name: [u.firstName, u.lastName].filter(Boolean).join(" ") || u.email || "Unnamed user",
-          email: u.email || "",
-        });
-      });
-      // Sort each role's people alphabetically for a stable dropdown order.
-      Object.keys(availableUsersByRole).forEach((rid) => {
-        availableUsersByRole[rid].sort((a, b) => a.name.localeCompare(b.name));
-      });
-    }
 
     res.status(200).json({
       success: true,
@@ -3761,8 +3776,8 @@ exports.getApprovalHierarchy = async (req, res) => {
         source: effective.source,
         updatedAt: course.approvalHierarchy?.updatedAt || null,
         updatedBy: course.approvalHierarchy?.updatedBy || null,
-        availableRoles: Array.from(seen.values()),
-        availableUsersByRole,
+        settings: cleanApprovalSettings(course.approvalSettings),
+        ...directory,
       },
     });
   } catch (error) {
@@ -3772,7 +3787,9 @@ exports.getApprovalHierarchy = async (req, res) => {
 };
 
 // PUT /courses/:courseId/approval-hierarchy
-// Body: { steps: [{ order, roleId, userId }] }  — roleName + userName are
+// Body: { steps: [{ order, roleId, userId }], settings? }. `settings` is what
+// needs approval (Course Setup › Approvals); left as stored when not sent.
+// roleName + userName are
 // re-derived server-side (never trust the client). userId is REQUIRED under
 // the person-specific rework: the picked user is the actual approver; the
 // role is only there to filter the picker. The old "one role per chain"
@@ -3782,12 +3799,17 @@ exports.updateApprovalHierarchy = async (req, res) => {
   try {
     const { courseId } = req.params;
     const { steps } = req.body;
+    const { cleanApprovalSettings } = require("../../utils/courseApproval");
 
     if (!mongoose.Types.ObjectId.isValid(courseId)) {
       return res.status(400).json({ success: false, message: "Invalid courseId" });
     }
     if (!Array.isArray(steps)) {
       return res.status(400).json({ success: false, message: "steps must be an array" });
+    }
+    const settings = req.body.settings ? cleanApprovalSettings(req.body.settings) : null;
+    if (settings?.enabled && steps.length === 0) {
+      return res.status(400).json({ success: false, message: "Pick at least one approver" });
     }
 
     const course = await CourseStructure.findById(courseId);
@@ -3913,9 +3935,11 @@ exports.updateApprovalHierarchy = async (req, res) => {
       updatedBy: req.user?._id || req.user?.id || null,
       updatedAt: new Date(),
     };
+    if (settings) course.approvalSettings = settings;
     course.updatedAt = new Date();
     course.updatedBy = req.user?.email || "system";
     await course.save();
+    if (settings) await require("../../utils/courseApproval").releaseUnsentStructure(course);
 
     res.status(200).json({
       success: true,
@@ -3924,6 +3948,7 @@ exports.updateApprovalHierarchy = async (req, res) => {
         : "Approval hierarchy cleared",
       data: {
         steps: normalisedSteps,
+        settings: cleanApprovalSettings(course.approvalSettings),
         updatedAt: course.approvalHierarchy.updatedAt,
         updatedBy: course.approvalHierarchy.updatedBy,
       },

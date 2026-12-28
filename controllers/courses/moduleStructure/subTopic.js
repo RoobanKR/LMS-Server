@@ -1,6 +1,7 @@
  
  
 const SubTopic = require('../../../models/Courses/moduleStructure/subTopicModal');
+const { saveWithApproval, forgetRefs } = require('../../../utils/courseApproval');
  
 // Create a new SubTopic
 exports.createSubTopic = async (req, res) => {
@@ -37,13 +38,22 @@ exports.createSubTopic = async (req, res) => {
       createdBy: req.user.email
     });
  
-    const savedSubTopic = await newSubTopic.save();
+    const savedSubTopic = await saveWithApproval({
+      courseId: newSubTopic.courses,
+      kind: 'structure',
+      title: 'Course structure',
+      refs: [{ refId: String(newSubTopic._id), nodeType: 'subtopic', title: newSubTopic.title }],
+      user: req.user,
+    }, () => newSubTopic.save());
  
     return res.status(201).json({
       message: [{ key: 'success', value: 'SubTopic created successfully' }],
       subTopic: savedSubTopic
     });
   } catch (err) {
+    if (err.statusCode) {
+      return res.status(err.statusCode).json({ message: [{ key: 'error', value: err.message }] });
+    }
     console.error("Error creating SubTopic:", err);
     return res.status(500).json({ message: [{ key: 'error', value: 'Internal server error' }] });
   }
@@ -115,6 +125,7 @@ exports.updateSubTopic = async (req, res) => {
 exports.deleteSubTopic = async (req, res) => {
   try {
     const deletedSubTopic = await SubTopic.findByIdAndDelete(req.params.id);
+    await forgetRefs([req.params.id]);
  
     if (!deletedSubTopic) {
       return res.status(404).json({ message: [{ key: 'error', value: 'SubTopic not found' }] });

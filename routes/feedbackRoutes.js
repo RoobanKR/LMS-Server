@@ -23,8 +23,8 @@ const {
 // ==================== ADMIN/INSTRUCTOR ROUTES ====================
 
 
-// Create feedback
-router.post("/create/feedback",   createFeedback);
+// Create feedback. The identity (when sent) is who submits it for approval.
+router.post("/create/feedback",   userAuthOptional, createFeedback);
 
 // Get all feedback.
 //
@@ -35,13 +35,13 @@ router.post("/create/feedback",   createFeedback);
 router.get("/getAll/feedback",   userAuthOptional, getAllFeedback);
 
 // Get feedback by Object ID
-router.get("/getByid/feedback/:id",   getFeedbackById);
+router.get("/getByid/feedback/:id",   userAuthOptional, getFeedbackById);
 
 // Get feedback by course
-router.get("/getByCourse/feedback/course/:courseId",   getFeedbackByCourse);
+router.get("/getByCourse/feedback/course/:courseId",   userAuthOptional, getFeedbackByCourse);
 
 // Update feedback by Object ID
-router.put("/update/feedback/:id",   updateFeedback);
+router.put("/update/feedback/:id",   userAuthOptional, updateFeedback);
 
 // Delete feedback by Object ID
 router.delete("/feedback/delete/:id",   deleteFeedback);

@@ -28,6 +28,7 @@ const {
   listExamDeviceLocks,
 } = require("../../../controllers/courses/moduleStructure/examDeviceLockController");
 const { userAuth } = require("../../../middlewares/userAuth");
+const { refuseClosedCourse } = require("../../../utils/courseAccess");
 
 const {
   getAnswerByQuestionId,
@@ -37,7 +38,9 @@ router.post("/courses/answers/submit", userAuth, submitAnswer);
 
 // ── Assessment Recovery & Resume ──────────────────────────────────────────
 // Idempotent attempt lifecycle. See attemptController.js for the contract.
-router.post("/courses/attempt/start", userAuth, startAttempt);
+// A closed course starts no test. Saving and submitting stay open, so a student
+// still inside a test when the course closes does not lose their work.
+router.post("/courses/attempt/start", userAuth, refuseClosedCourse((req) => req.body?.courseId), startAttempt);
 router.get("/courses/attempt/state", userAuth, getAttemptState);
 // The caller's attempts under way, for the assessment list's "Resume".
 router.get("/courses/attempt/open", userAuth, listOpenAttempts);

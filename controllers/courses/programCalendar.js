@@ -10,6 +10,13 @@ const {
   calendarKeyLabel,
 } = require("../../utils/calendarGroups");
 const { getUserBatchId, isStudentUser } = require("../../utils/batchResources");
+const { saveWithApproval, studentCalendars, forgetRefs } = require("../../utils/courseApproval");
+const { isStudentRequester } = require("../../utils/approvalWorkflow");
+const { isStudentView } = require("../../utils/studentView");
+
+// Students get a calendar only as it was last approved (Course Setup ›
+// Approvals); staff, Student View included, get it as saved.
+const seesOnlyApproved = async (user) => !isStudentView() && (!user || await isStudentRequester(user));
 
 // What the Degree Program group rules read off a course.
 const COURSE_GROUP_FIELDS = "programCalendarByBatch batchAndParticipants batch skillingBatches batches";
@@ -183,18 +190,25 @@ exports.saveProgramCalendar = async (req, res) => {
       existing = await ProgramCalendar.findOne(scopeQuery(courseId, "", ""));
     }
 
-    let calendar;
-    if (existing) {
-      calendar = await ProgramCalendar.findOneAndUpdate(
-        { _id: existing._id },
+    const calendarId = existing?._id || new mongoose.Types.ObjectId();
+    const label = [phaseName, key && calendarKeyLabel(course, key)].filter(Boolean).join(" · ");
+    const calendar = await saveWithApproval({
+      courseId,
+      kind: "calendar",
+      title: label ? `Program calendar · ${label}` : "Program calendar",
+      refs: [{ refId: String(calendarId) }],
+      user: req.user,
+      // What students keep seeing until the change is approved.
+      snapshot: existing ? existing.toObject() : null,
+    }, () => (existing
+      ? ProgramCalendar.findOneAndUpdate(
+        { _id: calendarId },
         { $set: { ...update, phase: phaseName, groupKey: key } },
         { new: true }
-      );
-    } else {
+      )
       // A group's first save: its own calendar begins here, from what the page
       // showed — which was the calendar it had been following.
-      calendar = await ProgramCalendar.create({ ...update, phase: phaseName, groupKey: key, createdBy: who });
-    }
+      : ProgramCalendar.create({ ...update, _id: calendarId, phase: phaseName, groupKey: key, createdBy: who })));
 
     return res.status(existing ? 200 : 201).json({
       success: true,
@@ -205,6 +219,9 @@ exports.saveProgramCalendar = async (req, res) => {
     });
   } catch (error) {
     console.error("Error saving program calendar:", error);
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({ success: false, message: error.message });
+    }
     return res.status(500).json({
       success: false,
       message: "Internal server error",
@@ -246,10 +263,13 @@ exports.getProgramCalendarByCourse = async (req, res) => {
     // Saves go to the group's own calendar: the first key.
     const saveKey = keys[0] || "";
 
-    const calendars = await ProgramCalendar.find({ courseId, ...phaseFilter(phaseName) }).lean();
+    const onlyApproved = await seesOnlyApproved(req.user);
+    const saved = await ProgramCalendar.find({ courseId, ...phaseFilter(phaseName) }).lean();
+    const calendars = onlyApproved ? await studentCalendars(saved) : saved;
     let calendar = pickCalendar(calendars, keys);
     if (!calendar && phaseName && String(req.query.adoptLegacy || "") === "1") {
       calendar = await ProgramCalendar.findOne(scopeQuery(courseId, "", "")).lean();
+      if (calendar && onlyApproved) [calendar = null] = await studentCalendars([calendar]);
     }
 
     const foundKey = calendar ? String(calendar.groupKey || "") : "";
@@ -296,10 +316,13 @@ exports.getProgramCalendarByCourse = async (req, res) => {
  */
 exports.getAllProgramCalendars = async (req, res) => {
   try {
-    const calendars = await ProgramCalendar.find()
+    const saved = await ProgramCalendar.find()
       .select("-sessions -holidays")
       .sort({ updatedAt: -1 })
       .lean();
+    const calendars = await seesOnlyApproved(req.user)
+      ? (await studentCalendars(saved)).map(({ sessions, holidays, ...rest }) => rest)
+      : saved;
 
     return res.status(200).json({
       success: true,
@@ -344,6 +367,8 @@ exports.deleteProgramCalendar = async (req, res) => {
         message: "Program calendar not found for this course",
       });
     }
+
+    await forgetRefs([deleted._id]);
 
     return res.status(200).json({
       success: true,

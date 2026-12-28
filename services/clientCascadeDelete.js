@@ -45,6 +45,7 @@ const SubModule1 = require("../models/Courses/moduleStructure/subModuleModal");
 const Topic1 = require("../models/Courses/moduleStructure/topicModal");
 const SubTopic1 = require("../models/Courses/moduleStructure/subTopicModal");
 const ProgramCalendar = require("../models/Courses/ProgramCalendarModel");
+const ApprovalRequest = require("../models/Courses/ApprovalRequestModel");
 const CalendarSchedule = require("../models/Courses/CalendarScheduleModel");
 const StudentAttendance = require("../models/Courses/StudentAttendanceModel");
 const Feedback = require("../models/FeedbackModal");
@@ -195,6 +196,7 @@ function buildDeleteOperations(scope) {
   add("modules", Module1, { _id: { $in: moduleIds } }, moduleIds);
   add("moduleStructures", ModuleStructureDemo, { courses: { $in: courseIds } }, courseIds);
   add("programCalendars", ProgramCalendar, { courseId: { $in: courseIds } }, courseIds);
+  add("approvalRequests", ApprovalRequest, { courseId: { $in: courseIds } }, courseIds);
   add("calendarSchedules", CalendarSchedule, { courseId: { $in: courseIds } }, courseIds);
   add("participantGroups", CourseGroup, { course: { $in: courseIds } }, courseIds);
   add("glossaries", Glossary, { courseId: { $in: courseIds } }, courseIds);
