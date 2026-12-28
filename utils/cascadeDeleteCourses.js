@@ -55,6 +55,7 @@ require("../models/Courses/moduleStructure/LiveQuestionModal");
 require("../models/Courses/moduleStructure/StudentResponseSchema");
 require("../models/Courses/RetestRequestModel");
 require("../models/Courses/ProgramCalendarModel");
+require("../models/Courses/ApprovalRequestModel");
 require("../models/Courses/CalendarScheduleModel");
 require("../models/Courses/StudentAttendanceModel");
 require("../models/Courses/GroupParticipantsModal");
@@ -263,6 +264,7 @@ async function cascadeDeleteCourses(courseIdsIn, options = {}) {
 
   // ── 4. Scheduling / operations ────────────────────────────────────────────
   await del("programCalendars", "Program-Calendar", { courseId: { $in: courseIds } });
+  await del("approvalRequests", "Approval-Request", { courseId: { $in: courseIds } });
   await del("calendarSchedules", "CalendarSchedule", { courseId: { $in: courseIds } });
   await del("attendanceRecords", "StudentAttendance", { courseId: { $in: courseIds } });
   await del("groups", "Course-Group", { course: { $in: courseIds } });

@@ -16,6 +16,7 @@ const {
   updateBatch,
   deleteBatch,
   getApprovalHierarchy,
+  getApproverOptions,
   updateApprovalHierarchy,
 } = require("../../controllers/courses/courseStructure");
 const { messageParticipants, setParticipantsStatus, getCourseAccess, setCourseAccess } = require("../../controllers/courses/courseParticipantTools");
@@ -48,6 +49,7 @@ router.get("/courses/:courseId/batches", scoped, getCourseBatches);
 router.put("/courses/:courseId/batches/:batchId", scoped, guardCourseWrite(), updateBatch);
 router.delete("/courses/:courseId/batches/:batchId", scoped, guardCourseWrite(), deleteBatch);
 
+router.get('/approval-hierarchy/options', scoped, refuseStudents, getApproverOptions);
 router.get('/courses/:courseId/approval-hierarchy', scoped, getApprovalHierarchy);
 router.put('/courses/:courseId/approval-hierarchy', scoped, guardCourseWrite(), updateApprovalHierarchy);
 

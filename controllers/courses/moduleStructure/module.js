@@ -1,4 +1,5 @@
 const Module1 = require('../../../models/Courses/moduleStructure/moduleModal');
+const { saveWithApproval, forgetRefs } = require('../../../utils/courseApproval');
 
 // Create a new Module
 exports.createModule = async (req, res) => {
@@ -27,13 +28,22 @@ exports.createModule = async (req, res) => {
       createdBy:req.user.email,
     });
 
-    const savedModule = await newModule.save();
+    const savedModule = await saveWithApproval({
+      courseId: newModule.courses,
+      kind: 'structure',
+      title: 'Course structure',
+      refs: [{ refId: String(newModule._id), nodeType: 'module', title: newModule.title }],
+      user: req.user,
+    }, () => newModule.save());
 
     return res.status(201).json({
       message: [{ key: 'success', value: 'Module created successfully' }],
       module: savedModule,
     });
   } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({ message: [{ key: 'error', value: error.message }] });
+    }
     console.error("Error creating module:", error);
     return res.status(500).json({ message: [{ key: 'error', value: 'Internal server error' }] });
   }
@@ -104,6 +114,7 @@ exports.updateModule = async (req, res) => {
 exports.deleteModule = async (req, res) => {
   try {
     const deletedModule = await Module1.findByIdAndDelete(req.params.id);
+    await forgetRefs([req.params.id]);
 
     if (!deletedModule) {
       return res.status(404).json({ message: [{ key: 'error', value: 'Module not found' }] });
