@@ -4,15 +4,19 @@
 // left, a QR code on the right. Anyone in the room scans it and opens the vote
 // page, without signing in; the students' LMS pages show nothing. Nobody's name
 // is kept: only how many have the page open and how many picked each option.
+// A question may also be a word cloud, answered with words (wordCloud.js).
 //
 // One code per trainer, so a phone that has the page open gets every next
 // question of the class. Kept in memory like strict mode (one server process):
 // the trainer's window says what it shows every 30 s, so after a restart the
 // poll is back under the same code (its votes start again).
 
+const cloud = require("./wordCloud");
+
 const SESSION_IDLE_MS = 12 * 60 * 60 * 1000; // a code not used this long is forgotten
 const HOST_GONE_MS = 90 * 1000; // the trainer's window silent this long: nothing is live
 const HERE_MS = 75 * 1000; // a phone silent this long has left (it says so every 30 s)
+const TYPING_MS = 4000; // a phone that typed within this time is still typing (it says so every 2 s)
 const KEEP_QUESTIONS = 60; // questions remembered per code, with their votes
 const MAX_DEVICES = 3000;
 const MAX_OPTIONS = 10;
@@ -41,7 +45,7 @@ function claim(owner, wanted, now = Date.now()) {
   let s = sessions.get(byOwner.get(id));
   if (!s) {
     const code = CODE_RE.test(String(wanted || "")) && !sessions.has(String(wanted)) ? String(wanted) : newCode();
-    s = { code, owner: id, activeAt: now, saidAt: now, current: null, questions: new Map(), seen: new Map() };
+    s = { code, owner: id, activeAt: now, saidAt: now, current: null, questions: new Map(), seen: new Map(), typing: new Map() };
     sessions.set(code, s);
     byOwner.set(id, code);
   }
@@ -51,6 +55,7 @@ function claim(owner, wanted, now = Date.now()) {
 }
 
 const get = (code) => sessions.get(String(code || "")) || null;
+const ownedBy = (owner) => get(byOwner.get(String(owner)));
 
 // The question on show, while the trainer's window is there.
 function liveOf(s, now = Date.now()) {
@@ -60,23 +65,25 @@ function liveOf(s, now = Date.now()) {
 
 // The trainer's window shows a question; null: none (only the QR code).
 // { key, fileId, label, number, total, title, options: [{ text, image }], correct: [i] }
+// or a word cloud: { kind: "cloud", key, fileId, label, number, total, title }
 function show(s, q, now = Date.now()) {
   if (!q) {
     s.current = null;
     return;
   }
   const key = text(q.key, 300);
-  const options = (Array.isArray(q.options) ? q.options : [])
+  const words = q.kind === "cloud";
+  const options = (!words && Array.isArray(q.options) ? q.options : [])
     .slice(0, MAX_OPTIONS)
     .map((o) => ({ text: text(o && o.text, 600), image: webUrl(o && o.image) }));
-  if (!key || options.length < 2) {
-    const err = new Error("A question needs a key and at least two options");
+  if (!key || (words ? !text(q.title, 4000) : options.length < 2)) {
+    const err = new Error(words ? "A word cloud needs a key and its question" : "A question needs a key and at least two options");
     err.status = 400;
     throw err;
   }
   let e = s.questions.get(key);
-  const sameOptions = e && e.options.length === options.length && e.options.every((o, i) => o.text === options[i].text);
-  if (!sameOptions) e = { key, votes: options.map(() => 0), voters: new Map(), open: true, revealed: false };
+  const same = e && !!e.words === words && e.options.length === options.length && e.options.every((o, i) => o.text === options[i].text);
+  if (!same) e = words ? cloud.create(key) : { key, votes: options.map(() => 0), voters: new Map(), open: true, revealed: false };
   Object.assign(e, {
     fileId: text(q.fileId, 64),
     label: text(q.label, 60),
@@ -91,6 +98,7 @@ function show(s, q, now = Date.now()) {
   // Newest last, so the oldest is the one forgotten
   s.questions.delete(key);
   s.questions.set(key, e);
+  if (s.current !== key) s.typing.clear();
   while (s.questions.size > KEEP_QUESTIONS) s.questions.delete(s.questions.keys().next().value);
   s.current = key;
   s.saidAt = now;
@@ -103,6 +111,18 @@ function setFlags(s, { open, reveal }) {
   if (typeof open === "boolean") e.open = open;
   if (typeof reveal === "boolean") e.revealed = reveal;
 }
+
+// The trainer takes a word off the word cloud on show, or puts it back.
+function hide(s, { word, off }) {
+  const e = s.current && s.questions.get(s.current);
+  return !!e && !!e.words && cloud.hide(e, word, off !== false);
+}
+
+// Every answer to the word cloud on show, for the trainer only.
+const answersOf = (s) => {
+  const e = s && s.current && s.questions.get(s.current);
+  return e && e.words ? cloud.listOf(e) : [];
+};
 
 // A phone has the page open. Returns the poll, and whether the phone is new.
 function join(code, device, now = Date.now()) {
@@ -126,7 +146,7 @@ function vote(code, device, key, option, now = Date.now()) {
   if (!s) return { error: "gone" };
   if (!isDevice(device)) return { error: "device", s };
   const e = liveOf(s, now);
-  if (!e || e.key !== String(key || "")) return { error: "moved", s };
+  if (!e || e.words || e.key !== String(key || "")) return { error: "moved", s };
   if (!e.open) return { error: "closed", s };
   const i = Number(option);
   if (!Number.isInteger(i) || i < 0 || i >= e.options.length) return { error: "option", s };
@@ -141,7 +161,43 @@ function vote(code, device, key, option, now = Date.now()) {
   return { s };
 }
 
-// What a phone (or the trainer's window) shows. `device`: that phone's own vote too.
+// A phone's word for the word cloud on show: { text, name }.
+function say(code, device, key, said, now = Date.now()) {
+  const s = get(code);
+  if (!s) return { error: "gone" };
+  if (!isDevice(device)) return { error: "device", s };
+  const e = liveOf(s, now);
+  if (!e || !e.words || e.key !== String(key || "")) return { error: "moved", s };
+  if (!e.open) return { error: "closed", s };
+  const d = String(device);
+  const error = cloud.add(e, d, said, now);
+  if (error) return { error, s };
+  s.typing.delete(d);
+  join(code, d, now);
+  return { s };
+}
+
+// A phone is typing a word. True when the others don't know that yet.
+function type(code, device, now = Date.now()) {
+  const s = get(code);
+  const e = liveOf(s, now);
+  const d = String(device || "");
+  if (!e || !e.words || !e.open || !s.seen.has(d)) return false;
+  const fresh = !(now - s.typing.get(d) < TYPING_MS);
+  s.typing.set(d, now);
+  return fresh;
+}
+
+function typingIn(s, now = Date.now()) {
+  for (const [d, t] of s.typing) if (now - t >= TYPING_MS) s.typing.delete(d);
+  return s.typing.size;
+}
+
+// How long until the next of them stops (0: nobody types).
+const typingLeft = (s, now = Date.now()) => (s && typingIn(s, now) ? Math.min(...s.typing.values()) + TYPING_MS - now : 0);
+
+// What a phone (or the trainer's window) shows. `device`: that phone's own vote (or
+// words) too.
 function stateOf(s, device, now = Date.now()) {
   let here = 0;
   for (const t of s.seen.values()) if (now - t < HERE_MS) here += 1;
@@ -149,7 +205,22 @@ function stateOf(s, device, now = Date.now()) {
   return {
     code: s.code,
     here,
-    question: e
+    question: e && e.words
+      ? {
+          kind: "cloud",
+          key: e.key,
+          label: e.label,
+          number: e.number,
+          total: e.total,
+          title: e.title,
+          open: e.open,
+          ...cloud.sumOf(e),
+          typing: typingIn(s, now),
+          // For a phone that still has the page of before word clouds open
+          options: [], votes: [], correct: [], revealed: false, voted: 0,
+          ...(device !== undefined ? { mine: cloud.sentBy(e, String(device)) } : {}),
+        }
+      : e
       ? {
           key: e.key,
           label: e.label,
@@ -168,10 +239,10 @@ function stateOf(s, device, now = Date.now()) {
   };
 }
 
-// Votes a question got, for the trainer's Questions list: key -> number.
+// Votes (or words) a question got, for the trainer's Questions list: key -> number.
 function tallies(s) {
   const out = {};
-  for (const [key, e] of s.questions) out[key] = e.voters.size;
+  for (const [key, e] of s.questions) out[key] = e.words ? cloud.sumOf(e).answers : e.voters.size;
   return out;
 }
 
@@ -186,4 +257,4 @@ function sweep(now = Date.now()) {
   }
 }
 
-module.exports = { claim, get, show, setFlags, join, vote, stateOf, tallies, sweep, sessions, CODE_RE };
+module.exports = { claim, get, ownedBy, show, setFlags, hide, answersOf, join, vote, say, type, typingLeft, stateOf, tallies, sweep, sessions, CODE_RE };

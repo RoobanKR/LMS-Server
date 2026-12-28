@@ -2,7 +2,8 @@ const mongoose = require("mongoose");
 const SlidePoll = require("../../models/Courses/SlidePollModel");
 const { isStaffUser } = require("../../utils/staffAccess");
 
-// "Create Poll" on a slide, page or moment of a video (see SlidePollModel.js).
+// "Create Poll" on a slide, page or moment of a video, and "Create Word Cloud" on a
+// slide or page (see SlidePollModel.js).
 // Trainers and admins only, reading too: a student never gets a poll here.
 
 const msg = (value, key = "error") => ({ message: [{ key, value }] });
@@ -11,7 +12,8 @@ const FILE_TYPES = ["ppt", "pdf", "video", "word"];
 const MAX_QUESTIONS = 50;
 const MAX_OPTIONS = 10; // as many as the vote page takes (utils/livePoll.js)
 
-// One question in the shape of a file MCQ, or null when it can't be voted on.
+// One question in the shape of a file MCQ, or null when it can't be voted on. A word
+// cloud (kind "cloud") has only its question: it is answered with words.
 const cleanQuestion = (q) => {
   const inner = q?.mcqQuestion || {};
   const options = (Array.isArray(inner.options) ? inner.options : [])
@@ -19,12 +21,12 @@ const cleanQuestion = (q) => {
     .filter((o) => o.text || o.imageUrl)
     .slice(0, MAX_OPTIONS);
   const questionTitle = str(inner.questionTitle).slice(0, 20000);
-  if (!questionTitle.trim() || options.length < 2) return null;
+  const cloud = q?.kind === "cloud";
+  if (!questionTitle.trim() || (!cloud && options.length < 2)) return null;
   const id = str(q._id);
-  return {
-    _id: mongoose.Types.ObjectId.isValid(id) ? id : new mongoose.Types.ObjectId().toString(),
-    mcqQuestion: { questionTitle, explanation: str(inner.explanation).slice(0, 20000), options },
-  };
+  const _id = mongoose.Types.ObjectId.isValid(id) ? id : new mongoose.Types.ObjectId().toString();
+  if (cloud) return { _id, kind: "cloud", mcqQuestion: { questionTitle, options: [] } };
+  return { _id, mcqQuestion: { questionTitle, explanation: str(inner.explanation).slice(0, 20000), options } };
 };
 
 // GET /slide-polls/:entityType/:entityId?fileId=   — every place of the file with a poll
@@ -55,7 +57,8 @@ exports.saveSlidePoll = async (req, res) => {
     }
     if (!Array.isArray(b.questions) || b.questions.length > MAX_QUESTIONS) return res.status(400).json(msg("Bad questions"));
     const questions = b.questions.map(cleanQuestion);
-    if (questions.includes(null)) return res.status(400).json(msg("Every poll question needs its text and at least 2 options"));
+    const bad = b.questions[questions.indexOf(null)];
+    if (questions.includes(null)) return res.status(400).json(msg(bad?.kind === "cloud" ? "Every word cloud needs its question" : "Every poll question needs its text and at least 2 options"));
     const key = { entityId: str(req.params.entityId), fileId, position };
     if (!questions.length) {
       await SlidePoll.deleteOne(key);
