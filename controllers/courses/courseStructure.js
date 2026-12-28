@@ -1601,7 +1601,7 @@ exports.getCourseStructure = async (req, res) => {
             " batchAndParticipants._id batchAndParticipants.batchName batchAndParticipants.section " +
             "batchAndParticipants.archivedBySync batchResources" +
             (withEnrollment
-              ? " batchAndParticipants.users.status batch degree studentType " +
+              ? " accessControl batchAndParticipants.users.status batch degree studentType " +
                 "skillingBatches departmentSections clientConfigurations"
               : "")
           )

@@ -498,6 +498,16 @@ const courseStructureSchema = new mongoose.Schema({
   }],
  
   batchAndParticipants: [batchSchema], // Array of batches
+
+  // When students may open the course (utils/courseAccess.js). Nothing set =
+  // open.
+  accessControl: {
+    disabled: { type: Boolean, default: false },
+    startAt: { type: Date, default: null },
+    endAt: { type: Date, default: null },
+    updatedBy: { type: mongoose.Schema.Types.ObjectId, ref: "LMS-User", default: null },
+    updatedAt: { type: Date, default: null },
+  },
  
   groups: [{
     type: mongoose.Schema.Types.ObjectId,

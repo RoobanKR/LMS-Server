@@ -1517,8 +1517,11 @@ exports.getNodePedagogy = async (req, res) => {
     // `scopeNodePedagogy` also DELETES `batchPedagogy` from the response, so
     // no other batch's material reaches the client at all.
     const course = await CourseStructure.findById(node.courses)
-      .select("batchResources batchAndParticipants batch skillingBatches batches")
+      .select("batchResources batchAndParticipants batch skillingBatches batches accessControl")
       .lean();
+
+    const closed = await require("../../../utils/courseAccess").closedForUser(req.user, course?.accessControl);
+    if (closed) return res.status(403).json(closed);
 
     if (course) {
       const requestedBatch = req.query.batchId || req.query.batchName;
