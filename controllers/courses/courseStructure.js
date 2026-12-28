@@ -1595,7 +1595,7 @@ exports.getCourseStructure = async (req, res) => {
           .select(
             "courseName courseCode courseImage clientId clientName mappingId coursePath " +
             "serviceType serviceModal category courseLevel courseDuration " +
-            "status createdAt updatedAt institution approvalHierarchy " +
+            "status createdAt updatedAt institution approvalHierarchy approvalSettings " +
             "batchAndParticipants.users.user batchAndParticipants.users.isTrial" +
             // What batch-wise resources resolve against (reportExerciseCount).
             " batchAndParticipants._id batchAndParticipants.batchName batchAndParticipants.section " +
@@ -1642,7 +1642,7 @@ exports.getCourseStructure = async (req, res) => {
     // the institution's L&D role — but only if that role exists. Tell views
     // its name (or null) instead of letting them hardcode "L&D (default)".
     // Non-critical — swallow errors so the whole endpoint doesn't 500.
-    const [moduleCounts, hourTotals, exerciseNodes, calendarCourses, defaultApprover, submissionGroups] = await Promise.all([
+    const [moduleCounts, hourTotals, exerciseNodes, calendarCourses, defaultApprover, submissionGroups, structureStates] = await Promise.all([
       Module1.aggregate([
         { $match: { courses: { $in: courseIds } } },
         { $group: { _id: "$courses", count: { $sum: 1 } } },
@@ -1706,6 +1706,11 @@ exports.getCourseStructure = async (req, res) => {
       ]).catch((err) => {
         console.error("Error counting course submissions:", err);
         return [];
+      }),
+      // Course Actions stay locked until the structure is approved.
+      require("../../utils/courseApproval").structureApprovals(courseStructures).catch((err) => {
+        console.error("Error reading structure approvals:", err);
+        return new Map();
       }),
     ]);
     const moduleCountByCourse = new Map(
@@ -1826,6 +1831,7 @@ exports.getCourseStructure = async (req, res) => {
       // since been unenrolled cannot unlock a report with no one on it.
       const submitters = submittersByCourse.get(course._id.toString());
       const hasSubmissions = Boolean(submitters) && [...realLearners].some((id) => submitters.has(id));
+      const structureState = structureStates.get(String(course._id));
       return {
         ...base,
         moduleCount,
@@ -1842,6 +1848,8 @@ exports.getCourseStructure = async (req, res) => {
         hasProgramCalendar: calendarCourseIds.has(course._id.toString()),
         // The Report's gate: ≥1 enrolled learner has submitted something.
         hasSubmissions,
+        // null when this course's structure needs no approval.
+        structureApproval: structureState ? { status: structureState.status, unlocked: structureState.unlocked } : null,
       };
     });
 
@@ -3931,6 +3939,7 @@ exports.updateApprovalHierarchy = async (req, res) => {
     course.updatedAt = new Date();
     course.updatedBy = req.user?.email || "system";
     await course.save();
+    if (settings) await require("../../utils/courseApproval").releaseUnsentStructure(course);
 
     res.status(200).json({
       success: true,

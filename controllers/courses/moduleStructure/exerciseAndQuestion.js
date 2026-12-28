@@ -25,6 +25,7 @@ const {
   notifySingleUser,
 } = require("../../../utils/approvalWorkflow");
 const { exerciseNeedsApproval, anyHeld } = require("../../../utils/courseApproval");
+const { fetchWaitingExerciseNodes } = require("../../../utils/waitingExerciseNodes");
 // Resources by Batch. We Do assignments and You Do assessments live in the
 // same pedagogy maps as I Do resources, so they obey the same rule: a shared
 // element sits on the course-level `pedagogy`, a batch-wise one on that
@@ -11162,10 +11163,7 @@ exports.listPendingApprovals = async (req, res) => {
     // stays modules → submodules → topics → subtopics.
     const docLists = await Promise.all(
       collections.map(({ Model }) =>
-        Model.find(
-          { institution: req.user.institution },
-          { _id: 1, name: 1, courses: 1, 'pedagogy.We_Do': 1, 'pedagogy.You_Do': 1, batchPedagogy: 1 },
-        ).lean()
+        fetchWaitingExerciseNodes(Model, req.user.institution)
       )
     );
 

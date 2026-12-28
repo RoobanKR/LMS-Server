@@ -10,6 +10,9 @@
 const mongoose = require("mongoose");
 const ApprovalRequest = require("../models/Courses/ApprovalRequestModel");
 const CourseStructure = require("../models/Courses/courseStructureModal");
+const ProgramCalendar = require("../models/Courses/ProgramCalendarModel");
+const User = require("../models/UserModel");
+const Role = require("../models/RoleModel");
 const { buildInitialApprovalWorkflow, notifyApproversForStep, isStudentRequester } = require("./approvalWorkflow");
 
 const TABS = ["I_Do", "We_Do", "You_Do"];
@@ -89,8 +92,9 @@ const NOTHING = { request: null, sent: async () => {}, undo: async () => {} };
  * approver) or `undo()` when it failed.
  *
  * The same thing sent again (a replaced file, a changed calendar) starts its
- * chain over. New structure joins the request still waiting at its first step
- * rather than making one per topic.
+ * chain over. New structure is only collected, in the course's one unsent
+ * request: it can take days to build, and goes to the approver when somebody
+ * clicks Finish (finishStructure).
  */
 const openApproval = async ({ courseId, kind, refs, title, user, location, snapshot = null, ready = true }) => {
   const course = asId(courseId);
@@ -100,15 +104,13 @@ const openApproval = async ({ courseId, kind, refs, title, user, location, snaps
   const who = submitterOf(user);
 
   if (kind === "structure") {
-    const waiting = await ApprovalRequest.findOneAndUpdate(
-      {
-        courseId: course, kind, overallStatus: "in_progress", currentStep: 1,
-        "steps.0.status": "pending", submittedBy: who.userId,
-      },
+    const draft = await ApprovalRequest.findOneAndUpdate(
+      { courseId: course, kind, overallStatus: "in_progress", ready: false },
       { $push: { refIds: { $each: refIds }, nodes: { $each: refs } }, $inc: { revision: 1 } },
       { new: true, sort: { createdAt: -1 } }
     );
-    if (waiting) return { request: waiting, sent: async () => {}, undo: () => forgetRefs(refIds) };
+    if (draft) return { request: draft, sent: async () => {}, undo: () => forgetRefs(refIds) };
+    ready = false;
   }
 
   const workflow = await buildInitialApprovalWorkflow(course, who);
@@ -150,7 +152,7 @@ const openApproval = async ({ courseId, kind, refs, title, user, location, snaps
   return {
     request,
     sent: async () => { if (ready) await notifyCurrentStep(request); },
-    undo: () => ApprovalRequest.deleteOne({ _id: request._id }),
+    undo: () => forgetRefs(refIds),
   };
 };
 
@@ -190,6 +192,152 @@ const markReady = async (kind, refId) => {
   );
   if (request) await notifyCurrentStep(request);
   return request;
+};
+
+// ── Course structure: Finish, and what waits for it ─────────────────────────
+
+const NODE_MODELS = [
+  ["module", "../models/Courses/moduleStructure/moduleModal"],
+  ["submodule", "../models/Courses/moduleStructure/subModuleModal"],
+  ["topic", "../models/Courses/moduleStructure/topicModal"],
+  ["subtopic", "../models/Courses/moduleStructure/subTopicModal"],
+];
+
+const isDraft = (r) => r.overallStatus === "in_progress" && r.ready === false;
+const isWaiting = (r) => r.overallStatus === "in_progress" && r.ready !== false;
+// Sent, but nobody has decided on it: more can still be added to it.
+const isUntouched = (r) => isWaiting(r) && r.steps[0]?.status === "pending";
+
+/** Of these courses, the ones that already have students in a batch. */
+const coursesWithStudents = async (courses) => {
+  const roster = (c) => (c.batchAndParticipants || []).flatMap((b) => (b.users || []).map((u) => asId(u?.user))).filter(Boolean);
+  const ids = [...new Set(courses.flatMap(roster))];
+  if (!ids.length) return new Set();
+  const studentRoles = await Role.find({
+    $or: ["roleValue", "renameRole", "originalRole"].map((field) => ({ [field]: /student/i })),
+  }).select("_id").lean();
+  const students = await User.find({ _id: { $in: ids }, role: { $in: studentRoles.map((r) => r._id) } }).select("_id").lean();
+  const studentIds = new Set(students.map((u) => String(u._id)));
+  return new Set(courses.filter((c) => roster(c).some((id) => studentIds.has(id))).map((c) => asId(c._id)));
+};
+
+/**
+ * Where the structure approval of each course stands, for the courses that ask
+ * for it: Map(courseId → { status, unlocked, unsent, ... }).
+ *
+ * `unlocked` is whether the course may go on (calendar, resources, enrollment…):
+ * once a structure has been approved. Adding a module later does not lock a
+ * running course again; only the addition waits. A course that was running
+ * before approvals were switched on (it has a calendar or students, and
+ * structure nobody ever sent) is not locked either.
+ *
+ * `courses` need approvalSettings and batchAndParticipants.
+ */
+const structureApprovals = async (courses) => {
+  const asking = courses.filter((c) => settingsAskFor(cleanApprovalSettings(c.approvalSettings), "structure"));
+  const result = new Map();
+  if (!asking.length) return result;
+  const ids = asking.map((c) => c._id);
+
+  const requests = await ApprovalRequest.find({ courseId: { $in: ids }, kind: "structure" }).sort({ createdAt: 1 }).lean();
+  const requestsOf = (id) => requests.filter((r) => String(r.courseId) === id);
+  const open = asking.filter((c) => !requestsOf(asId(c._id)).some((r) => r.overallStatus === "approved"));
+
+  // Structure from before approvals were switched on.
+  const known = new Set(requests.flatMap((r) => r.refIds));
+  const neverSent = new Map();
+  if (open.length) {
+    const lists = await Promise.all(NODE_MODELS.map(([, path]) =>
+      require(path).find({ courses: { $in: open.map((c) => c._id) } }).select("title courses index").sort({ index: 1 }).lean()));
+    lists.forEach((nodes, i) => nodes.forEach((n) => {
+      if (known.has(String(n._id))) return;
+      const course = asId(n.courses);
+      if (!neverSent.has(course)) neverSent.set(course, []);
+      neverSent.get(course).push({ refId: String(n._id), nodeType: NODE_MODELS[i][0], title: n.title || "" });
+    }));
+  }
+  const older = open.filter((c) => neverSent.has(asId(c._id)));
+  const [calendars, withStudents] = older.length
+    ? await Promise.all([
+      ProgramCalendar.find({ courseId: { $in: older.map((c) => c._id) } }).select("courseId").lean(),
+      coursesWithStudents(older),
+    ])
+    : [[], new Set()];
+  const running = new Set([...withStudents, ...calendars.map((c) => String(c.courseId))]);
+
+  for (const c of asking) {
+    const id = asId(c._id);
+    const mine = requestsOf(id);
+    const approved = mine.some((r) => r.overallStatus === "approved");
+    const rejected = mine.filter((r) => r.overallStatus === "rejected");
+    const waiting = mine.filter(isWaiting);
+    const isRunning = running.has(id);
+    // A running course's old structure is in use: it is never pulled back.
+    const old = isRunning ? [] : neverSent.get(id) || [];
+    const unsent = mine.filter(isDraft).reduce((n, r) => n + r.refIds.length, 0) + old.length;
+    const step = waiting[0]?.steps[waiting[0].currentStep - 1];
+    result.set(id, {
+      status: rejected.length ? "rejected" : unsent ? "not_sent" : waiting.length ? "waiting" : approved || isRunning ? "approved" : "empty",
+      unlocked: approved || isRunning,
+      unsent,
+      waitingFor: step ? step.userName || step.roleName : "",
+      comment: rejected.length ? rejected[rejected.length - 1].steps.find((s) => s.status === "rejected")?.comment || "" : "",
+      neverSent: old,
+    });
+  }
+  return result;
+};
+
+const refuse = (statusCode, message) => Object.assign(new Error(message), { statusCode });
+
+/**
+ * Finish: everything of the course's structure that was not sent, or was
+ * rejected, goes to the approver as one request.
+ */
+const finishStructure = async (course, user) => {
+  const courseId = asId(course._id);
+  const state = (await structureApprovals([course])).get(courseId);
+  if (!state) throw refuse(400, "This course's structure does not need approval");
+
+  const requests = await ApprovalRequest.find({ courseId, kind: "structure", overallStatus: { $ne: "approved" } })
+    .sort({ createdAt: 1 }).lean();
+  const rejected = requests.filter((r) => r.overallStatus === "rejected");
+  const drafts = requests.filter(isDraft);
+  if (!rejected.length && !drafts.length && !state.neverSent.length) {
+    throw refuse(400, state.status === "waiting" ? "The course structure is already waiting for approval" : "Add something to the course structure first");
+  }
+  const who = submitterOf(user);
+  const workflow = await buildInitialApprovalWorkflow(courseId, who);
+  if (!workflow) throw refuse(400, "This course needs approval, but no approver is set. Pick one in Course Setup › Approvals.");
+
+  const parts = [...rejected, ...requests.filter(isUntouched), ...drafts];
+  const nodes = [...new Map([...parts.flatMap((r) => r.nodes), ...state.neverSent].map((n) => [n.refId, n])).values()];
+  const fields = {
+    title: "Course structure", nodes, refIds: nodes.map((n) => n.refId), ready: true,
+    steps: workflow.steps, currentStep: 1, overallStatus: "in_progress", completedAt: null,
+    submittedBy: who.userId, submittedByName: who.name, submittedByEmail: who.email, submittedAt: new Date(),
+  };
+  const [target, ...merged] = parts;
+  // The revision guard: a node added, or a decision made, since it was read.
+  const request = target
+    ? await ApprovalRequest.findOneAndUpdate(
+      { _id: target._id, revision: target.revision },
+      { $set: fields, $inc: { revision: 1, resubmissionCount: rejected.length ? 1 : 0 } },
+      { new: true }
+    )
+    : await ApprovalRequest.create({ institution: course.institution, courseId, kind: "structure", ...fields });
+  if (!request) throw refuse(409, "The course structure changed just now. Click Finish again.");
+  // One that changed meanwhile stays, so nothing in it slips past approval.
+  for (const r of merged) await ApprovalRequest.deleteOne({ _id: r._id, revision: r.revision });
+
+  notifyCurrentStep(request).catch((e) => console.warn("approval notify failed:", e.message));
+  return request;
+};
+
+/** Structure approval was switched off: what was only collected is let go. */
+const releaseUnsentStructure = async (course) => {
+  if (settingsAskFor(cleanApprovalSettings(course.approvalSettings), "structure")) return;
+  await ApprovalRequest.deleteMany({ courseId: course._id, kind: "structure", overallStatus: "in_progress", ready: false });
 };
 
 /** Things that were deleted: no longer anybody's to approve. */
@@ -298,6 +446,9 @@ module.exports = {
   openApprovals,
   saveWithApproval,
   markReady,
+  structureApprovals,
+  finishStructure,
+  releaseUnsentStructure,
   forgetRefs,
   folderRefs,
   heldRefs,

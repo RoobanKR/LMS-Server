@@ -12,7 +12,7 @@ const SubModule1 = require("../../models/Courses/moduleStructure/subModuleModal"
 const Topic1 = require("../../models/Courses/moduleStructure/topicModal");
 const SubTopic1 = require("../../models/Courses/moduleStructure/subTopicModal");
 const { canUserActOnStep, notifySingleUser } = require("../../utils/approvalWorkflow");
-const { TABS, notifyCurrentStep, reviewUrl } = require("../../utils/courseApproval");
+const { TABS, notifyCurrentStep, reviewUrl, structureApprovals, finishStructure } = require("../../utils/courseApproval");
 const { mergeSectionAcrossBatches } = require("../../utils/pedagogyScope");
 const { isExerciseFullyConfigured } = require("../../utils/exerciseReadiness");
 
@@ -116,7 +116,12 @@ exports.listRequestHistory = async (req, res) => {
       institution: req.user.institution,
       ...(reviewed ? { "steps.decidedBy": me.id } : { submittedBy: me.id }),
     }).select("-approvedSnapshot").lean();
-    const rows = requests.map(requestRow);
+    // Reviewed: what the caller decided, beside where the item stands overall.
+    const myStep = (steps) => {
+      const step = reviewed && [...steps].reverse().find((s) => String(s.decidedBy || "") === me.id);
+      return step ? { myDecision: step.status, myDecidedAt: step.decidedAt } : {};
+    };
+    const rows = requests.map((r) => ({ ...requestRow(r), ...myStep(r.steps) }));
 
     const nodeLists = await Promise.all(Object.values(NODE_MODELS).map((Model) =>
       Model.find({ institution: req.user.institution })
@@ -150,17 +155,59 @@ exports.listRequestHistory = async (req, res) => {
               submittedBy: { userId: wf.initiatedByUserId || null, name: wf.initiatedByName || "", email: wf.initiatedByEmail || ex.createdBy || "" },
               submittedAt: wf.initiatedAt || ex.createdAt || null,
               resubmissionCount: wf.resubmissionCount || 0,
+              ...myStep(wf.steps),
               href: `${reviewed ? "/lms/pages/coursestructure/view-resources" : "/lms/pages/courses/uploadcourseresources"}?${query}`,
             });
           }
         }
       }
     }
-    rows.sort((a, b) => new Date(b.submittedAt || 0) - new Date(a.submittedAt || 0));
+    const when = (row) => new Date((reviewed ? row.myDecidedAt : row.submittedAt) || 0);
+    rows.sort((a, b) => when(b) - when(a));
     return res.json({ success: true, data: await withCourseInfo(rows) });
   } catch (err) {
     console.error("listRequestHistory:", err);
     return fail(res, 500, "Could not load your requests");
+  }
+};
+
+// ── Course structure ────────────────────────────────────────────────────────
+
+const courseForStructure = async (req, res) => {
+  const { courseId } = req.params;
+  const course = mongoose.Types.ObjectId.isValid(courseId)
+    ? await CourseStructure.findOne({ _id: courseId, institution: req.user.institution })
+      .select("institution approvalSettings batchAndParticipants.users.user").lean()
+    : null;
+  if (!course) fail(res, 404, "Course not found");
+  return course;
+};
+
+/** GET /courses/:courseId/structure-approval — null when it needs none. */
+exports.getStructureApproval = async (req, res) => {
+  try {
+    const course = await courseForStructure(req, res);
+    if (!course) return undefined;
+    const { neverSent, ...state } = (await structureApprovals([course])).get(String(course._id)) || {};
+    return res.json({ success: true, data: state.status ? state : null });
+  } catch (err) {
+    console.error("getStructureApproval:", err);
+    return fail(res, 500, "Could not load the approval status");
+  }
+};
+
+/** POST /courses/:courseId/structure-approval/finish */
+exports.finishCourseStructure = async (req, res) => {
+  try {
+    const course = await courseForStructure(req, res);
+    if (!course) return undefined;
+    const request = await finishStructure(course, req.user);
+    const step = request.steps[0];
+    return res.json({ success: true, message: `Sent to ${step.userName || step.roleName} for approval.` });
+  } catch (err) {
+    if (err.statusCode) return fail(res, err.statusCode, err.message);
+    console.error("finishCourseStructure:", err);
+    return fail(res, 500, "Could not send the course structure for approval");
   }
 };
 
