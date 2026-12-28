@@ -402,6 +402,7 @@ const fileMcqAnswerSchema = new mongoose.Schema({
   questionTitle:  { type: String, default: '' },
   topic:          { type: String, default: '' },
   selectedChoice: { type: String, default: '' },
+  given:          { type: mongoose.Schema.Types.Mixed }, // utils/mcqTypes.js givenOf
   correctChoice:  { type: String, default: '' },
   isCorrect:      { type: Boolean, default: false },
   fileName:       { type: String, default: '' },

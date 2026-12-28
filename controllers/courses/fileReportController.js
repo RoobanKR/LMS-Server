@@ -6,6 +6,7 @@ const { isStudentParticipant } = require("./moduleStructure/liveDashboard");
 const { isStaffUser } = require("../../utils/staffAccess");
 const { roleNamesOf, normalizeRoleName } = require("../../utils/pocScope");
 const { trialIdsOf } = require("../../utils/trialUsers");
+const { answerSide, readAnswer } = require("../../utils/mcqTypes");
 
 // The report inside a PPT / PDF / Word / video viewer: how the class did on the
 // MCQs and coding exercises of this one file.
@@ -101,7 +102,7 @@ const mcqsOf = (file) =>
       position: placeOfMcq(q),
       title: str(q.mcqQuestion?.questionTitle),
       topic: str(q.mcqQuestion?.topic),
-      options: (q.mcqQuestion?.options || []).map((o) => ({ text: optionText(o), correct: !!o?.isCorrect, ...(o?.imageUrl ? { image: o.imageUrl } : {}) })),
+      ...answerSide(q.mcqQuestion, (q.mcqQuestion?.options || []).map((o) => ({ text: optionText(o), correct: !!o?.isCorrect, ...(o?.imageUrl ? { image: o.imageUrl } : {}) }))),
     }));
 
 const textOf = (v) => {
@@ -125,10 +126,8 @@ const codingOf = (exercises) =>
         exerciseId: str(e._id),
       })));
 
-/** A student's records on the file → their latest answer per question.
- *  An answer is kept as the option's text. While that option is still on the
- *  question, the question as it is now says whether it is right, so an answer
- *  key put right after the class counts. */
+/** A student's records on the file → their latest answer per question, marked with
+ *  the question as it is now (utils/mcqTypes.js). `pick`: its option, -1 = none. */
 function latestAnswers(records, questions) {
   const byId = new Map(questions.map((q) => [q.id, q]));
   const latest = new Map();
@@ -141,15 +140,14 @@ function latestAnswers(records, questions) {
     latest.set(id, known && known.at > at ? { ...known, tries } : { at, r, tries });
   }
   return [...latest].map(([questionId, { at, r, tries }]) => {
-    const { options } = byId.get(questionId);
-    const said = str(r.selectedChoice).trim();
-    const same = options.map((o, i) => (o.text.trim() === said ? i : -1)).filter((i) => i >= 0);
-    const pick = same.find((i) => options[i].correct === !!r.isCorrect) ?? same[0] ?? -1;
+    const { picks, rows, correct } = readAnswer(byId.get(questionId), r);
     return {
       questionId,
-      pick,
+      pick: picks?.[0] ?? -1,
+      picks,
+      rows,
       text: str(r.selectedChoice),
-      correct: pick >= 0 ? options[pick].correct : !!r.isCorrect,
+      correct,
       tries,
       at: at ? new Date(at).toISOString() : null,
     };

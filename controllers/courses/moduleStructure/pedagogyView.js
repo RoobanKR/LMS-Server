@@ -8,6 +8,7 @@ const CourseStructure = mongoose.model('Course-Structure');
 const LevelView = require('../../../models/Courses/moduleStructure/levelModel');
 const User = require("../../../models/UserModel");
 const { tellAnswered, tellMcqsChanged } = require("../../../utils/fileAnswers");
+const mcqTypes = require("../../../utils/mcqTypes");
 const { isStaffUser } = require("../../../utils/staffAccess");
 const Role = require('../../../models/RoleModel');
 // Blank input/expectedOutput on hidden test cases before a student read
@@ -6520,54 +6521,32 @@ exports.addMCQQuestionToFile = inTurn(async (req, res) => {
         });
       }
 
-      if (!questionData.mcqQuestionOptions || !Array.isArray(questionData.mcqQuestionOptions) || questionData.mcqQuestionOptions.length < 2) {
+      // Its options, pairs, number…: what its type needs
+      const { error, ...answerFields } = mcqTypes.answerFields(mcqTypes.typeOf(questionData), questionData);
+      if (error) {
         return res.status(400).json({
           success: false,
-          message: [{ key: "error", value: `Question ${i + 1}: At least 2 options are required` }]
+          message: [{ key: "error", value: `Question ${i + 1}: ${error}` }]
         });
       }
 
-      if (!questionData.mcqQuestionCorrectAnswers || !Array.isArray(questionData.mcqQuestionCorrectAnswers) || questionData.mcqQuestionCorrectAnswers.length === 0) {
-        return res.status(400).json({
-          success: false,
-          message: [{ key: "error", value: `Question ${i + 1}: At least one correct answer is required` }]
-        });
+      // An option's picture sent as a file
+      for (const [optIndex, option] of answerFields.options.entries()) {
+        const imageFile = req.files?.[`question_${i}_option_${optIndex}_image`];
+        if (!imageFile) continue;
+        try {
+          option.imageUrl = await uploadImageToSupabase(
+            imageFile,
+            `mcq/files/${fileId}/question_${Date.now()}_option_${optIndex}`
+          );
+        } catch (uploadError) {
+          console.error(`Error uploading image for option ${optIndex}:`, uploadError);
+          return res.status(500).json({
+            success: false,
+            message: [{ key: "error", value: `Failed to upload image for option ${optIndex + 1}` }]
+          });
+        }
       }
-
-      // Process options and upload images
-      const formattedOptions = await Promise.all(
-        questionData.mcqQuestionOptions.map(async (opt, optIndex) => {
-          let imageUrl = opt.imageUrl || null;
-
-          // Check if there's an image file uploaded for this option
-          const imageField = `question_${i}_option_${optIndex}_image`;
-          const imageFile = req.files?.[imageField];
-
-          if (imageFile) {
-            try {
-              const uploadedImageUrl = await uploadImageToSupabase(
-                imageFile,
-                `mcq/files/${fileId}/question_${Date.now()}_option_${optIndex}`
-              );
-              imageUrl = uploadedImageUrl;
-            } catch (uploadError) {
-              console.error(`Error uploading image for option ${optIndex}:`, uploadError);
-              return res.status(500).json({
-                success: false,
-                message: [{ key: "error", value: `Failed to upload image for option ${optIndex + 1}` }]
-              });
-            }
-          }
-
-          return {
-            text: opt.text || '',
-            isCorrect: opt.isCorrect || questionData.mcqQuestionCorrectAnswers.includes(opt.text) || false,
-            imageUrl: imageUrl,
-            imageAlignment: opt.imageAlignment || 'left',
-            imageSizePercent: opt.imageSizePercent || 100
-          };
-        })
-      );
 
       // Process question image if any: its address (the form has uploaded it) or the file itself
       let questionImageUrl = questionData.questionImageUrl || null;
@@ -6602,9 +6581,7 @@ exports.addMCQQuestionToFile = inTurn(async (req, res) => {
           questionTitle: questionData.mcqQuestionTitle,
           topic: topicText(questionData.mcqQuestionTopic) || undefined,
           explanation: questionData.mcqQuestionDescription || '',
-          options: formattedOptions,
-          correctAnswers: questionData.mcqQuestionCorrectAnswers,
-          mcqQuestionType: questionData.mcqQuestionType,
+          ...answerFields,
           mcqQuestionOptionsPerRow: questionData.mcqQuestionOptionsPerRow || 2,
           mcqQuestionRequired: questionData.mcqQuestionRequired !== undefined ? questionData.mcqQuestionRequired : true
         },
@@ -6849,13 +6826,11 @@ exports.updateFileMCQQuestion = inTurn(async (req, res) => {
     }
 
     const existing = file.mcqQuestions[qIdx];
-    const updatedOptions = (questionData.mcqQuestionOptions || []).map(opt => ({
-      text: opt.text || '',
-      isCorrect: opt.isCorrect || false,
-      imageUrl: opt.imageUrl || null,
-      imageAlignment: opt.imageAlignment || 'left',
-      imageSizePercent: opt.imageSizePercent || 100,
-    }));
+    // A page opened before MCQs had types sends none: its form makes options to choose from
+    const before = mcqTypes.typeOf(existing.mcqQuestion);
+    const asChoice = ['multiple_select', 'dropdown'].includes(before) ? before : 'multiple_choice';
+    const { error, ...answerFields } = mcqTypes.answerFields(questionData.mcqQuestionType ? mcqTypes.typeOf(questionData) : asChoice, questionData);
+    if (error) return res.status(400).json({ success: false, message: [{ key: 'error', value: error }] });
 
     file.mcqQuestions[qIdx] = {
       ...existing.toObject ? existing.toObject() : existing,
@@ -6863,14 +6838,12 @@ exports.updateFileMCQQuestion = inTurn(async (req, res) => {
         ...((existing.mcqQuestion && existing.mcqQuestion.toObject) ? existing.mcqQuestion.toObject() : existing.mcqQuestion || {}),
         questionTitle: questionData.mcqQuestionTitle || existing.mcqQuestion.questionTitle,
         topic: topicText(questionData.mcqQuestionTopic) || existing.mcqQuestion.topic,
-        explanation: questionData.mcqQuestionDescription || existing.mcqQuestion.explanation || '',
+        explanation: typeof questionData.mcqQuestionDescription === 'string' ? questionData.mcqQuestionDescription : existing.mcqQuestion.explanation || '',
         // Empty = the picture was taken away; not sent = as it was
         ...(typeof questionData.questionImageUrl === 'string'
           ? { questionImage: questionData.questionImageUrl ? { imageUrl: questionData.questionImageUrl, alignment: 'center', sizePercent: 60 } : undefined }
           : {}),
-        options: updatedOptions,
-        correctAnswers: questionData.mcqQuestionCorrectAnswers || existing.mcqQuestion.correctAnswers,
-        mcqQuestionType: questionData.mcqQuestionType || existing.mcqQuestion.mcqQuestionType,
+        ...answerFields,
         mcqQuestionOptionsPerRow: questionData.mcqQuestionOptionsPerRow || existing.mcqQuestion.mcqQuestionOptionsPerRow || 2,
         mcqQuestionRequired: questionData.mcqQuestionRequired !== undefined ? questionData.mcqQuestionRequired : existing.mcqQuestion.mcqQuestionRequired,
       },
@@ -6991,7 +6964,8 @@ const upsertStudentFileProgress = async (req, res) => {
           questionId:     a.questionId ? new mongoose.Types.ObjectId(a.questionId) : undefined,
           questionTitle:  a.questionTitle || '',
           topic:          topicText(a.topic),
-          selectedChoice: a.selectedChoice || '',
+          selectedChoice: String(a.selectedChoice || '').slice(0, 10000),
+          ...(Array.isArray(a.given) && { given: mcqTypes.givenOf(a.given) }),
           correctChoice:  a.correctChoice || '',
           isCorrect:      !!a.isCorrect,
           fileName:       fileName || '',
@@ -7430,7 +7404,7 @@ exports.getStudentFileProgress = async (req, res) => {
     const { answersOf, mcqsOf } = require('../fileReportController').helpers;
     const mcqs = mcqsOf(file);
     const mine = await answersOf([new mongoose.Types.ObjectId(studentId)], String(entity.courses), tabType, fileId, mcqs)
-      .then(list => list.map(({ questionId, pick, correct }) => ({ questionId, pick, correct })))
+      .then(list => list.map(({ questionId, pick, picks, rows, text, correct }) => ({ questionId, pick, picks, rows, text, correct })))
       .catch(err => { console.warn('[FileMCQ] own answers not read (non-fatal):', err.message); });
     // The PDF / Word viewer goes by the finished pages. One without a single answer
     // was finished before answers were kept for this student (inCourseRecord), or its
