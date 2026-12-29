@@ -2,7 +2,7 @@ const mongoose = require("mongoose");
 
 /**
  * Session hours of a course's structure (Course Structure › Allocate session
- * hours): for each topic row, how long one session is.
+ * hours): for each topic row, the session hours in one day.
  *
  * ONLY that choice is stored. Course hours stay in the pedagogy view and the
  * teaching days are worked out from both on the page, so a change to the hours

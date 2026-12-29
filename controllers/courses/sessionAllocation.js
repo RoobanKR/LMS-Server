@@ -14,7 +14,7 @@ const phaseOf = (value) => (typeof value === "string" ? value.trim() : "");
  * "saved" for a setting that is not there on the next load.
  */
 const readItems = (items) => {
-  if (!Array.isArray(items) || items.length === 0) throw new Error("Set the session hours of at least one topic");
+  if (!Array.isArray(items) || items.length === 0) throw new Error("Set the hours per day of at least one topic");
   if (items.length > MAX_ITEMS) throw new Error("Too many topics in one save");
   const byRow = new Map();
   for (const item of items) {
@@ -22,7 +22,7 @@ const readItems = (items) => {
     if (!mongoose.Types.ObjectId.isValid(rowKey)) throw new Error("A topic in the list is not valid. Reload the page and try again");
     const hoursPerSession = Math.round(Number(item?.hoursPerSession) * 100) / 100;
     if (!(hoursPerSession > 0) || hoursPerSession > MAX_HOURS) {
-      throw new Error(`Hours per session must be more than 0 and at most ${MAX_HOURS}`);
+      throw new Error(`Hours per day must be more than 0 and at most ${MAX_HOURS}`);
     }
     byRow.set(rowKey, { rowKey, hoursPerSession });
   }
