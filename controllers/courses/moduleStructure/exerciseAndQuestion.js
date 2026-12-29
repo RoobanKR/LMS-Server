@@ -17,6 +17,7 @@ const QuestionBank = require("../../../models/Courses/QuestionbankModal");
 const {
   resolveCourseId,
   buildInitialApprovalWorkflow,
+  withCurrentRound,
   canUserActOnStep,
   isStudentRequester,
   isExerciseStudentVisible,
@@ -11385,6 +11386,9 @@ exports.approveExerciseStep = async (req, res) => {
       }
     }
 
+    // Their own rejection stays on record next to this approval.
+    if (isOverridingReject) wf.pastRounds = withCurrentRound(wf);
+
     currentStep.status = 'approved';
     currentStep.decidedBy = req.user._id || req.user.id;
     currentStep.decidedAt = new Date();
@@ -11550,6 +11554,8 @@ exports.rejectExerciseStep = async (req, res) => {
       return res.status(403).json({ message: [{ key: 'error', value: gate.reason }] });
     }
 
+    if (rejectedAndEdited) wf.pastRounds = withCurrentRound(wf);
+
     currentStep.status = 'rejected';
     currentStep.decidedBy = req.user._id || req.user.id;
     currentStep.decidedAt = new Date();
@@ -11684,6 +11690,20 @@ exports.resubmitExerciseForApproval = async (req, res) => {
     if (!callerEmail || callerEmail !== exercise.createdBy) {
       return res.status(403).json({ message: [{ key: 'error', value: 'Only the exercise creator can resubmit for approval.' }] });
     }
+
+    // Only questions were rejected, not the step: on record it is the step's
+    // approver who sent it back.
+    const openStep = wf.steps?.[(wf.currentStep || 1) - 1];
+    if (wf.overallStatus !== 'rejected' && openStep) {
+      const rejectedQuestions = exercise.questions.filter((q) => q?.approval?.status === 'rejected');
+      const { decidedBy, decidedAt } = rejectedQuestions[rejectedQuestions.length - 1].approval;
+      Object.assign(openStep, {
+        status: 'rejected', decidedBy, decidedAt: decidedAt || new Date(),
+        comment: rejectedQuestions.map((q) => q.approval.rejectionMessage).filter(Boolean).join('; '),
+      });
+      wf.overallStatus = 'rejected';
+    }
+    wf.pastRounds = withCurrentRound(wf);
 
     // Reset every step so the chain runs fresh; step 1 = pending, rest = waiting.
     (wf.steps || []).forEach((s, i) => {

@@ -11,7 +11,7 @@ const Module1 = require("../../models/Courses/moduleStructure/moduleModal");
 const SubModule1 = require("../../models/Courses/moduleStructure/subModuleModal");
 const Topic1 = require("../../models/Courses/moduleStructure/topicModal");
 const SubTopic1 = require("../../models/Courses/moduleStructure/subTopicModal");
-const { canUserActOnStep, notifySingleUser } = require("../../utils/approvalWorkflow");
+const { canUserActOnStep, notifySingleUser, withCurrentRound } = require("../../utils/approvalWorkflow");
 const { TABS, notifyCurrentStep, reviewUrl, structureApprovals, finishStructure } = require("../../utils/courseApproval");
 const { mergeSectionAcrossBatches } = require("../../utils/pedagogyScope");
 const { isExerciseFullyConfigured } = require("../../utils/exerciseReadiness");
@@ -84,6 +84,37 @@ const requestRow = (r) => ({
   href: reviewUrl(r),
 });
 
+/**
+ * One row per time the item was sent, newest first: sending again after a
+ * rejection must not hide that it was rejected. `row` is the item as it stands
+ * now. `reviewed` keeps the rounds the caller decided on, otherwise the ones
+ * the caller sent.
+ */
+const roundRows = (row, pastRounds, { reviewed, me }) => {
+  const past = (pastRounds || []).map((p) => ({
+    ...row, past: true,
+    status: p.overallStatus, currentStep: p.currentStep, totalSteps: p.steps.length, steps: p.steps.map(stepView),
+    submittedBy: { userId: p.submittedBy, name: p.submittedByName, email: p.submittedByEmail },
+    submittedAt: p.submittedAt, decisions: p.steps,
+  }));
+  const seen = new Set();
+  return [...past, row].reverse().flatMap(({ decisions, ...r }, i, all) => {
+    const round = all.length - i;
+    if (!reviewed) {
+      // Changed before everyone had decided: it has no outcome of its own.
+      const show = r.past ? r.status !== "in_progress" && String(r.submittedBy.userId || "") === me.id : true;
+      return show ? [{ ...r, round }] : [];
+    }
+    const mine = [...decisions].reverse().find((s) => String(s.decidedBy || "") === me.id);
+    // An approver who takes back a rejection leaves the levels before it as
+    // they were, so those decisions are in both rounds.
+    const at = mine && new Date(mine.decidedAt).getTime();
+    if (!mine || seen.has(at)) return [];
+    seen.add(at);
+    return [{ ...r, round, myDecision: mine.status, myDecidedAt: mine.decidedAt }];
+  });
+};
+
 /** GET /approval-requests/pending — waiting for the caller's decision now. */
 exports.listPendingRequests = async (req, res) => {
   try {
@@ -107,6 +138,7 @@ exports.listPendingRequests = async (req, res) => {
  * GET /approval-requests/history?view=sent|reviewed
  * sent     — what the caller sent for approval, with where each one stands.
  * reviewed — what the caller approved or rejected.
+ * Something sent more than once has a row for each time.
  */
 exports.listRequestHistory = async (req, res) => {
   try {
@@ -114,14 +146,9 @@ exports.listRequestHistory = async (req, res) => {
     const reviewed = req.query.view === "reviewed";
     const requests = await ApprovalRequest.find({
       institution: req.user.institution,
-      ...(reviewed ? { "steps.decidedBy": me.id } : { submittedBy: me.id }),
+      ...(reviewed ? { $or: [{ "steps.decidedBy": me.id }, { "pastRounds.steps.decidedBy": me.id }] } : { submittedBy: me.id }),
     }).select("-approvedSnapshot").lean();
-    // Reviewed: what the caller decided, beside where the item stands overall.
-    const myStep = (steps) => {
-      const step = reviewed && [...steps].reverse().find((s) => String(s.decidedBy || "") === me.id);
-      return step ? { myDecision: step.status, myDecidedAt: step.decidedAt } : {};
-    };
-    const rows = requests.map((r) => ({ ...requestRow(r), ...myStep(r.steps) }));
+    const rows = requests.flatMap((r) => roundRows({ ...requestRow(r), decisions: r.steps }, r.pastRounds, { reviewed, me }));
 
     const nodeLists = await Promise.all(Object.values(NODE_MODELS).map((Model) =>
       Model.find({ institution: req.user.institution })
@@ -134,7 +161,7 @@ exports.listRequestHistory = async (req, res) => {
             const wf = ex?.approvalWorkflow;
             if (!wf?.steps?.length) continue;
             const isMine = reviewed
-              ? wf.steps.some((s) => String(s.decidedBy || "") === me.id)
+              ? [wf, ...(wf.pastRounds || [])].some((round) => round.steps.some((s) => String(s.decidedBy || "") === me.id))
               : String(wf.initiatedByUserId || "") === me.id || (!wf.initiatedByUserId && ex.createdBy === me.email);
             if (!isMine) continue;
             const unfinished = wf.overallStatus === "in_progress"
@@ -142,7 +169,7 @@ exports.listRequestHistory = async (req, res) => {
             const query = new URLSearchParams(reviewed
               ? { courseId: String(courseId), tabType, from: "/lms/pages/approvals" }
               : { courseId: String(courseId), nodeId: String(node._id), activeTab: tabType, activeSubcategory: subcategory, highlightExerciseId: String(ex._id) });
-            rows.push({
+            rows.push(...roundRows({
               id: String(ex._id),
               source: "exercise",
               kind: "exercise",
@@ -155,9 +182,9 @@ exports.listRequestHistory = async (req, res) => {
               submittedBy: { userId: wf.initiatedByUserId || null, name: wf.initiatedByName || "", email: wf.initiatedByEmail || ex.createdBy || "" },
               submittedAt: wf.initiatedAt || ex.createdAt || null,
               resubmissionCount: wf.resubmissionCount || 0,
-              ...myStep(wf.steps),
+              decisions: wf.steps,
               href: `${reviewed ? "/lms/pages/coursestructure/view-resources" : "/lms/pages/courses/uploadcourseresources"}?${query}`,
-            });
+            }, wf.pastRounds, { reviewed, me }));
           }
         }
       }
@@ -290,7 +317,7 @@ const loadForCaller = async (req, res) => {
   const request = mongoose.Types.ObjectId.isValid(id)
     ? await ApprovalRequest.findOne({ _id: id, institution: req.user.institution }) : null;
   const me = callerOf(req);
-  const allowed = request && (String(request.submittedBy || "") === me.id || request.steps.some((s) =>
+  const allowed = request && (String(request.submittedBy || "") === me.id || [request, ...request.pastRounds].flatMap((round) => [...round.steps]).some((s) =>
     String(s.userId || "") === me.id || String(s.decidedBy || "") === me.id || (me.roleId && String(s.roleId) === me.roleId)));
   if (!allowed) {
     fail(res, 404, "This approval request was not found");
@@ -311,6 +338,8 @@ exports.getRequest = async (req, res) => {
       success: true,
       data: {
         ...row,
+        // What was decided the earlier times it was sent, oldest first.
+        earlier: request.pastRounds.flatMap((p) => p.steps.filter((s) => s.decidedAt).map(stepView)),
         nodeTitle: request.location?.nodeTitle || "",
         revision: request.revision,
         content: await contentOf(request),
@@ -423,6 +452,7 @@ exports.resubmitRequest = async (req, res) => {
     const { request, me } = loaded;
     if (String(request.submittedBy || "") !== me.id) return fail(res, 403, "Only the person who sent it can send it again");
     if (request.overallStatus !== "rejected") return fail(res, 409, "Only a rejected request can be sent again");
+    request.pastRounds = withCurrentRound(request);
     request.steps.forEach((s, i) => Object.assign(s, {
       status: i === 0 ? "pending" : "waiting", decidedBy: null, decidedByName: "", decidedAt: null, comment: "",
     }));

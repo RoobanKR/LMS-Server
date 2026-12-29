@@ -439,11 +439,35 @@ const notifySingleUser = async ({ userId, email, title, message, type = "info", 
   }
 };
 
+/**
+ * The past rounds of an approval with the current one added — to be stored
+ * just before its steps are started over, so the decisions made stay on
+ * record. A round nobody decided on is not worth keeping.
+ *
+ * Takes an Approval-Request or an exercise's approvalWorkflow; both are stored
+ * in the Approval-Request's field names.
+ */
+const withCurrentRound = (approval) => {
+  const past = Array.from(approval.pastRounds || []);
+  const steps = Array.from(approval.steps || [], (s) => (typeof s.toObject === "function" ? s.toObject() : { ...s }));
+  if (!steps.some((s) => s.decidedAt)) return past;
+  return [...past, {
+    steps,
+    currentStep: approval.currentStep,
+    overallStatus: approval.overallStatus,
+    submittedBy: approval.submittedBy || approval.initiatedByUserId || null,
+    submittedByName: approval.submittedByName || approval.initiatedByName || "",
+    submittedByEmail: approval.submittedByEmail || approval.initiatedByEmail || "",
+    submittedAt: approval.submittedAt || approval.initiatedAt || null,
+  }];
+};
+
 module.exports = {
   resolveCourseId,
   findDefaultApproverRole,
   getEffectiveHierarchySteps,
   buildInitialApprovalWorkflow,
+  withCurrentRound,
   findApproversForStep,
   canUserActOnStep,
   isStudentRequester,
