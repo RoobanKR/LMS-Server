@@ -81,6 +81,7 @@ const cleanItem = (raw) => {
   if (raw.t === "text") {
     if (typeof raw.s !== "string" || !raw.s.trim()) return null;
     item.s = raw.s.slice(0, MAX_TEXT);
+    if (typeof raw.f === "string" && raw.f && /^b?i?u?$/.test(raw.f)) item.f = raw.f; // bold, italic, underlined
   } else if (FILES.includes(raw.t)) {
     if (p.length !== 4 || typeof raw.u !== "string" || !FILE_PATH.test(raw.u)) return null;
     item.u = raw.u;
