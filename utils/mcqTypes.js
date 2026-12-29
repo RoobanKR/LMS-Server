@@ -1,7 +1,7 @@
 // The question types of a file's MCQs (Create MCQ in the PPT, PDF, Word and video
-// viewers): the nine of an MCQ exercise. What each is stored with, and when an
-// answer to it is right. A student's browser marks by the same rules as they
-// answer (client quiz/mcqTypes.ts): what changes here changes there.
+// viewers) and of its polls (Create Poll): the nine of an MCQ exercise. What each is
+// stored with, and when an answer to it is right. A student's browser marks by the
+// same rules as they answer (client quiz/mcqTypes.ts): what changes here changes there.
 
 const TYPES = ["multiple_choice", "multiple_select", "true_false", "dropdown", "short_answer", "essay", "matching", "ordering", "numeric"];
 const CHOICE = new Set(["multiple_choice", "multiple_select", "true_false", "dropdown"]);
@@ -18,8 +18,9 @@ const typeOf = (mcq) => {
 };
 
 /** The answer side of a question, as its type stores it, out of what the trainer's
- *  form sent. What another type had stored goes. → { error } when something is missing. */
-function answerFields(type, d) {
+ *  form sent. What another type had stored goes. → { error } when something is missing.
+ *  `poll`: it may ask for an opinion, so it needs no right answer. */
+function answerFields(type, d, poll = false) {
   const fields = {
     mcqQuestionType: type, options: [], correctAnswers: [], trueFalseAnswer: null, shortAnswer: "", essayAnswer: "",
     numericAnswer: null, numericTolerance: null, matchingPairs: [], orderingItems: [],
@@ -27,9 +28,9 @@ function answerFields(type, d) {
   if (type === "true_false") {
     // Kept as two options too, so they count and show like those of any other question
     const right = { true: true, false: false }[str(d.trueFalseAnswer)];
-    if (right === undefined) return { error: "Select True or False" };
+    if (right === undefined && !poll) return { error: "Select True or False" };
     const options = [true, false].map((v) => ({ text: v ? "True" : "False", isCorrect: v === right }));
-    return { ...fields, trueFalseAnswer: right, options, correctAnswers: [right ? "True" : "False"] };
+    return { ...fields, trueFalseAnswer: right ?? null, options, correctAnswers: options.filter((o) => o.isCorrect).map((o) => o.text) };
   }
   if (CHOICE.has(type)) {
     const right = list(d.mcqQuestionCorrectAnswers);
@@ -41,7 +42,7 @@ function answerFields(type, d) {
       imageSizePercent: o?.imageSizePercent || 100,
     }));
     if (options.length < 2) return { error: "At least 2 options are required" };
-    if (!options.some((o) => o.isCorrect)) return { error: "At least one correct answer is required" };
+    if (!poll && !options.some((o) => o.isCorrect)) return { error: "At least one correct answer is required" };
     return { ...fields, options, correctAnswers: options.filter((o) => o.isCorrect).map((o) => o.text) };
   }
   if (type === "matching") {
@@ -56,8 +57,8 @@ function answerFields(type, d) {
   }
   if (type === "numeric") {
     const answer = number(d.numericAnswer);
-    if (answer === null) return { error: "Enter a numeric answer" };
-    return { ...fields, numericAnswer: answer, numericTolerance: Math.abs(number(d.numericTolerance) || 0) || null, correctAnswers: [String(answer)] };
+    if (answer === null && !poll) return { error: "Enter a numeric answer" };
+    return { ...fields, numericAnswer: answer, numericTolerance: Math.abs(number(d.numericTolerance) || 0) || null, correctAnswers: answer === null ? [] : [String(answer)] };
   }
   // Short answer, essay. Without an expected answer nobody marks it: the trainer reads what was written
   const expected = str(d.shortAnswer || d.essayAnswer).trim();
@@ -141,4 +142,4 @@ function readAnswer(q, r) {
   return { correct: q.expected ? textRight(r.selectedChoice, q.expected) : null };
 }
 
-module.exports = { typeOf, answerFields, answerSide, givenOf, readAnswer, textRight };
+module.exports = { typeOf, answerFields, answerSide, givenOf, readAnswer, textRight, near };

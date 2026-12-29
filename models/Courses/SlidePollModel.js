@@ -2,8 +2,11 @@ const mongoose = require("mongoose");
 
 // The live poll questions a trainer keeps on one slide of a PPT, one page of a
 // PDF / Word document or one moment of a video ("Create Poll"). They are shown
-// in class with a QR code (utils/livePoll.js) and voted on from phones. Those with
-// kind "cloud" ("Create Word Cloud") are answered with words (utils/wordCloud.js).
+// in class with a QR code (utils/livePoll.js) and answered from phones.
+//
+// A question is of one of the types of the file MCQs (mcqQuestion.mcqQuestionType;
+// none: multiple choice), its right answer optional, or of a kind that only polls
+// have: "cloud" (word cloud), "ideas" or "qna" (students' questions).
 //
 // They are kept here and not beside the file's MCQs, because those go to the
 // students with the file and pop up as a quiz. A poll never reaches a
