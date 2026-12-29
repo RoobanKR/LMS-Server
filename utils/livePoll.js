@@ -155,7 +155,7 @@ function join(code, device, now = Date.now()) {
 }
 
 // A phone answers the question on show with `give`, when it is answered that way
-// (`engine`) and still open. → { error: why not, s }
+// (`engine`) and still open; each phone once. → { error: why not, s }
 function answer(code, device, key, engine, give, now) {
   const s = get(code);
   if (!s) return { error: "gone" };
@@ -170,7 +170,7 @@ function answer(code, device, key, engine, give, now) {
   return { s };
 }
 
-// Its vote (an option, or a list of them: pollVotes.js); a new one replaces the earlier.
+// Its vote (an option, or a list of them: pollVotes.js).
 const vote = (code, device, key, picks, now = Date.now()) => answer(code, device, key, picked, (e, d) => picked.add(e, d, picks), now);
 
 // What it typed: { text, name }.

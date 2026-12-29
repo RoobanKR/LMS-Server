@@ -134,7 +134,7 @@ const fromPhone = (take, whyNot) => (req, res) => {
   if (r.error === "gone") return res.status(404).json(msg("No live poll has this code"));
   const data = poll.stateOf(r.s, String(b.device || ""));
   if (r.error) {
-    const why = { device: "Open the poll page again", moved: "That question is over. Here is the one on screen now", ...whyNot(poll.kindOn(r.s)) };
+    const why = { device: "Open the poll page again", moved: "That question is over. Here is the one on screen now", answered: "You have answered", ...whyNot(poll.kindOn(r.s)) };
     return res.status(409).json({ ...msg(why[r.error]), data });
   }
   broadcast(code);
@@ -158,13 +158,11 @@ exports.word = fromPhone((code, b) => poll.say(code, b.device, b.key, { text: b.
     ? {
         empty: "Type a word first",
         removed: "Your trainer took this word off the screen. Try another one",
-        enough: "This phone has sent all the words it can",
         full: "This word cloud has no room for more words",
       }
     : {
         empty: "Type your answer first",
         removed: "Your trainer took this one off the screen. Try another one",
-        enough: `This phone has sent all the ${kind === "qna" ? "questions" : "ideas"} it can`,
         full: "This poll has no room for more answers",
       }),
 }));

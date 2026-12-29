@@ -5,8 +5,7 @@
 //   ordering                                all the items, put in an order
 //   matching                                for each left item one of the right ones
 // An answer is a list of option numbers: the ones picked; for ordering the item at
-// each place; for matching the one put at each left item. A phone may change its
-// answer while voting is open.
+// each place; for matching the one put at each left item. A phone answers once.
 
 const KINDS = new Set(["multiple_choice", "true_false", "dropdown", "multiple_select", "ordering", "matching"]);
 const MAX_OPTIONS = 26; // A to Z, as many as the form has
@@ -54,15 +53,16 @@ function offer(kind, q, key) {
 
 const create = (kind) => ({ kind, open: true, revealed: false, given: new Map(), sum: null });
 
-// One phone's answer, instead of its earlier one. Answers with why not, or null.
+// One phone's answer, its only one. Answers with why not, or null.
 function add(e, device, answer) {
+  if (e.given.has(device)) return "answered";
   const picks = (Array.isArray(answer) ? answer : [answer]).map((v) => (typeof v === "number" || (typeof v === "string" && v.trim()) ? Number(v) : NaN));
   const all = e.kind === "ordering" || e.kind === "matching";
   const ok = picks.every((i) => Number.isInteger(i) && i >= 0 && i < e.options.length)
     && new Set(picks).size === picks.length
     && (all ? picks.length === e.options.length : e.kind === "multiple_select" ? picks.length > 0 : picks.length === 1);
   if (!ok) return "option";
-  if (!e.given.has(device) && e.given.size >= MAX_PHONES) return "full";
+  if (e.given.size >= MAX_PHONES) return "full";
   e.given.set(device, picks);
   e.sum = null;
   return null;

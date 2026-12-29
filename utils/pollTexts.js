@@ -1,15 +1,14 @@
 // ─── Typed answers to a live poll question ──────────────────────────────────
 // The kinds of poll question a phone types an answer to (livePoll.js):
-//   cloud                          a word, as many as one likes: the trainer's window
-//                                  shows them as a cloud
-//   short_answer, essay, numeric   one answer, which the phone may change
-//   ideas, qna                     several ideas or questions; the phones see each
-//                                  other's and like them
+//   cloud                          a word: the trainer's window shows them as a cloud
+//   short_answer, essay, numeric   an answer
+//   ideas, qna                     an idea or a question; the phones see each other's
+//                                  and like them
 //
+//   • A phone answers once, also when the trainer takes its answer off the screen.
 //   • "Agree", "AGREE" and "agree." are one answer. It is written the way most sent
 //     it; of equals, the way it was sent last.
-//   • What counts is how many phones sent it (or like it), so nobody can blow an
-//     answer up by sending it again and again.
+//   • What counts is how many phones sent it (or like it).
 //   • The trainer can take an answer off the screen (and put it back).
 //   • A phone may give a name ("Answering as"). Only the trainer's list has it, and
 //     like the answers it is gone with the poll: nothing is stored.
@@ -17,15 +16,15 @@
 const { createHash } = require("crypto");
 const { near, textRight } = require("./mcqTypes");
 
-// letters of one answer; answers from each phone; different ones at most
+// letters of one answer; different ones at most
 const KINDS = {
   __proto__: null,
-  cloud: { letters: 30, each: 40, most: 600 },
-  short_answer: { letters: 200, each: 1 },
-  essay: { letters: 1500, each: 1, lines: true },
-  numeric: { letters: 30, each: 1 },
-  ideas: { letters: 200, each: 10, most: 300, likes: true },
-  qna: { letters: 300, each: 10, most: 300, likes: true },
+  cloud: { letters: 30, most: 600 },
+  short_answer: { letters: 200 },
+  essay: { letters: 1500, lines: true },
+  numeric: { letters: 30 },
+  ideas: { letters: 200, most: 300, likes: true },
+  qna: { letters: 300, most: 300, likes: true },
 };
 const MAX_NAME = 40;
 const MAX_PHONES = 3000;
@@ -68,23 +67,9 @@ const changed = (e) => {
   e.rev += 1; // the trainer's window loads its list again
 };
 
-// A phone that may give one answer gives another: the earlier one goes.
-function takeBack(e, device, phone) {
-  for (const [key, said] of phone.words) {
-    const w = e.words.get(key);
-    const form = w.forms.get(said);
-    if (form.n > 1) form.n -= 1;
-    else w.forms.delete(said);
-    w.by.delete(device);
-    w.sent -= 1;
-    if (!w.by.size) e.words.delete(key);
-  }
-  phone.words.clear();
-  phone.sent = 0;
-}
-
-// One phone's answer. Answers with why not, or null.
+// One phone's answer, its only one. Answers with why not, or null.
 function add(e, device, { text, name } = {}, now = Date.now()) {
+  if (e.phones.has(device)) return "answered";
   const rule = KINDS[e.kind];
   let said = clean(text, rule.letters, rule.lines);
   if (!said) return "empty";
@@ -93,26 +78,16 @@ function add(e, device, { text, name } = {}, now = Date.now()) {
     if (n === null) return "number";
     said = String(n);
   }
+  if (e.phones.size >= MAX_PHONES) return "full";
   const key = keyOf(said);
-  let phone = e.phones.get(device);
-  if (!phone && e.phones.size >= MAX_PHONES) return "full";
-  if (phone && rule.each > 1 && phone.sent >= rule.each) return "enough";
-  const there = e.words.get(key);
-  if (there ? there.hidden : e.words.size >= (rule.most || MAX_PHONES)) return there ? "removed" : "full";
-  if (phone && rule.each === 1) takeBack(e, device, phone);
-  if (!phone) e.phones.set(device, (phone = { sent: 0, name: "", words: new Map() }));
   let w = e.words.get(key);
-  if (!w) e.words.set(key, (w = { key, i: e.next++, sent: 0, at: 0, forms: new Map(), by: new Set(), likes: new Set(), hidden: false }));
-  const form = w.forms.get(said) || { n: 0, at: 0 };
-  w.forms.set(said, { n: form.n + 1, at: now });
+  if (w ? w.hidden : e.words.size >= (rule.most || MAX_PHONES)) return w ? "removed" : "full";
+  if (!w) e.words.set(key, (w = { key, i: e.next++, at: 0, forms: new Map(), by: new Set(), likes: new Set(), hidden: false }));
+  w.forms.set(said, { n: (w.forms.get(said)?.n || 0) + 1, at: now });
   w.by.add(device);
   w.likes.delete(device); // it is its own now
-  w.sent += 1;
   w.at = now;
-  phone.sent += 1;
-  phone.name = clean(name, MAX_NAME);
-  phone.words.delete(key); // the newest last
-  phone.words.set(key, said);
+  e.phones.set(device, { key, said, name: clean(name, MAX_NAME) });
   changed(e);
   return null;
 }
@@ -182,23 +157,18 @@ SCREEN.ideas = SCREEN.qna = (on) => ({ posts: on.map((w) => ({ id: w.i, text: wr
 function sumOf(e) {
   if (!e.sum) {
     const on = [...e.words.values()].filter((w) => !w.hidden);
-    e.sum = {
-      kinds: on.length,
-      answers: on.reduce((n, w) => n + w.sent, 0),
-      people: new Set(on.flatMap((w) => [...w.by])).size,
-      ...SCREEN[e.kind]?.(on),
-    };
+    const people = on.reduce((n, w) => n + w.by.size, 0);
+    e.sum = { kinds: on.length, answers: people, people, ...SCREEN[e.kind]?.(on) }; // one answer each
   }
   return e.sum;
 }
 
-// What one phone sent itself: the words, the newest first; its one answer, or null;
-// or which of the ideas and questions are its own, and which it likes.
+// What one phone sent itself, or null; of ideas and questions which one is its own, and
+// which it likes.
 function mineOf(e, device) {
-  const phone = e.phones.get(device);
-  const sent = phone ? [...phone.words].filter(([key]) => !e.words.get(key).hidden) : [];
-  if (KINDS[e.kind].likes) return { sent: sent.map(([key]) => e.words.get(key).i), liked: [...e.words.values()].filter((w) => w.likes.has(device)).map((w) => w.i) };
-  return KINDS[e.kind].each === 1 ? (sent.length ? sent[0][1] : null) : sent.map(([, text]) => text).reverse();
+  const own = e.phones.get(device);
+  if (!KINDS[e.kind].likes) return own ? own.said : null;
+  return { sent: own ? [e.words.get(own.key).i] : [], liked: [...e.words.values()].filter((w) => w.likes.has(device)).map((w) => w.i) };
 }
 
 // Off the screen, or back on it.
@@ -224,7 +194,7 @@ const solution = (e) =>
 // taken off the screen (last). A cloud's words, the ones most sent first; ideas and
 // questions, the most liked; the others, the newest.
 function listOf(e) {
-  const { likes, each } = KINDS[e.kind];
+  const { likes } = KINDS[e.kind];
   return [...e.words.values()]
     .map((w) => {
       const names = [...w.by].map((d) => e.phones.get(d).name);
@@ -233,7 +203,7 @@ function listOf(e) {
         ...(likes ? { likes: likesOf(w) } : {}), ...(hasKey(e) ? { right: isRight(e, w) } : {}), at: w.at, i: w.i,
       };
     })
-    .sort((a, b) => a.hidden - b.hidden || (likes ? b.likes - a.likes || b.i - a.i : each === 1 ? b.at - a.at || b.i - a.i : b.n - a.n))
+    .sort((a, b) => a.hidden - b.hidden || (likes ? b.likes - a.likes || b.i - a.i : e.kind === "cloud" ? b.n - a.n : b.at - a.at || b.i - a.i))
     .map(({ at, i, ...row }) => row);
 }
 
