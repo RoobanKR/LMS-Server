@@ -171,6 +171,9 @@ const fileResourceSchema = new mongoose.Schema({
   // turned off) and Exercise (programming questions; off unless turned on)
   mcq: { type: Boolean, default: true },
   exercise: { type: Boolean, default: false },
+  // PPT / PDF / Word / Video — the kinds of poll the trainer can create in it, by
+  // the same right-click (utils/pollKinds.js). Never set: not stored, all of them
+  pollKinds: { type: [String], default: undefined },
   // PPT / PDF / Word / Video — while a trainer has the file open, students can't
   // go past the slide / page / second the class has reached (utils/strictMode.js)
   strictMode: { type: Boolean, default: false },

@@ -15,6 +15,7 @@ const ProgramCalendar = require("../../models/Courses/ProgramCalendarModel");
 const ServiceMapping = require("../../models/ServiceMappingModel");
 const { pocCourseFilter, scopeHasCourse } = require("../../utils/pocScope");
 const { forgetCourse } = require("./strictModeController");
+const { pollKindsFrom } = require("../../utils/pollKinds");
 const {
   groupLabel,
   sectionGroupsForCourse,
@@ -420,6 +421,9 @@ exports.createCourseStructure = async (req, res) => {
           const raw = req.body[`${prefix}[${kind}][${flag}]`];
           if (raw !== undefined) result[kind][flag] = raw === 'true' || raw === true;
         }
+        // … and the kinds of poll that can be created there
+        const polls = pollKindsFrom(req.body, `${prefix}[${kind}][pollKinds]`);
+        if (polls) result[kind].pollKinds = polls;
       }
       // PPT / PDF › Whiteboard (off unless turned on)
       for (const kind of ['ppt', 'pdf']) {
@@ -1012,6 +1016,9 @@ exports.updateCourseStructure = async (req, res) => {
           const raw = req.body[`${prefix}[${kind}][${flag}]`];
           if (raw !== undefined) result[kind][flag] = raw === 'true' || raw === true;
         }
+        // … and the kinds of poll that can be created there
+        const polls = pollKindsFrom(req.body, `${prefix}[${kind}][pollKinds]`);
+        if (polls) result[kind].pollKinds = polls;
       }
       // PPT / PDF › Whiteboard (off unless turned on)
       for (const kind of ['ppt', 'pdf']) {
