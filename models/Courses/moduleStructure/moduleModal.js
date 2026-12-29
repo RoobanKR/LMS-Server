@@ -507,6 +507,9 @@ const approvalWorkflowSchema = new mongoose.Schema({
   // > 0 while in_progress means the current run is a re-request — approver
   // UIs badge it so reviewers know it's a re-review, not a first pass.
   resubmissionCount: { type: Number, default: 0 },
+  // Earlier times it was sent, oldest first — utils/approvalWorkflow.js
+  // withCurrentRound.
+  pastRounds: { type: [mongoose.Schema.Types.Mixed], default: undefined },
   lastResubmittedAt: { type: Date, default: null },
 }, { _id: false });
 

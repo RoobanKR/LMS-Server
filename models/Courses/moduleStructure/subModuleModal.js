@@ -470,6 +470,9 @@ const approvalWorkflowSchema = new mongoose.Schema({
   completedAt: { type: Date, default: null },
   editedSinceReject: { type: Boolean, default: false },
   resubmissionCount: { type: Number, default: 0 },
+  // Earlier times it was sent, oldest first — utils/approvalWorkflow.js
+  // withCurrentRound.
+  pastRounds: { type: [mongoose.Schema.Types.Mixed], default: undefined },
   lastResubmittedAt: { type: Date, default: null },
 }, { _id: false });
 

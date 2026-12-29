@@ -21,6 +21,18 @@ const stepSchema = new mongoose.Schema({
   comment: { type: String, default: "" },
 }, { _id: false });
 
+// One earlier time it was sent, with what was decided on it then. Sending again
+// starts the steps over, so this is the only place an old rejection survives.
+const pastRoundSchema = new mongoose.Schema({
+  steps: { type: [stepSchema], default: [] },
+  currentStep: { type: Number, default: 1 },
+  overallStatus: { type: String, enum: ["in_progress", "approved", "rejected"], default: "in_progress" },
+  submittedBy: { type: mongoose.Schema.Types.ObjectId, ref: "LMS-User", default: null },
+  submittedByName: { type: String, default: "" },
+  submittedByEmail: { type: String, default: "" },
+  submittedAt: { type: Date, default: null },
+}, { _id: false });
+
 const approvalRequestSchema = new mongoose.Schema({
   institution: { type: mongoose.Schema.Types.ObjectId, ref: "LMS-Institution", required: true },
   courseId: { type: mongoose.Schema.Types.ObjectId, ref: "Course-Structure", required: true },
@@ -54,6 +66,8 @@ const approvalRequestSchema = new mongoose.Schema({
   overallStatus: { type: String, enum: ["in_progress", "approved", "rejected"], default: "in_progress" },
   // false = held back but not sent yet (a feedback form with no questions).
   ready: { type: Boolean, default: true },
+  // Oldest first. Written by utils/approvalWorkflow.js withCurrentRound.
+  pastRounds: { type: [pastRoundSchema], default: [] },
   resubmissionCount: { type: Number, default: 0 },
   // Bumped on every change, so a decision made on an older view is refused.
   revision: { type: Number, default: 1 },

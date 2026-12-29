@@ -13,7 +13,7 @@ const CourseStructure = require("../models/Courses/courseStructureModal");
 const ProgramCalendar = require("../models/Courses/ProgramCalendarModel");
 const User = require("../models/UserModel");
 const Role = require("../models/RoleModel");
-const { buildInitialApprovalWorkflow, notifyApproversForStep, isStudentRequester } = require("./approvalWorkflow");
+const { buildInitialApprovalWorkflow, withCurrentRound, notifyApproversForStep, isStudentRequester } = require("./approvalWorkflow");
 
 const TABS = ["I_Do", "We_Do", "You_Do"];
 
@@ -131,6 +131,7 @@ const openApproval = async ({ courseId, kind, refs, title, user, location, snaps
     const untouched = existing.overallStatus === "in_progress" && existing.steps[0]?.status === "pending";
     if (existing.overallStatus === "approved") existing.approvedSnapshot = snapshot;
     if (existing.overallStatus === "rejected") existing.resubmissionCount += 1;
+    existing.pastRounds = withCurrentRound(existing);
     Object.assign(existing, chain, sender, { title: title || existing.title, ready });
     if (location) existing.location = location;
     existing.revision += 1;
@@ -316,6 +317,7 @@ const finishStructure = async (course, user) => {
     title: "Course structure", nodes, refIds: nodes.map((n) => n.refId), ready: true,
     steps: workflow.steps, currentStep: 1, overallStatus: "in_progress", completedAt: null,
     submittedBy: who.userId, submittedByName: who.name, submittedByEmail: who.email, submittedAt: new Date(),
+    pastRounds: parts.flatMap(withCurrentRound).sort((a, b) => new Date(a.submittedAt) - new Date(b.submittedAt)),
   };
   const [target, ...merged] = parts;
   // The revision guard: a node added, or a decision made, since it was read.
