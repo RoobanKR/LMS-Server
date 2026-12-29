@@ -24,8 +24,7 @@ const readItems = (items) => {
     if (!(hoursPerSession > 0) || hoursPerSession > MAX_HOURS) {
       throw new Error(`Hours per session must be more than 0 and at most ${MAX_HOURS}`);
     }
-    if (!["weekday", "weekend"].includes(item?.dayType)) throw new Error("Session type must be Weekday or Weekend");
-    byRow.set(rowKey, { rowKey, hoursPerSession, dayType: item.dayType });
+    byRow.set(rowKey, { rowKey, hoursPerSession });
   }
   return [...byRow.values()];
 };

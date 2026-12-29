@@ -2,19 +2,17 @@ const mongoose = require("mongoose");
 
 /**
  * Session hours of a course's structure (Course Structure › Allocate session
- * hours): for each topic row, how long one session is and whether it runs on
- * weekdays or weekends.
+ * hours): for each topic row, how long one session is.
  *
- * ONLY those two choices are stored. Course hours stay in the pedagogy view and
- * the teaching days are worked out from both on the page, so a change to the
- * hours can never leave a stale number of days here.
+ * ONLY that choice is stored. Course hours stay in the pedagogy view and the
+ * teaching days are worked out from both on the page, so a change to the hours
+ * can never leave a stale number of days here.
  */
 const AllocationItemSchema = new mongoose.Schema(
   {
     // The row's own id: its sub topic, else topic, sub module or module.
     rowKey: { type: String, required: true },
     hoursPerSession: { type: Number, required: true },
-    dayType: { type: String, enum: ["weekday", "weekend"], default: "weekday" },
   },
   { _id: false }
 );
