@@ -257,7 +257,13 @@ const contentOf = async (request) => {
     return f && {
       description: f.feedbackDescription || "", startDate: f.startDate, endDate: f.endDate,
       batchName: [f.phase, f.batchName].filter(Boolean).join(" · "), trainerName: f.trainerName || "",
-      questions: (f.questions || []).map((q) => ({ text: q.questionText, type: q.questionType, category: q.category || "", required: q.isRequired })),
+      questions: (f.questions || []).map((q) => {
+        const { minRating = 1, maxRating = 5, ratingLabels = [] } = q.ratingConfig || {};
+        return {
+          text: q.questionText, type: q.questionType, category: q.category || "", required: q.isRequired,
+          ...(q.questionType === "rating" ? { rating: { style: q.ratingStyle || "number", min: minRating, max: maxRating, labels: ratingLabels } } : {}),
+        };
+      }),
     };
   }
   const at = request.location;
