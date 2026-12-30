@@ -1148,6 +1148,9 @@ const subModuleSchema = new mongoose.Schema({
   duration: { type: Number, default:30 },
    level:String,
   index: Number,
+  // Course Structure's "Assessment" box: opens as its assessments, like an
+  // assessment module (see moduleModal.js).
+  isAssessment: { type: Boolean, default: false },
   pedagogy: pedagogySchema, // ✅ dynamic pedagogy
   batchPedagogy: batchPedagogySchema, // Resources by Batch — see above
   testConfiguration: {

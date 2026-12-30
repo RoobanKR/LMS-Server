@@ -15,7 +15,8 @@ exports.createSubTopic = async (req, res) => {
       description,
       duration,
       level,
-      testConfiguration
+      testConfiguration,
+      isAssessment
     } = req.body;
  
     // Validation
@@ -34,6 +35,8 @@ exports.createSubTopic = async (req, res) => {
       description,
       duration,
       level,
+      // Course Structure's "Assessment" box.
+      isAssessment: isAssessment === true || isAssessment === "true",
       testConfiguration: testConfiguration || { coreProgram: [], frontend: [], database: [] },
       createdBy: req.user.email
     });

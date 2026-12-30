@@ -6,15 +6,18 @@ const mongoose = require('mongoose');
 const Module1 = require('../../models/Courses/moduleStructure/moduleModal');
 const SubModule1 = require('../../models/Courses/moduleStructure/subModuleModal');
 const Topic1 = require('../../models/Courses/moduleStructure/topicModal');
+const SubTopic1 = require('../../models/Courses/moduleStructure/subTopicModal');
 const PedagogyView = require('../../models/Courses/moduleStructure/pedagogyViewModal');
 const { buildAssessmentGroups } = require('../../utils/moduleAssessmentGroups');
 
-/** A course's modules and topics (a topic under a sub-module counts for that sub-module's module). */
+/** A course's modules and topics (a topic under a sub-module counts for that
+ *  sub-module's module), and its other nodes ticked "Assessment". */
 async function loadCourseOutline(courseId) {
-  const [modules, subModules, topics] = await Promise.all([
+  const [modules, subModules, topics, subTopics] = await Promise.all([
     Module1.find({ courses: courseId }).select('_id title index phase isAssessment').lean(),
-    SubModule1.find({ courses: courseId }).select('_id moduleId index').lean(),
-    Topic1.find({ courses: courseId }).select('_id title index moduleId subModuleId').lean(),
+    SubModule1.find({ courses: courseId }).select('_id moduleId index isAssessment').lean(),
+    Topic1.find({ courses: courseId }).select('_id title index moduleId subModuleId isAssessment').lean(),
+    SubTopic1.find({ courses: courseId }).select('_id topicId isAssessment').lean(),
   ]);
   const subModuleOf = new Map(subModules.map((s) => [String(s._id), s]));
   const outlineTopics = topics
@@ -27,16 +30,26 @@ async function loadCourseOutline(courseId) {
       return { _id: t._id, title: t.title, moduleId, index };
     })
     .filter(Boolean);
-  return { modules, topics: outlineTopics };
+  // One with children stays a normal folder.
+  const parents = new Set([
+    ...topics.map((t) => String(t.subModuleId || '')), ...subTopics.map((s) => String(s.topicId || '')),
+  ]);
+  const ticked = (list, nodeType) => list
+    .filter((n) => n.isAssessment === true && !parents.has(String(n._id)))
+    .map((n) => ({ _id: n._id, nodeType }));
+  const assessmentNodes = [
+    ...ticked(subModules, 'submodule'), ...ticked(topics, 'topic'), ...ticked(subTopics, 'subtopic'),
+  ];
+  return { modules, topics: outlineTopics, assessmentNodes };
 }
 
 /** The course's assessment slots, in course order, with their topics' titles. */
 async function getCourseAssessmentGroups(courseId) {
-  const [{ modules, topics }, views] = await Promise.all([
+  const [{ modules, topics, assessmentNodes }, views] = await Promise.all([
     loadCourseOutline(courseId),
     PedagogyView.find({ courses: courseId }).select('pedagogies').lean(),
   ]);
-  const groups = buildAssessmentGroups(views.flatMap((v) => v.pedagogies || []), modules, topics);
+  const groups = buildAssessmentGroups(views.flatMap((v) => v.pedagogies || []), modules, topics, assessmentNodes);
   const titleOf = new Map(topics.map((t) => [String(t._id), t.title]));
   return groups.map((g) => ({
     ...g,
