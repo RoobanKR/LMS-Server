@@ -235,10 +235,13 @@ const coursesWithStudents = async (courses) => {
  * for it: Map(courseId → { status, unlocked, unsent, ... }).
  *
  * `unlocked` is whether the course may go on (calendar, resources, enrollment…):
- * once a structure has been approved. Adding a module later does not lock a
- * running course again; only the addition waits. A course that was running
- * before approvals were switched on (it has a calendar or students, and
- * structure nobody ever sent) is not locked either.
+ * only once a structure has been approved, also when the course already has a
+ * calendar or students (30 Dec 2026). Adding a module later does not lock it
+ * again; only the addition waits.
+ *
+ * `neverSent`: structure from before approvals were switched on. With a
+ * calendar or students it is `inUse`: it has to be approved like the rest, but
+ * students keep seeing it meanwhile.
  *
  * `courses` need approvalSettings and batchAndParticipants.
  */
@@ -253,7 +256,7 @@ const structureApprovals = async (courses) => {
   const open = asking.filter((c) => !requestsOf(asId(c._id)).some((r) => r.overallStatus === "approved"));
 
   // Structure from before approvals were switched on.
-  const known = new Set(requests.flatMap((r) => r.refIds));
+  const known = new Set(requests.flatMap((r) => [...r.refIds, ...r.nodes.map((n) => n.refId)]));
   const neverSent = new Map();
   if (open.length) {
     const lists = await Promise.all(NODE_MODELS.map(([, path]) =>
@@ -280,14 +283,12 @@ const structureApprovals = async (courses) => {
     const approved = mine.some((r) => r.overallStatus === "approved");
     const rejected = mine.filter((r) => r.overallStatus === "rejected");
     const waiting = mine.filter(isWaiting);
-    const isRunning = running.has(id);
-    // A running course's old structure is in use: it is never pulled back.
-    const old = isRunning ? [] : neverSent.get(id) || [];
+    const old = (neverSent.get(id) || []).map((n) => ({ ...n, inUse: running.has(id) }));
     const unsent = mine.filter(isDraft).reduce((n, r) => n + r.refIds.length + (r.changes?.length || 0), 0) + old.length;
     const step = waiting[0]?.steps[waiting[0].currentStep - 1];
     result.set(id, {
-      status: rejected.length ? "rejected" : unsent ? "not_sent" : waiting.length ? "waiting" : approved || isRunning ? "approved" : "empty",
-      unlocked: approved || isRunning,
+      status: rejected.length ? "rejected" : unsent ? "not_sent" : waiting.length ? "waiting" : approved ? "approved" : "empty",
+      unlocked: approved,
       unsent,
       waitingFor: step ? step.userName || step.roleName : "",
       comment: rejected.length ? rejected[rejected.length - 1].steps.find((s) => s.status === "rejected")?.comment || "" : "",
@@ -320,12 +321,14 @@ const finishStructure = async (course, user) => {
   if (!workflow) throw refuse(400, "This course needs approval, but no approver is set. Pick one in Course Setup › Approvals.");
 
   const parts = [...rejected, ...requests.filter(isUntouched), ...drafts];
-  const nodes = [...new Map([...parts.flatMap((r) => r.nodes), ...state.neverSent].map((n) => [n.refId, n])).values()];
+  const nodes = [...new Map([...parts.flatMap((r) => r.nodes), ...state.neverSent.map(({ inUse, ...n }) => n)].map((n) => [n.refId, n])).values()];
+  // Listed for the approver, but not held back from students: what is in use.
+  const heldIds = new Set([...parts.flatMap((r) => r.refIds), ...state.neverSent.filter((n) => !n.inUse).map((n) => n.refId)]);
   const allChanges = mergeChanges([...parts].sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt)).flatMap((r) => r.changes || []));
   // Everything was put back to how it was before: then the last step says so.
   const changes = nodes.length || allChanges.length ? allChanges : parts[parts.length - 1]?.changes || [];
   const fields = {
-    title: "Course structure", changes, nodes, refIds: nodes.map((n) => n.refId), ready: true,
+    title: "Course structure", changes, nodes, refIds: nodes.map((n) => n.refId).filter((id) => heldIds.has(id)), ready: true,
     steps: workflow.steps, currentStep: 1, overallStatus: "in_progress", completedAt: null,
     submittedBy: who.userId, submittedByName: who.name, submittedByEmail: who.email, submittedAt: new Date(),
     pastRounds: parts.flatMap(withCurrentRound).sort((a, b) => new Date(a.submittedAt) - new Date(b.submittedAt)),
@@ -358,11 +361,11 @@ const forgetRefs = async (refIds) => {
   const ids = refIds.map(String).filter(Boolean);
   if (!ids.length) return;
   await ApprovalRequest.updateMany(
-    { refIds: { $in: ids } },
+    { $or: [{ refIds: { $in: ids } }, { "nodes.refId": { $in: ids } }] },
     { $pull: { refIds: { $in: ids }, nodes: { refId: { $in: ids } } }, $inc: { revision: 1 } }
   );
   // A deleted node takes the files that were waiting inside it along.
-  await ApprovalRequest.deleteMany({ $or: [{ refIds: { $size: 0 }, "changes.0": { $exists: false } }, { "location.nodeId": { $in: ids } }] });
+  await ApprovalRequest.deleteMany({ $or: [{ refIds: { $size: 0 }, "nodes.0": { $exists: false }, "changes.0": { $exists: false } }, { "location.nodeId": { $in: ids } }] });
 };
 
 /** Every id of these courses that students must not see yet. */
