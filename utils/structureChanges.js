@@ -158,7 +158,7 @@ const record = async (course, user, { changes, removed }) => {
       return;
     }
     const at = { _id: draft._id, revision: draft.revision };
-    if (!all.length && !draft.refIds.length) {
+    if (!all.length && !draft.refIds.length && !draft.nodes.length) {
       if ((await ApprovalRequest.deleteOne(at)).deletedCount) return; // everything was put back
     } else if ((await ApprovalRequest.updateOne(at, { $set: { changes: all }, $inc: { revision: 1 } })).modifiedCount) return;
   }

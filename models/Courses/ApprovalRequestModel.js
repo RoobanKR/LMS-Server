@@ -42,7 +42,8 @@ const approvalRequestSchema = new mongoose.Schema({
   // What is held: node ids (structure, several per request), or the one
   // calendar / file / page / feedback id.
   refIds: { type: [String], default: [] },
-  // Structure only: what was added, in order.
+  // Structure only: what was added, in order. One that is not in `refIds` was
+  // already in use when it was sent, so students keep seeing it.
   nodes: [{
     _id: false,
     refId: String,
