@@ -15,9 +15,9 @@ const { buildAssessmentGroups } = require('../../utils/moduleAssessmentGroups');
 async function loadCourseOutline(courseId) {
   const [modules, subModules, topics, subTopics] = await Promise.all([
     Module1.find({ courses: courseId }).select('_id title index phase isAssessment').lean(),
-    SubModule1.find({ courses: courseId }).select('_id moduleId index isAssessment').lean(),
+    SubModule1.find({ courses: courseId }).select('_id title moduleId index isAssessment').lean(),
     Topic1.find({ courses: courseId }).select('_id title index moduleId subModuleId isAssessment').lean(),
-    SubTopic1.find({ courses: courseId }).select('_id topicId isAssessment').lean(),
+    SubTopic1.find({ courses: courseId }).select('_id title index topicId isAssessment').lean(),
   ]);
   const subModuleOf = new Map(subModules.map((s) => [String(s._id), s]));
   const outlineTopics = topics
@@ -27,7 +27,7 @@ async function loadCourseOutline(courseId) {
       if (!moduleId) return null;
       // Under a sub-module: ordered by the sub-module, then the topic.
       const index = sub ? (sub.index ?? 0) * 10000 + (t.index ?? 0) : (t.index ?? 0);
-      return { _id: t._id, title: t.title, moduleId, index };
+      return { _id: t._id, title: t.title, moduleId, subModuleId: sub ? sub._id : null, index };
     })
     .filter(Boolean);
   // One with children stays a normal folder.
@@ -40,17 +40,19 @@ async function loadCourseOutline(courseId) {
   const assessmentNodes = [
     ...ticked(subModules, 'submodule'), ...ticked(topics, 'topic'), ...ticked(subTopics, 'subtopic'),
   ];
-  return { modules, topics: outlineTopics, assessmentNodes };
+  return { modules, subModules, topics: outlineTopics, subTopics, assessmentNodes };
 }
 
 /** The course's assessment slots, in course order, with their topics' titles. */
 async function getCourseAssessmentGroups(courseId) {
-  const [{ modules, topics, assessmentNodes }, views] = await Promise.all([
+  const [{ modules, subModules, topics, subTopics, assessmentNodes }, views] = await Promise.all([
     loadCourseOutline(courseId),
     PedagogyView.find({ courses: courseId }).select('pedagogies').lean(),
   ]);
-  const groups = buildAssessmentGroups(views.flatMap((v) => v.pedagogies || []), modules, topics, assessmentNodes);
-  const titleOf = new Map(topics.map((t) => [String(t._id), t.title]));
+  const groups = buildAssessmentGroups(
+    views.flatMap((v) => v.pedagogies || []), modules, topics, assessmentNodes, { subModules, subTopics },
+  );
+  const titleOf = new Map([...subModules, ...topics, ...subTopics].map((t) => [String(t._id), t.title]));
   return groups.map((g) => ({
     ...g,
     topics: g.topicIds.map((id) => ({ id, title: titleOf.get(id) || '' })),
