@@ -191,6 +191,8 @@ function pushLive(recipients, notification, fb) {
 async function notifyFeedbackOpen(fb) {
   try {
     if (feedbackNotifyBlocker(fb)) return null;
+    // Waiting for approval: the final approval calls this again.
+    if (await require("./courseApproval").anyHeld([fb._id])) return null;
 
     const Feedback = require("../models/FeedbackModal");
     const User = require("../models/UserModel");
@@ -358,6 +360,7 @@ async function remindFeedbackStudents(feedbackId, studentIds, options = {}) {
   if (!fb) return { error: "Feedback not found", status: 404 };
   const blocked = feedbackRemindBlocker(fb);
   if (blocked) return { error: blocked, status: 400 };
+  if (await require("./courseApproval").anyHeld([fb._id])) return { error: "This feedback is waiting for approval", status: 400 };
 
   const wanted = [...new Set((Array.isArray(studentIds) ? studentIds : []).map((v) => String(v || "")).filter(Boolean))];
   const answered = new Set(
@@ -466,7 +469,11 @@ async function notifyDueFeedbacks() {
   const Feedback = require("../models/FeedbackModal");
   const now = new Date();
   const since = new Date(FEEDBACK_NOTIFY_SINCE);
+  // Left out here, or forms waiting for approval would fill the page of 50.
+  const waiting = await require("../models/Courses/ApprovalRequestModel")
+    .distinct("refIds", { kind: "feedback", overallStatus: { $ne: "approved" } });
   const due = await Feedback.find({
+    _id: { $nin: waiting },
     "studentNotification.sentAt": null,
     isActive: true,
     isPublished: true,

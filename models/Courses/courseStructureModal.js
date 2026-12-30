@@ -171,12 +171,18 @@ const fileResourceSchema = new mongoose.Schema({
   // turned off) and Exercise (programming questions; off unless turned on)
   mcq: { type: Boolean, default: true },
   exercise: { type: Boolean, default: false },
+  // PPT / PDF / Word / Video — the kinds of poll the trainer can create in it, by
+  // the same right-click (utils/pollKinds.js). Never set: not stored, all of them
+  pollKinds: { type: [String], default: undefined },
   // PPT / PDF / Word / Video — while a trainer has the file open, students can't
   // go past the slide / page / second the class has reached (utils/strictMode.js)
   strictMode: { type: Boolean, default: false },
   // PPT / PDF — the trainer can write on the slide / page and on blank boards,
   // and the students in the class see it live (utils/whiteboard.js)
   whiteboard: { type: Boolean, default: false },
+  // Every type — students can raise a hand in it, seen by the trainers only
+  // (controllers/courses/raisedHandController.js)
+  privateHelp: { type: Boolean, default: false },
   allowedFormats: [{ type: String }]
 }, { _id: false });
  
@@ -194,7 +200,7 @@ const resourceConfigSchema = new mongoose.Schema({
   word: fileResourceSchema,
   image: fileResourceSchema,
   zip: fileResourceSchema,
-  url: { enabled: { type: Boolean, default: false } },
+  url: { enabled: { type: Boolean, default: false }, privateHelp: { type: Boolean, default: false } },
   aiChat:  { enabled: { type: Boolean, default: false } },
   aiSummary:  { enabled: { type: Boolean, default: false } },
   notes: { enabled: { type: Boolean, default: false } },
@@ -495,6 +501,16 @@ const courseStructureSchema = new mongoose.Schema({
   }],
  
   batchAndParticipants: [batchSchema], // Array of batches
+
+  // When students may open the course (utils/courseAccess.js). Nothing set =
+  // open.
+  accessControl: {
+    disabled: { type: Boolean, default: false },
+    startAt: { type: Date, default: null },
+    endAt: { type: Date, default: null },
+    updatedBy: { type: mongoose.Schema.Types.ObjectId, ref: "LMS-User", default: null },
+    updatedAt: { type: Date, default: null },
+  },
  
   groups: [{
     type: mongoose.Schema.Types.ObjectId,
@@ -507,6 +523,21 @@ const courseStructureSchema = new mongoose.Schema({
     steps: { type: [approvalHierarchyStepSchema], default: [] },
     updatedBy: { type: mongoose.Schema.Types.ObjectId, ref: "LMS-User", default: null },
     updatedAt: { type: Date, default: null },
+  },
+
+  // Course Setup › Approvals: what of this course goes through the chain above
+  // before students see it (utils/courseApproval.js). Resources are the names
+  // of the I Do / We Do / You Do activities that need it.
+  approvalSettings: {
+    enabled: { type: Boolean, default: false },
+    courseStructure: { type: Boolean, default: true },
+    feedback: { type: Boolean, default: true },
+    programCalendar: { type: Boolean, default: false },
+    resources: {
+      I_Do: { type: [String], default: [] },
+      We_Do: { type: [String], default: [] },
+      You_Do: { type: [String], default: [] },
+    },
   },
  
   createdAt: {

@@ -129,6 +129,10 @@ const getDefaultPermissions = (roleName) => {
 };
 
 // Updated addUser function
+// Add User / Bulk Upload "Send login details by email". Only an explicit false
+// (a form upload sends it as text) skips the mail; a request without it mails.
+const wantsLoginMail = (value) => String(value ?? "").trim().toLowerCase() !== "false";
+
 exports.Addusers = async (req, res) => {
   try {
     const {
@@ -154,6 +158,7 @@ exports.Addusers = async (req, res) => {
       serviceMappingId,
       clientName,
       clientId,
+      sendEmail,
     } = req.body;
 
     if (!email || !firstName || !lastName || !password) {
@@ -277,6 +282,24 @@ exports.Addusers = async (req, res) => {
       }
     } catch (enrolErr) {
       console.error(`Auto-enrol threw for ${newUser.email}:`, enrolErr.message);
+    }
+
+    if (!wantsLoginMail(sendEmail)) {
+      return res.status(201).json({
+        message: [{ key: "success", value: "User registered successfully. No email was sent." }],
+        user: {
+          _id: newUser._id,
+          userId: newUser.userId,
+          email: newUser.email,
+          firstName: newUser.firstName,
+          lastName: newUser.lastName,
+          institution: newUser.institution,
+          permissions: newUser.permissions,
+          profile: newUser.profile,
+          role: newUser.role,
+        },
+        token: token,
+      });
     }
 
     const emailSubject = `Welcome to smartlms LMS - Your Account Details`;
@@ -2541,6 +2564,7 @@ exports.bulkUploadUsers = async (req, res) => {
       serviceMappingId: formServiceMappingId,
     } = req.body;
     let courses = req.body.courses;
+    const sendLoginMail = wantsLoginMail(req.body.sendEmail);
     const institutionId = req.user.institution;
 
     if (!institutionId) {
@@ -2966,6 +2990,9 @@ exports.bulkUploadUsers = async (req, res) => {
         //   }
         // }
 
+        // Not a failed mail: nothing is counted for this user.
+        if (!sendLoginMail) continue;
+
         const emailSubject = "Welcome to SmartLMS - Your Account Details";
         const emailBody = `
           <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
@@ -3117,6 +3144,8 @@ exports.bulkUploadUsers = async (req, res) => {
   
     if (sentEmails.length > 0) {
       successMessage += ` and sent ${sentEmails.length} welcome emails`;
+    } else if (!sendLoginMail && users.length > 0) {
+      successMessage += " without sending emails";
     }
     
     if (creditExceeded) {

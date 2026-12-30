@@ -351,9 +351,10 @@ async function sendAssignmentAvailable({ courseId, entityType, entityId, subcate
  * become ready, stamps them, and after the save succeeds sends for them.
  */
 function assignmentNotifyPlugin(schema, { entityType }) {
-  schema.pre("save", function (next) {
+  schema.pre("save", async function () {
     try {
       const due = [];
+      const stamps = [];
       const visit = (tab, section, batchId, basePath) => {
         if (!tab || typeof tab.forEach !== "function") return;
         tab.forEach((list, subcategory) => {
@@ -365,15 +366,17 @@ function assignmentNotifyPlugin(schema, { entityType }) {
             if (sent?.sentAt) continue;
             if (!coveredByHook(section, ex)) continue;
             if (assignmentNotifyBlocker(ex)) continue;
-            const stamp = { sentAt: new Date(), batchId };
-            if (typeof ex.set === "function") ex.set("studentNotification", stamp);
-            else ex.studentNotification = stamp;
+            stamps.push(() => {
+              const stamp = { sentAt: new Date(), batchId };
+              if (typeof ex.set === "function") ex.set("studentNotification", stamp);
+              else ex.studentNotification = stamp;
+            });
             stamped = true;
-            due.push({ exercise: typeof ex.toObject === "function" ? ex.toObject() : ex, subcategory, batchId, section });
+            due.push({ read: () => (typeof ex.toObject === "function" ? ex.toObject() : ex), subcategory, batchId, section });
           }
           // Change tracking inside a Map of arrays is unreliable (the
           // controllers markModified these paths by hand too).
-          if (stamped) this.markModified(`${basePath}.${section}.${subcategory}`);
+          if (stamped) stamps.push(() => this.markModified(`${basePath}.${section}.${subcategory}`));
         });
       };
       for (const section of SECTIONS) {
@@ -382,12 +385,19 @@ function assignmentNotifyPlugin(schema, { entityType }) {
           this.batchPedagogy.forEach((bp, bId) => visit(bp?.[section], section, String(bId), `batchPedagogy.${bId}`));
         }
       }
+      // The module / topic itself is waiting for approval, so students can't
+      // open what is in it. Its approval saves it again, which sends these.
+      const { anyHeld, nodeLine } = require("./courseApproval");
+      if (due.length && await anyHeld(nodeLine(this))) due.length = 0;
+      else {
+        stamps.forEach((stamp) => stamp());
+        for (const item of due) item.exercise = item.read();
+      }
       this.$locals.assignmentNotifications = due;
     } catch (err) {
       // Never block a save over a notification.
       console.warn("[assignment-notify] pre-save check failed:", err.message);
     }
-    next();
   });
 
   schema.post("save", function (doc) {

@@ -7,11 +7,12 @@ const { courseOf } = require("./strictModeController");
 // Whiteboard (see utils/whiteboard.js) on the existing socket connection:
 //   trainer   board:open  { courseId, fileId, kind, have }  -> { ok, state }
 //             board:op    { courseId, fileId, op }
-//             board:leave { courseId, fileId }
+//             board:leave { courseId, fileId, forget }    forget: the drawing is done with
 //   student   board:watch { courseId, fileId, kind }        -> { ok, state | null }
 //             board:unwatch { courseId, fileId }
 //   from here board:state { fileId, state | null }          whose board, all of it
 //             board:op    { fileId, op }                    one change
+//             board:notes { fileId }                        the saved notes changed
 // Only trainers and admins get a board of their own: board:op from a socket
 // that was not let in by board:open is ignored.
 
@@ -48,6 +49,11 @@ setInterval(() => {
   wb.sweep();
   for (const key of watchers.keys()) chooseAll(key);
 }, 10 * 1000).unref();
+
+// A teacher note was saved, renamed or deleted: the open viewers read them again
+exports.tellNotes = (courseId, fileId) => {
+  for (const socket of (watchers.get(`${courseId}:${fileId}`) || new Map()).keys()) socket.emit("board:notes", { fileId });
+};
 
 const reply = (ack, data) => { if (typeof ack === "function") ack(data); };
 
@@ -118,6 +124,7 @@ exports.registerWhiteboardSocket = (socket) => {
     leave(key);
     // Closed on purpose: the students' view goes back to the file right away
     if (b && !b.sockets.size) b.shown = false;
+    if (b && d.forget === true) wb.forget(key, b);
     chooseAll(key);
   });
 

@@ -470,6 +470,9 @@ const approvalWorkflowSchema = new mongoose.Schema({
   completedAt: { type: Date, default: null },
   editedSinceReject: { type: Boolean, default: false },
   resubmissionCount: { type: Number, default: 0 },
+  // Earlier times it was sent, oldest first — utils/approvalWorkflow.js
+  // withCurrentRound.
+  pastRounds: { type: [mongoose.Schema.Types.Mixed], default: undefined },
   lastResubmittedAt: { type: Date, default: null },
 }, { _id: false });
 
@@ -930,6 +933,10 @@ const fileMcqQuestionSchema = new mongoose.Schema(
     videoTimestamp: { type: Number, required: true, min: 0 },
     mcqQuestion: {
       questionTitle: { type: String },
+      // What the question is about; the MCQ report counts by it
+      topic: { type: String },
+      // The picture with the question
+      questionImage: { imageUrl: { type: String }, alignment: { type: String }, sizePercent: { type: Number } },
       options: [fileMCOptionSchema],
       correctAnswers: [{ type: String }],
       mcqQuestionType: {
@@ -1141,6 +1148,9 @@ const subModuleSchema = new mongoose.Schema({
   duration: { type: Number, default:30 },
    level:String,
   index: Number,
+  // Course Structure's "Assessment" box: opens as its assessments, like an
+  // assessment module (see moduleModal.js).
+  isAssessment: { type: Boolean, default: false },
   pedagogy: pedagogySchema, // ✅ dynamic pedagogy
   batchPedagogy: batchPedagogySchema, // Resources by Batch — see above
   testConfiguration: {

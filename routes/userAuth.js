@@ -31,12 +31,17 @@ const {
 
 } = require('../controllers/userAuth.js')
 
+const { sendOtp, verifyOtp, resetPassword } = require('../controllers/passwordReset.js')
 const { userAuth } = require('../middlewares/userAuth.js')
 const { userRole } = require('../middlewares/userRole.js')
 
 
 router.post('/add/users',userAuth, Addusers)
 router.post('/user/login', UserSignIn)
+// Forgot password: mail a code, check it, save the new password (no sign-in).
+router.post('/user/forgot-password/send-otp', sendOtp)
+router.post('/user/forgot-password/verify-otp', verifyOtp)
+router.post('/user/forgot-password/reset', resetPassword)
 // router.get('/user/token', getAllTokens)
 
 router.get('/getAll/userAccess/:instutionId',userAuth, getUserAccess);

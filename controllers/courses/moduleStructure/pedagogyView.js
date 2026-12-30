@@ -7,6 +7,9 @@ const SubTopic1 = mongoose.model('SubTopic1');
 const CourseStructure = mongoose.model('Course-Structure');
 const LevelView = require('../../../models/Courses/moduleStructure/levelModel');
 const User = require("../../../models/UserModel");
+const { tellAnswered, tellMcqsChanged } = require("../../../utils/fileAnswers");
+const mcqTypes = require("../../../utils/mcqTypes");
+const { isStaffUser } = require("../../../utils/staffAccess");
 const Role = require('../../../models/RoleModel');
 // Blank input/expectedOutput on hidden test cases before a student read
 // response leaves this server. Author-like roles still see the real fields.
@@ -77,12 +80,17 @@ const {
 const { resolvePedagogyScope } = require('../../../utils/pedagogyScope');
 const { withoutTrialParticipants, trialIdsOf } = require('../../../utils/trialUsers');
 const { isStudentRequester, isExerciseStudentVisible, isExerciseHiddenFromStudents } = require('../../../utils/approvalWorkflow');
+const { isStudentView } = require('../../../utils/studentView');
+const { isTrainerRoleName, roleNameOf } = require('../../../utils/courseVisibility');
 // Topic-completion aggregator — server is authoritative for the sidebar tick.
 // Called after pedagogy filtering (approval + batch scoping) so its counts
 // match exactly what the client renders.
 const { computeCourseTopicProgress, findStudentAnswers } = require('../../../utils/topicCompletion');
 const { coursePhaseInfo } = require('../../../utils/coursePhases');
 // Tests read out with their node's current skills (Python → Java follows the module).
+const {
+  openApproval, openApprovals, saveWithApproval, forgetRefs, folderRefs, heldForCaller, dropHeldFromNode, dropHeldFromTree, nodeLine,
+} = require('../../../utils/courseApproval');
 const { applySkillsToTree, applySkillsToNodePedagogy, skillsForNode } = require('../../../utils/nodeSkills');
 
 const SLIDE_CONVERTIBLE_MIMES = [
@@ -510,6 +518,7 @@ async function performCascadeDeletion(model, deletedId) {
 
 async function cleanUpPedagogyReferences(model, deletedId) {
   try {
+    await forgetRefs([deletedId]); // nobody's to approve any more
 
     const fieldMap = {
       'Module1': 'module',
@@ -792,7 +801,7 @@ exports.getAllCoursesData = async (req, res) => {
     // Staff keep the full roster, minus the password hash and the stored login
     // tokens, which no screen reads. Anonymous callers never reach this: the
     // route requires a signed-in user (requireUser, 2026-12-14).
-    const studentCaller = !pedagogyOnly && !!req.user && await isStudentRequester(req.user);
+    const studentCaller = !pedagogyOnly && !!req.user && (isStudentView() || await isStudentRequester(req.user));
 
     const course = pedagogyOnly
       ? await CourseStructure.findById(courseId).lean()
@@ -928,14 +937,16 @@ exports.getAllCoursesData = async (req, res) => {
     // Assessment card ⋮ "Hide from students": students (and anonymous
     // callers) never receive a hidden exercise; staff keep it, flagged, so
     // the trainer's card can say "Hidden" and offer "Show to students".
-    const dropHiddenForCaller = !req.user || await isStudentRequester(req.user);
+    // Student View (staff checking their work) is a student here too, except
+    // that a test still waiting for approval shows: checking it comes first.
+    const dropHiddenForCaller = !req.user || isStudentView() || await isStudentRequester(req.user);
     const filterExerciseList = (exercises) => {
       if (!Array.isArray(exercises)) return exercises;
       return exercises.filter((ex) => {
         if (dropHiddenForCaller && isExerciseHiddenFromStudents(ex)) return false;
         const wf = ex?.approvalWorkflow;
         if (!wf || !wf.steps || wf.steps.length === 0) return true;
-        if (wf.studentVisible) return true;
+        if (wf.studentVisible || isStudentView()) return true;
         if (!callerRoleId) return false;
         const idx = (wf.currentStep || 1) - 1;
         const step = wf.steps[idx];
@@ -969,6 +980,9 @@ exports.getAllCoursesData = async (req, res) => {
     };
     if (Array.isArray(structuredCourse.modules)) {
       structuredCourse.modules.forEach(applyFilter);
+      // Modules, topics and material still waiting for approval (Course Setup ›
+      // Approvals): students don't get them.
+      structuredCourse.modules = dropHeldFromTree(structuredCourse.modules, await heldForCaller(req.user, courseId));
     }
 
     structuredCourse.resourceBatchContext =
@@ -1115,7 +1129,7 @@ exports.getCoursesDataForReview = async (req, res) => {
     const exerciseVisibleToCaller = (ex) => {
       const wf = ex?.approvalWorkflow;
       if (!wf || !Array.isArray(wf.steps) || wf.steps.length === 0) return true;
-      if (wf.studentVisible) return true;
+      if (wf.studentVisible || isStudentView()) return true;
       if (gateEmail && ex.createdBy && ex.createdBy === gateEmail) return true;
       if (!gateRoleId) return false;
       const step = wf.steps[(wf.currentStep || 1) - 1];
@@ -1389,6 +1403,8 @@ exports.getAllCoursesDataLight = async (req, res) => {
       }),
     };
 
+    structuredCourse.modules = dropHeldFromTree(structuredCourse.modules, await heldForCaller(req.user, courseId));
+
     // ── Resources by Batch ─────────────────────────────────────────────────
     // No pedagogy rides on this payload, so there is nothing to scope — but
     // the page needs the CONFIG on its first paint to decide whether to render
@@ -1492,7 +1508,7 @@ exports.getNodePedagogy = async (req, res) => {
     // We only want pedagogy + a couple of small siblings; everything else on
     // the document (timestamps, large legacy arrays, etc.) is unnecessary.
     const node = await Model.findById(id)
-      .select("_id title pedagogy batchPedagogy testConfiguration courses")
+      .select("_id title pedagogy batchPedagogy testConfiguration courses moduleId subModuleId topicId")
       .lean();
 
     if (!node) {
@@ -1501,6 +1517,12 @@ exports.getNodePedagogy = async (req, res) => {
         message: `${type} not found`,
       });
     }
+
+    const held = await heldForCaller(req.user, node.courses);
+    if (nodeLine(node).some((ref) => held.has(String(ref)))) {
+      return res.status(403).json({ success: false, message: "This is waiting for approval and is not available yet." });
+    }
+    dropHeldFromNode(node, held);
 
     // ── Resources by Batch ─────────────────────────────────────────────────
     // This is the endpoint the Resources page hits every time the user picks a
@@ -1511,8 +1533,11 @@ exports.getNodePedagogy = async (req, res) => {
     // `scopeNodePedagogy` also DELETES `batchPedagogy` from the response, so
     // no other batch's material reaches the client at all.
     const course = await CourseStructure.findById(node.courses)
-      .select("batchResources batchAndParticipants batch skillingBatches batches")
+      .select("batchResources batchAndParticipants batch skillingBatches batches accessControl")
       .lean();
+
+    const closed = await require("../../../utils/courseAccess").closedForUser(req.user, course);
+    if (closed) return res.status(403).json(closed);
 
     if (course) {
       const requestedBatch = req.query.batchId || req.query.batchName;
@@ -1542,7 +1567,7 @@ exports.getNodePedagogy = async (req, res) => {
     const exerciseVisibleToCaller = (ex) => {
       const wf = ex?.approvalWorkflow;
       if (!wf || !Array.isArray(wf.steps) || wf.steps.length === 0) return true;
-      if (wf.studentVisible) return true;
+      if (wf.studentVisible || isStudentView()) return true;
       if (gateEmail && ex.createdBy && ex.createdBy === gateEmail) return true;
       if (!gateRoleId) return false;
       const step = wf.steps[(wf.currentStep || 1) - 1];
@@ -2015,7 +2040,9 @@ exports.studentDashboardAnalyticsOptimized = async (req, res) => {
     const mine = req.query.mine === '1' || req.query.mine === 'true';
     // Courses hidden from trainers and students stay off their dashboard.
     const courseMatch = { institution, ...(await require('../../../utils/courseVisibility').hiddenCourseFilter(req.user)) };
-    if (mine) {
+    // Student View: a trainer's roster courses as above; a role on no roster
+    // (admin, coordinator, POC…) has every course it can see.
+    if (mine && !(isStudentView() && !isTrainerRoleName(await roleNameOf(req.user)))) {
       const enrolled = await CourseStructure.find({
         institution,
         'batchAndParticipants.users.user': req.user._id,
@@ -2064,20 +2091,24 @@ exports.studentDashboardAnalyticsOptimized = async (req, res) => {
     const courseIds = courses.map(course => course._id.toString());
 
     // Get all module IDs for these courses with ALL fields
-    const allModules = await Module1.find({ courses: { $in: courseIds } })
+    // What is still waiting for approval is left out for students, counts
+    // included (Course Setup › Approvals).
+    const held = await heldForCaller(req.user, courseIds);
+    const notHeld = (node) => !held.has(String(node._id));
+    const allModules = (await Module1.find({ courses: { $in: courseIds } })
       .select('-__v -createdAt -updatedAt')
-      .lean();
+      .lean()).filter(notHeld);
 
     // Extract module IDs
     const moduleIds = allModules.map(module => module._id.toString());
 
     // Get all submodules for these modules with ALL fields
-    const allSubModules = await SubModule1.find({ moduleId: { $in: moduleIds } })
+    const allSubModules = (await SubModule1.find({ moduleId: { $in: moduleIds } })
       .select('-__v -createdAt -updatedAt')
-      .lean();
+      .lean()).filter(notHeld);
 
     // Get all topics for these modules and submodules with ALL fields
-    const [allTopics, allParticipants] = await Promise.all([
+    const [foundTopics, allParticipants] = await Promise.all([
       Topic1.find({
         $or: [
           { moduleId: { $in: moduleIds } },
@@ -2088,14 +2119,16 @@ exports.studentDashboardAnalyticsOptimized = async (req, res) => {
         .lean(),
       participantsPromise
     ]);
+    const allTopics = foundTopics.filter(notHeld);
 
     // Subtopics scoped to the topics just fetched — the same `topicId` match
     // the per-course assembly below applies. (This used to be an unfiltered
     // SubTopic1.find() that pulled every subtopic in the database, across
     // institutions, only to discard the foreign ones in memory.)
-    const allSubTopics = await SubTopic1.find({ topicId: { $in: allTopics.map(t => t._id) } })
+    const allSubTopics = (await SubTopic1.find({ topicId: { $in: allTopics.map(t => t._id) } })
       .select('-__v -createdAt -updatedAt')
-      .lean();
+      .lean()).filter(notHeld);
+    if (held.size) [allModules, allSubModules, allTopics, allSubTopics].flat().forEach((node) => dropHeldFromNode(node, held));
 
     // ── Approval gating (server-side) ──────────────────────────────────────
     // Students must not receive exercises that are still in the approval
@@ -3150,6 +3183,19 @@ exports.duplicateCourseHierarchy = async (req, res) => {
       });
     }
 
+    // The copies are new structure of the target course: held back for approval
+    // when it asks for that.
+    const createNode = (Model, nodeType, fields) => {
+      const node = new Model(fields);
+      return saveWithApproval({
+        courseId: newCourseId,
+        kind: "structure",
+        title: "Course structure",
+        refs: [{ refId: String(node._id), nodeType, title: node.title }],
+        user: req.user,
+      }, () => node.save());
+    };
+
     // 🔹 ID Maps
     const moduleIdMap = new Map();
     const subModuleIdMap = new Map();
@@ -3177,7 +3223,7 @@ exports.duplicateCourseHierarchy = async (req, res) => {
         .lean();
       const nextModuleIndex = lastModule ? lastModule.index + 1 : 1;
 
-      const newModule = await Module1.create({
+      const newModule = await createNode(Module1, "module", {
         institution: institutionId || mod.institution,
         courses: newCourseId,
         title: mod.title,
@@ -3205,7 +3251,7 @@ exports.duplicateCourseHierarchy = async (req, res) => {
             .lean();
           const nextSubIndex = lastSubModule ? lastSubModule.index + 1 : 1;
 
-          const newSubModule = await SubModule1.create({
+          const newSubModule = await createNode(SubModule1, "submodule", {
             institution: institutionId || sub.institution,
             courses: newCourseId,
             moduleId: newModule._id,
@@ -3233,7 +3279,7 @@ exports.duplicateCourseHierarchy = async (req, res) => {
                 .lean();
               const nextTopicIndex = lastTopic ? lastTopic.index + 1 : 1;
 
-              const newTopic = await Topic1.create({
+              const newTopic = await createNode(Topic1, "topic", {
                 institution: institutionId || topic.institution,
                 courses: newCourseId,
                 moduleId: newModule._id,
@@ -3262,7 +3308,7 @@ exports.duplicateCourseHierarchy = async (req, res) => {
                     .lean();
                   const nextSubTopicIndex = lastSubTopic ? lastSubTopic.index + 1 : 1;
 
-                  const newSubTopic = await SubTopic1.create({
+                  const newSubTopic = await createNode(SubTopic1, "subtopic", {
                     institution: institutionId || st.institution,
                     courses: newCourseId,
                     topicId: newTopic._id,
@@ -3297,7 +3343,7 @@ exports.duplicateCourseHierarchy = async (req, res) => {
             .lean();
           const nextTopicIndex = lastTopic ? lastTopic.index + 1 : 1;
 
-          const newTopic = await Topic1.create({
+          const newTopic = await createNode(Topic1, "topic", {
             institution: institutionId || topic.institution,
             courses: newCourseId,
             moduleId: newModule._id,
@@ -3325,7 +3371,7 @@ exports.duplicateCourseHierarchy = async (req, res) => {
                 .lean();
               const nextSubTopicIndex = lastSubTopic ? lastSubTopic.index + 1 : 1;
 
-              const newSubTopic = await SubTopic1.create({
+              const newSubTopic = await createNode(SubTopic1, "subtopic", {
                 institution: institutionId || st.institution,
                 courses: newCourseId,
                 topicId: newTopic._id,
@@ -3362,6 +3408,9 @@ exports.duplicateCourseHierarchy = async (req, res) => {
     });
   } catch (err) {
     console.error("Error duplicating course hierarchy:", err);
+    if (err.statusCode) {
+      return res.status(err.statusCode).json({ message: [{ key: "error", value: err.message }] });
+    }
     return res.status(500).json({
       message: [{ key: "error", value: "Internal server error" }],
     });
@@ -3983,6 +4032,12 @@ function extractFileNameFromUrl(url) {
 }
 
 exports.updateEntity = async (req, res) => {
+  // Material sent for approval by this request; taken back if it fails.
+  let approval = null;
+  const approvalSent = () => {
+    approval?.sent().catch((e) => console.warn("approval notify failed:", e.message));
+    approval = null;
+  };
   try {
     const { type, id } = req.params;
 
@@ -4044,6 +4099,7 @@ exports.updateEntity = async (req, res) => {
 
     const section = tabType;
     const name = subcategory;
+    const approvalOf = (refId, itemTitle) => resourceApproval(req, entity, type.slice(0, -1), section, name, refId, itemTitle);
 
     // ── Resources by Batch ─────────────────────────────────────────────────
     // `pedagogyRoot` is the I_Do/We_Do/You_Do container this upload belongs
@@ -4211,6 +4267,10 @@ if (isUpdate === 'true' && updateFileId) {
     const isVideo = fileToUpdate.mimetype && fileToUpdate.mimetype.startsWith('video/');
     let videoJobAfterSave = null;
 
+    // New content under an approved name is not approved content. Asked before
+    // the old file is removed, so a refusal leaves everything as it was.
+    approval = await openApproval(approvalOf(file._id, fileToUpdate.name));
+
     try {
       if (isVideo) {
         // Same as a new upload: store the original now, build the
@@ -4365,6 +4425,7 @@ if (isUpdate === 'true' && updateFileId) {
       entity.updatedAt = new Date();
 
       const savedEntity = await entity.save();
+      approvalSent();
       if (videoJobAfterSave) queueVideoRenditions({ ...videoJobAfterSave, type, entityId: entity._id, pedagogyPath, batchId: scopeBatchId, section, name, storageSection });
 
       console.log('✅ File content and metadata updated successfully:', updateFileId);
@@ -4376,6 +4437,7 @@ if (isUpdate === 'true' && updateFileId) {
 
     } catch (processError) {
       console.error('Error during file update:', processError);
+      await approval?.undo();
       return res.status(500).json({
         message: [{ key: "error", value: "Failed to process file update: " + processError.message }]
       });
@@ -4673,6 +4735,7 @@ if (action === 'updateFolder' && folderName) {
 
       await deleteFolderFilesRecursively(result.folder, fullPath);
 
+      const goneRefs = folderRefs(result.folder);
       if (Array.isArray(result.parent)) {
         result.parent.splice(result.index, 1);
       }
@@ -4682,6 +4745,7 @@ if (action === 'updateFolder' && folderName) {
       entity.updatedAt = Date.now();
 
       const updatedEntity = await entity.save();
+      await forgetRefs(goneRefs);
 
       return res.status(200).json({
         message: [{ key: "success", value: `Folder '${folderName}' deleted successfully` }],
@@ -4722,6 +4786,7 @@ if (action === 'updateFolder' && folderName) {
       entity.updatedAt = Date.now();
 
       const updatedEntity = await entity.save();
+      await forgetRefs([updateFileId]);
 
       return res.status(200).json({
         message: [{ key: "success", value: "File deleted successfully" }],
@@ -4809,6 +4874,9 @@ if (action === 'updateFolder' && folderName) {
         targetFolder.files = [];
       }
 
+      const newFileIds = new Map(files.map((f) => [f, new mongoose.Types.ObjectId()]));
+      approval = await openApprovals(files.map((f) => approvalOf(newFileIds.get(f), f.name)));
+
       const videoJobsAfterSave = [];
       for (let file of files) {
         const isVideo = file.mimetype && file.mimetype.startsWith('video/');
@@ -4820,7 +4888,7 @@ if (action === 'updateFolder' && folderName) {
           console.log(`🎬 Storing video: ${file.name} (${file.size} bytes); renditions follow in the background`);
           const originalUrl = await uploadVideoOriginal(file, type, storageSection, name, pathParts);
           const newFile = {
-            _id: new mongoose.Types.ObjectId(),
+            _id: newFileIds.get(file),
             fileName: file.name,
             fileType: file.mimetype,
             fileUrl: new Map([['base', originalUrl]]),
@@ -4910,7 +4978,7 @@ if (action === 'updateFolder' && folderName) {
           }
 
           const newFile = {
-            _id: new mongoose.Types.ObjectId(),
+            _id: newFileIds.get(file),
             fileName: displayFileName(file.name, correctExt),
             fileType: file.mimetype,
             fileUrl: fileUrlMap,
@@ -4946,6 +5014,7 @@ if (action === 'updateFolder' && folderName) {
       entity.updatedAt = new Date();
 
       const savedEntity = await entity.save();
+      approvalSent();
 
       // Renditions are built after the record exists; the reply does not wait.
       videoJobsAfterSave.forEach(j => queueVideoRenditions({ ...j, type, entityId: entity._id, pedagogyPath, batchId: scopeBatchId, section, name, storageSection }));
@@ -5051,7 +5120,7 @@ if (action === 'updateFolder' && folderName) {
       entity.updatedBy = req.user?.email || "roobankr5@gmail.com";
       entity.updatedAt = new Date();
 
-      await entity.save();
+      await saveWithApproval(approvalOf(newFile._id, newFile.fileName), () => entity.save());
 
       return res.status(200).json({
         message: [{ key: "success", value: "URL added successfully" }],
@@ -5072,11 +5141,25 @@ if (action === 'updateFolder' && folderName) {
 
   } catch (err) {
     console.error("Update error:", err);
+    await approval?.undo().catch((e) => console.error("approval undo failed:", e.message));
+    if (err.statusCode) {
+      return res.status(err.statusCode).json({ message: [{ key: "error", value: err.message }] });
+    }
     res.status(500).json({
       message: [{ key: "error", value: "Internal server error: " + err.message }]
     });
   }
 };
+
+/** What openApproval needs for a file, link or page of `entity`. */
+const resourceApproval = (req, entity, nodeType, tabType, subcategory, refId, title) => ({
+  courseId: entity.courses,
+  kind: "resource",
+  title: title || "Untitled",
+  refs: [{ refId: String(refId) }],
+  user: req.user,
+  location: { nodeType, nodeId: String(entity._id), nodeTitle: entity.title || "", tabType, subcategory },
+});
 
 // Helper function to find file in pedagogy structure
 // ── What a file edit must carry over ─────────────────────────────────────────
@@ -5582,10 +5665,10 @@ exports.createPage = async (req, res) => {
     entity.updatedAt = new Date();
 
     // ── 15. Save ──────────────────────────────────────────────────────────────
-    const savedEntity = await entity.save({
-      validateModifiedOnly: true,
-      validateBeforeSave: true,
-    });
+    const savedEntity = await saveWithApproval(
+      resourceApproval(req, entity, type, tabType, subcategory, newPage._id, newPage.title),
+      () => entity.save({ validateModifiedOnly: true, validateBeforeSave: true })
+    );
 
     return res.status(200).json({
       success: true,
@@ -5601,6 +5684,10 @@ exports.createPage = async (req, res) => {
 
   } catch (err) {
     console.error("Create page error:", err);
+
+    if (err.statusCode) {
+      return res.status(err.statusCode).json({ success: false, message: [{ key: "error", value: err.message }] });
+    }
 
     if (err.name === "ValidationError") {
       return res.status(400).json({
@@ -5931,6 +6018,7 @@ exports.deletePage = async (req, res) => {
     entity.updatedAt = new Date();
 
     await entity.save({ validateModifiedOnly: true });
+    await forgetRefs([pageId]);
 
     return res.status(200).json({
       success: true,
@@ -6114,7 +6202,15 @@ exports.updatePage = async (req, res) => {
     entity.updatedBy = req.user?.email || "system";
     entity.updatedAt = new Date();
 
-    await entity.save({ validateModifiedOnly: true });
+    // Changed content goes through approval again; a rename alone does not.
+    const save = () => entity.save({ validateModifiedOnly: true });
+    if (blocks !== undefined || pages || combinedCode || htmlContent) {
+      await saveWithApproval(
+        resourceApproval(req, entity, type, tabType, subcategory, pageId, targetContainer.pages[pageIndex].title), save
+      );
+    } else {
+      await save();
+    }
 
     return res.status(200).json({
       success: true,
@@ -6129,6 +6225,9 @@ exports.updatePage = async (req, res) => {
 
   } catch (err) {
     console.error("Update page error:", err);
+    if (err.statusCode) {
+      return res.status(err.statusCode).json({ success: false, message: [{ key: "error", value: err.message }] });
+    }
     if (err.name === "ValidationError") {
       return res.status(400).json({
         success: false,
@@ -6282,8 +6381,31 @@ async function uploadImageToSupabase(file, folderPath) {
   }
 }
 
+// A class finishes a slide's quiz in the same seconds in which the trainer may be
+// saving the next MCQ, and each of these rewrites the node's whole list of files:
+// of two at once the second was refused (VersionError), so an MCQ was not saved, or
+// a student's finished slide was not counted. Now one after the other, per node,
+// the trainer before the students still waiting.
+const lines = new Map(); // node id -> who waits while one is being saved
+const inTurn = (handler, first = false) => async (req, res) => {
+  const id = String(req.params.id);
+  const line = lines.get(id);
+  if (line) await new Promise((go) => (first ? line.unshift(go) : line.push(go)));
+  else lines.set(id, []);
+  try {
+    return await handler(req, res);
+  } finally {
+    const next = lines.get(id).shift();
+    if (next) next();
+    else lines.delete(id);
+  }
+};
+
+// What an MCQ is about, as the trainer typed it: on the question and on each answer to it
+const topicText = (v) => (typeof v === 'string' ? v.replace(/\s+/g, ' ').trim().slice(0, 100) : '');
+
 // Add MCQ question to a file
-exports.addMCQQuestionToFile = async (req, res) => {
+exports.addMCQQuestionToFile = inTurn(async (req, res) => {
   try {
     const { type, id } = req.params; // type: module/submodule/topic/subtopic
 
@@ -6399,57 +6521,35 @@ exports.addMCQQuestionToFile = async (req, res) => {
         });
       }
 
-      if (!questionData.mcqQuestionOptions || !Array.isArray(questionData.mcqQuestionOptions) || questionData.mcqQuestionOptions.length < 2) {
+      // Its options, pairs, number…: what its type needs
+      const { error, ...answerFields } = mcqTypes.answerFields(mcqTypes.typeOf(questionData), questionData);
+      if (error) {
         return res.status(400).json({
           success: false,
-          message: [{ key: "error", value: `Question ${i + 1}: At least 2 options are required` }]
+          message: [{ key: "error", value: `Question ${i + 1}: ${error}` }]
         });
       }
 
-      if (!questionData.mcqQuestionCorrectAnswers || !Array.isArray(questionData.mcqQuestionCorrectAnswers) || questionData.mcqQuestionCorrectAnswers.length === 0) {
-        return res.status(400).json({
-          success: false,
-          message: [{ key: "error", value: `Question ${i + 1}: At least one correct answer is required` }]
-        });
+      // An option's picture sent as a file
+      for (const [optIndex, option] of answerFields.options.entries()) {
+        const imageFile = req.files?.[`question_${i}_option_${optIndex}_image`];
+        if (!imageFile) continue;
+        try {
+          option.imageUrl = await uploadImageToSupabase(
+            imageFile,
+            `mcq/files/${fileId}/question_${Date.now()}_option_${optIndex}`
+          );
+        } catch (uploadError) {
+          console.error(`Error uploading image for option ${optIndex}:`, uploadError);
+          return res.status(500).json({
+            success: false,
+            message: [{ key: "error", value: `Failed to upload image for option ${optIndex + 1}` }]
+          });
+        }
       }
 
-      // Process options and upload images
-      const formattedOptions = await Promise.all(
-        questionData.mcqQuestionOptions.map(async (opt, optIndex) => {
-          let imageUrl = opt.imageUrl || null;
-
-          // Check if there's an image file uploaded for this option
-          const imageField = `question_${i}_option_${optIndex}_image`;
-          const imageFile = req.files?.[imageField];
-
-          if (imageFile) {
-            try {
-              const uploadedImageUrl = await uploadImageToSupabase(
-                imageFile,
-                `mcq/files/${fileId}/question_${Date.now()}_option_${optIndex}`
-              );
-              imageUrl = uploadedImageUrl;
-            } catch (uploadError) {
-              console.error(`Error uploading image for option ${optIndex}:`, uploadError);
-              return res.status(500).json({
-                success: false,
-                message: [{ key: "error", value: `Failed to upload image for option ${optIndex + 1}` }]
-              });
-            }
-          }
-
-          return {
-            text: opt.text || '',
-            isCorrect: opt.isCorrect || questionData.mcqQuestionCorrectAnswers.includes(opt.text) || false,
-            imageUrl: imageUrl,
-            imageAlignment: opt.imageAlignment || 'left',
-            imageSizePercent: opt.imageSizePercent || 100
-          };
-        })
-      );
-
-      // Process question image if any
-      let questionImageUrl = null;
+      // Process question image if any: its address (the form has uploaded it) or the file itself
+      let questionImageUrl = questionData.questionImageUrl || null;
       const questionImageField = `question_${i}_image`;
       const questionImageFile = req.files?.[questionImageField];
 
@@ -6479,10 +6579,9 @@ exports.addMCQQuestionToFile = async (req, res) => {
         pageNumber: questionData.pageNumber || questionData.videoTimestamp || questionData.timestamp || 0,
         mcqQuestion: {
           questionTitle: questionData.mcqQuestionTitle,
+          topic: topicText(questionData.mcqQuestionTopic) || undefined,
           explanation: questionData.mcqQuestionDescription || '',
-          options: formattedOptions,
-          correctAnswers: questionData.mcqQuestionCorrectAnswers,
-          mcqQuestionType: questionData.mcqQuestionType,
+          ...answerFields,
           mcqQuestionOptionsPerRow: questionData.mcqQuestionOptionsPerRow || 2,
           mcqQuestionRequired: questionData.mcqQuestionRequired !== undefined ? questionData.mcqQuestionRequired : true
         },
@@ -6522,6 +6621,7 @@ exports.addMCQQuestionToFile = async (req, res) => {
 
     // Save the entity
     await entity.save();
+    tellMcqsChanged(fileId);
 
     return res.status(200).json({
       success: true,
@@ -6551,7 +6651,7 @@ exports.addMCQQuestionToFile = async (req, res) => {
       message: [{ key: "error", value: "Internal server error" }]
     });
   }
-};
+}, true);
 
 // ─── getExerciseSubmissionStatus ─────────────────────────────────────────────
 // GET /analytics/exercise-submission-status
@@ -6689,7 +6789,7 @@ exports.getFileMCQQuestions = async (req, res) => {
 };
 
 // ─── UPDATE FILE MCQ QUESTION ─────────────────────────────────────────────────
-exports.updateFileMCQQuestion = async (req, res) => {
+exports.updateFileMCQQuestion = inTurn(async (req, res) => {
   try {
     const { type, id } = req.params;
     let { tabType, subcategory, folderPath, fileId, questionId, questionData } = req.body;
@@ -6726,23 +6826,24 @@ exports.updateFileMCQQuestion = async (req, res) => {
     }
 
     const existing = file.mcqQuestions[qIdx];
-    const updatedOptions = (questionData.mcqQuestionOptions || []).map(opt => ({
-      text: opt.text || '',
-      isCorrect: opt.isCorrect || false,
-      imageUrl: opt.imageUrl || null,
-      imageAlignment: opt.imageAlignment || 'left',
-      imageSizePercent: opt.imageSizePercent || 100,
-    }));
+    // A page opened before MCQs had types sends none: its form makes options to choose from
+    const before = mcqTypes.typeOf(existing.mcqQuestion);
+    const asChoice = ['multiple_select', 'dropdown'].includes(before) ? before : 'multiple_choice';
+    const { error, ...answerFields } = mcqTypes.answerFields(questionData.mcqQuestionType ? mcqTypes.typeOf(questionData) : asChoice, questionData);
+    if (error) return res.status(400).json({ success: false, message: [{ key: 'error', value: error }] });
 
     file.mcqQuestions[qIdx] = {
       ...existing.toObject ? existing.toObject() : existing,
       mcqQuestion: {
         ...((existing.mcqQuestion && existing.mcqQuestion.toObject) ? existing.mcqQuestion.toObject() : existing.mcqQuestion || {}),
         questionTitle: questionData.mcqQuestionTitle || existing.mcqQuestion.questionTitle,
-        explanation: questionData.mcqQuestionDescription || existing.mcqQuestion.explanation || '',
-        options: updatedOptions,
-        correctAnswers: questionData.mcqQuestionCorrectAnswers || existing.mcqQuestion.correctAnswers,
-        mcqQuestionType: questionData.mcqQuestionType || existing.mcqQuestion.mcqQuestionType,
+        topic: topicText(questionData.mcqQuestionTopic) || existing.mcqQuestion.topic,
+        explanation: typeof questionData.mcqQuestionDescription === 'string' ? questionData.mcqQuestionDescription : existing.mcqQuestion.explanation || '',
+        // Empty = the picture was taken away; not sent = as it was
+        ...(typeof questionData.questionImageUrl === 'string'
+          ? { questionImage: questionData.questionImageUrl ? { imageUrl: questionData.questionImageUrl, alignment: 'center', sizePercent: 60 } : undefined }
+          : {}),
+        ...answerFields,
         mcqQuestionOptionsPerRow: questionData.mcqQuestionOptionsPerRow || existing.mcqQuestion.mcqQuestionOptionsPerRow || 2,
         mcqQuestionRequired: questionData.mcqQuestionRequired !== undefined ? questionData.mcqQuestionRequired : existing.mcqQuestion.mcqQuestionRequired,
       },
@@ -6759,16 +6860,17 @@ exports.updateFileMCQQuestion = async (req, res) => {
     }
 
     await entity.save();
+    tellMcqsChanged(fileId);
 
     return res.status(200).json({ success: true, message: [{ key: 'success', value: 'Question updated' }], data: file.mcqQuestions[qIdx] });
   } catch (err) {
     console.error('Error updating file MCQ question:', err);
     return res.status(500).json({ success: false, message: [{ key: 'error', value: err.message }] });
   }
-};
+}, true);
 
 // ─── DELETE FILE MCQ QUESTION ─────────────────────────────────────────────────
-exports.deleteFileMCQQuestion = async (req, res) => {
+exports.deleteFileMCQQuestion = inTurn(async (req, res) => {
   try {
     const { type, id } = req.params;
     let { tabType, subcategory, folderPath, fileId, questionId } = req.body;
@@ -6809,18 +6911,41 @@ exports.deleteFileMCQQuestion = async (req, res) => {
     }
 
     await entity.save();
+    tellMcqsChanged(fileId);
     return res.status(200).json({ success: true, message: [{ key: 'success', value: 'Question deleted' }] });
   } catch (err) {
     console.error('Error deleting file MCQ question:', err);
     return res.status(500).json({ success: false, message: [{ key: 'error', value: err.message }] });
   }
+}, true);
+
+// What a student hands in is kept in their own record of the course. Someone
+// enrolled from the course page has none until the first thing they hand in, and
+// an update of `courses.$` then changes nothing: the answer was lost while the
+// student read "Saved". So it is made here, for the students on the course's roster.
+// → false: not a student of this course, nothing was stored.
+const inCourseRecord = async (user, studentId, courseId, update) => {
+  const _id = new mongoose.Types.ObjectId(studentId);
+  const course = new mongoose.Types.ObjectId(courseId);
+  const write = async () => (await User.updateOne({ _id, 'courses.courseId': course }, update)).matchedCount > 0;
+  if (await write()) return true;
+  if (await isStaffUser(user)) return false;
+  if (!(await CourseStructure.exists({ _id: course, 'batchAndParticipants.users.user': _id }))) return false;
+  // Two answers in the same moment: only one of them makes it
+  await User.updateOne(
+    { _id, 'courses.courseId': { $ne: course } },
+    { $push: { courses: { courseId: course, lastAccessed: new Date() } } }
+  );
+  return write();
 };
+const notInCourse = (res) =>
+  res.status(403).json({ success: false, message: [{ key: 'error', value: 'Not saved: you are not a student of this course' }] });
 
 // ─── UPSERT STUDENT FILE PROGRESS ────────────────────────────────────────────
-exports.upsertStudentFileProgress = async (req, res) => {
+const upsertStudentFileProgress = async (req, res) => {
   try {
     const { type, id } = req.params;
-    let { tabType, subcategory, folderPath, fileId, fileName, highestPageReached, totalPages, attendedPageNumber, courseId, answers } = req.body;
+    let { tabType, subcategory, folderPath, fileId, fileName, highestPageReached, totalPages, attendedPageNumber, courseId, answers, partial } = req.body;
     const studentId = req.user?._id?.toString() || req.user?.id?.toString() || req.body.studentId;
 
     if (typeof folderPath === 'string') {
@@ -6838,13 +6963,29 @@ exports.upsertStudentFileProgress = async (req, res) => {
           pageNumber:     pg,
           questionId:     a.questionId ? new mongoose.Types.ObjectId(a.questionId) : undefined,
           questionTitle:  a.questionTitle || '',
-          selectedChoice: a.selectedChoice || '',
+          topic:          topicText(a.topic),
+          selectedChoice: String(a.selectedChoice || '').slice(0, 10000),
+          ...(Array.isArray(a.given) && { given: mcqTypes.givenOf(a.given) }),
           correctChoice:  a.correctChoice || '',
           isCorrect:      !!a.isCorrect,
           fileName:       fileName || '',
           submittedAt:    new Date(),
         }))
       : [];
+
+    // One answer of a quiz still going on: kept at once, so the trainer's Live
+    // MCQ window counts it. The page counts as attended when the quiz is done.
+    if (partial) {
+      if (!answerRecords.length || !mongoose.Types.ObjectId.isValid(courseId) || !['I_Do', 'We_Do', 'You_Do'].includes(tabType) || !/^[a-f\d]{24}$/i.test(String(fileId))) {
+        return res.status(400).json({ success: false, message: [{ key: 'error', value: 'Missing answers or courseId' }] });
+      }
+      const kept = await inCourseRecord(req.user, studentId, courseId, {
+        $push: { [`courses.$.answers.${tabType}.${fileId}.answers`]: { $each: answerRecords } },
+      });
+      if (!kept) return notInCourse(res);
+      tellAnswered(fileId);
+      return res.status(200).json({ success: true });
+    }
 
     let progressData = {
       fileName:             fileName || '',
@@ -6969,13 +7110,16 @@ exports.upsertStudentFileProgress = async (req, res) => {
             [`${basePath}.answers`]: { $each: answerRecords },
           };
         }
-        await User.updateOne(
-          { _id: new mongoose.Types.ObjectId(studentId), 'courses.courseId': new mongoose.Types.ObjectId(courseId) },
-          updateOps
-        );
+        const kept = await inCourseRecord(req.user, studentId, courseId, updateOps);
+        if (answerRecords.length) {
+          if (!kept) return notInCourse(res);
+          tellAnswered(fileId);
+        }
         console.log('[FileMCQ] lms-users updated:', { studentId, courseId, tabType, fileId, completionPercentage: computedPercentage, attendedPages: computedAttendedPages });
       } catch (lmsErr) {
-        console.warn('[FileMCQ] lms-users write failed (non-fatal):', lmsErr.message);
+        console.warn('[FileMCQ] lms-users write failed:', lmsErr.message);
+        // Answers came with it: the viewer must not say "Saved"
+        if (answerRecords.length) return res.status(500).json({ success: false, message: [{ key: 'error', value: 'The answers could not be saved' }] });
       }
     }
 
@@ -6985,6 +7129,9 @@ exports.upsertStudentFileProgress = async (req, res) => {
     return res.status(500).json({ success: false, message: [{ key: 'error', value: err.message }] });
   }
 };
+// One answer goes straight to the student's own record: no waiting
+const finishInTurn = inTurn(upsertStudentFileProgress);
+exports.upsertStudentFileProgress = (req, res) => (req.body?.partial ? upsertStudentFileProgress : finishInTurn)(req, res);
 
 
 // ─── GET STUDENT FILE PROGRESS ────────────────────────────────────────────────
@@ -7242,14 +7389,28 @@ exports.getStudentFileProgress = async (req, res) => {
     const progress = (file.studentFileProgress || []).find(p => p.studentId === studentId);
 
     // All unique page/slide numbers that have MCQs on this file
+    const questions = (file.mcqQuestions || []).filter(q => q.isActive !== false);
     const allMcqPages = [...new Set(
-      (file.mcqQuestions || [])
-        .filter(q => q.isActive !== false)
+      questions
         .map(q => {
           const raw = q.pageNumber || q.videoTimestamp || q.timestamp || 0;
           return typeof raw === 'number' ? Math.round(raw) : parseInt(String(raw)) || 0;
         })
     )].filter(p => p > 0);
+
+    // The student's viewer (quiz/useFileQuiz.ts) asks each question once, on its
+    // slide: the questions as they are now, and which of them this student has
+    // answered. Without the answers it goes by attemptedPages.
+    const { answersOf, mcqsOf } = require('../fileReportController').helpers;
+    const mcqs = mcqsOf(file);
+    const mine = await answersOf([new mongoose.Types.ObjectId(studentId)], String(entity.courses), tabType, fileId, mcqs)
+      .then(list => list.map(({ questionId, pick, picks, rows, text, correct }) => ({ questionId, pick, picks, rows, text, correct })))
+      .catch(err => { console.warn('[FileMCQ] own answers not read (non-fatal):', err.message); });
+    // The PDF / Word viewer goes by the finished pages. One without a single answer
+    // was finished before answers were kept for this student (inCourseRecord), or its
+    // questions are new since: asked again, as the trainer's window says "Not yet".
+    const answered = mine && new Set(mine.map(a => mcqs.find(q => q.id === a.questionId)?.position));
+    const lost = (page) => answered && allMcqPages.includes(page) && !answered.has(page);
 
     return res.status(200).json({
       success: true,
@@ -7257,11 +7418,13 @@ exports.getStudentFileProgress = async (req, res) => {
         fileName: progress?.fileName || file.fileName || '',
         highestPageReached: progress?.highestPageReached || 0,
         totalPages: progress?.totalPages || 0,
-        attemptedPages: progress?.attemptedPages || [],
+        attemptedPages: (progress?.attemptedPages || []).filter(p => !lost(p)),
         markerAnswers: progress?.markerAnswers || [],   // [{ pageNumber, submittedAt }]
         totalMcqPages: allMcqPages.length,
         allMcqPages,
         completionPercentage: progress?.completionPercentage || 0,
+        questions,
+        mine,
       },
     });
   } catch (err) {

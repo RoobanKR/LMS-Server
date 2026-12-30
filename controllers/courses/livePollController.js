@@ -3,14 +3,15 @@ const { isPocUser } = require("../../utils/pocScope");
 const poll = require("../../utils/livePoll");
 
 // Live poll (see utils/livePoll.js). The trainer's poll window says what it
-// shows (PUT, signed in); phones read and vote without signing in (GET / POST
+// shows (PUT, signed in); phones read and answer without signing in (GET / POST
 // /live-poll/:code) and hear every change on the socket room poll-<code>.
 
 const msg = (value, key = "error") => ({ message: [{ key, value }] });
 
 // Everyone on the poll's page hears a change; with many votes coming in, at
-// most every 300 ms.
+// most every 300 ms. Questions go to every phone whole: once a second.
 const SEND_GAP_MS = 300;
+const LIST_GAP_MS = 1000;
 const sentAt = new Map();
 const waiting = new Map();
 function broadcast(code) {
@@ -21,9 +22,22 @@ function broadcast(code) {
     const s = poll.get(code);
     if (s) global.io.to(`poll-${code}`).emit("poll:state", poll.stateOf(s));
   };
-  const wait = SEND_GAP_MS - (Date.now() - (sentAt.get(code) || 0));
+  const wait = (poll.kindOn(poll.get(code)) === "qna" ? LIST_GAP_MS : SEND_GAP_MS) - (Date.now() - (sentAt.get(code) || 0));
   if (wait <= 0) send();
   else waiting.set(code, setTimeout(send, wait));
+}
+
+// "2 people typing" goes away again when they stop.
+const typing = new Map(); // code -> timer
+function watchTyping(code) {
+  const left = typing.has(code) ? 0 : poll.typingLeft(poll.get(code));
+  if (!left) return;
+  const look = () => {
+    typing.delete(code);
+    broadcast(code);
+    watchTyping(code);
+  };
+  typing.set(code, setTimeout(look, left + 20));
 }
 
 // Phones that left are no longer counted; a trainer's window that went away
@@ -59,23 +73,42 @@ const tooMany = (req) => {
   return h.n > MAX_PER_WINDOW;
 };
 
-// PUT /live-poll  { code, question | null, open, reveal }
+const mayRun = async (user) => {
+  const [staff, poc] = await Promise.all([isStaffUser(user), isPocUser(user)]);
+  return staff && !poc;
+};
+
+// PUT /live-poll  { code, question | null, open, reveal, hide: { word, off } }
 // The trainer's poll window: the question it shows (null: only the QR code),
-// and whether its voting is open and its answer shown.
+// whether its voting is open and its answer shown, and a typed answer to take off
+// the screen (off: false puts it back).
 exports.present = async (req, res) => {
   try {
-    const [staff, poc] = await Promise.all([isStaffUser(req.user), isPocUser(req.user)]);
-    if (!staff || poc) return res.status(403).json(msg("Only trainers and admins can run a poll"));
+    if (!(await mayRun(req.user))) return res.status(403).json(msg("Only trainers and admins can run a poll"));
     const b = req.body || {};
     const s = poll.claim(req.user._id, b.code);
     if (b.question !== undefined) poll.show(s, b.question);
     poll.setFlags(s, { open: b.open, reveal: b.reveal });
+    if (b.hide) poll.hide(s, b.hide);
     broadcast(s.code);
     return res.json({ data: { ...poll.stateOf(s), tallies: poll.tallies(s) } });
   } catch (err) {
     if (err.status === 400) return res.status(400).json(msg(err.message));
     console.error("live poll:", err);
     return res.status(500).json(msg("Could not update the poll"));
+  }
+};
+
+// GET /live-poll — the trainer's own: every typed answer to the question on show, with
+// the names that were given and the ones taken off the screen.
+exports.answers = async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  try {
+    if (!(await mayRun(req.user))) return res.status(403).json(msg("Only trainers and admins can see the answers"));
+    return res.json({ data: { words: poll.answersOf(poll.ownedBy(req.user._id)) } });
+  } catch (err) {
+    console.error("live poll answers:", err);
+    return res.status(500).json(msg("Could not load the answers"));
   }
 };
 
@@ -90,28 +123,56 @@ exports.read = (req, res) => {
   return res.json({ data: poll.stateOf(r.s, String(req.query.device || "")) });
 };
 
-// POST /live-poll/:code/vote  { device, key, option }  (no sign-in)
-exports.vote = (req, res) => {
+// `whyNot`: what the phone says when it didn't go through, by the kind of question
+const fromPhone = (take, whyNot) => (req, res) => {
   res.set("Cache-Control", "no-store");
   if (tooMany(req)) return res.status(429).json(msg("Too many requests, try again in a moment"));
   const code = String(req.params.code || "");
-  const { device, key, option } = req.body || {};
-  const r = poll.CODE_RE.test(code) ? poll.vote(code, device, key, option) : { error: "gone" };
+  const b = req.body || {};
+  const r = poll.CODE_RE.test(code) ? take(code, b) : { error: "gone" };
   if (r.error === "gone") return res.status(404).json(msg("No live poll has this code"));
-  const data = poll.stateOf(r.s, String(device || ""));
+  const data = poll.stateOf(r.s, String(b.device || ""));
   if (r.error) {
-    const why = {
-      device: "Open the poll page again",
-      moved: "That question is over. Here is the one on screen now",
-      closed: "Voting is closed",
-      option: "Pick one of the options",
-      full: "This poll has no room for more votes",
-    }[r.error];
-    return res.status(409).json({ ...msg(why), data });
+    const why = { device: "Open the poll page again", moved: "That question is over. Here is the one on screen now", answered: "You have answered", ...whyNot(poll.kindOn(r.s)) };
+    return res.status(409).json({ ...msg(why[r.error]), data });
   }
   broadcast(code);
   return res.json({ data });
 };
+
+// POST /live-poll/:code/vote  { device, key, option: i | [i] }  (no sign-in)
+// What was picked: an option, or a list of them (utils/pollVotes.js).
+exports.vote = fromPhone((code, b) => poll.vote(code, b.device, b.key, b.option), (kind) => ({
+  closed: "Voting is closed",
+  option: kind === "multiple_select" ? "Pick at least one option" : "Pick one of the options",
+  full: "This poll has no room for more votes",
+}));
+
+// POST /live-poll/:code/word  { device, key, text, name }  (no sign-in)
+// What was typed (utils/pollTexts.js).
+exports.word = fromPhone((code, b) => poll.say(code, b.device, b.key, { text: b.text, name: b.name }), (kind) => ({
+  closed: "Answers are closed",
+  ...(kind === "cloud"
+    ? {
+        empty: "Type a word first",
+        removed: "Your trainer took this word off the screen. Try another one",
+        full: "This word cloud has no room for more words",
+      }
+    : {
+        empty: "Type your question first",
+        removed: "Your trainer took this one off the screen. Try another one",
+        full: "This poll has no room for more questions",
+      }),
+}));
+
+// POST /live-poll/:code/like  { device, key, id, on }  (no sign-in)
+// A question of the others.
+exports.like = fromPhone((code, b) => poll.like(code, b.device, b.key, b.id, b.on !== false), () => ({
+  closed: "Answers are closed",
+  own: "This one is yours",
+  removed: "Your trainer took this one off the screen",
+  full: "This one can't get more likes",
+}));
 
 // Socket: a phone (or the trainer's window) on the poll's page joins its room.
 // Phones say so again every 30 s to stay counted.
@@ -124,6 +185,12 @@ exports.registerLivePollSocket = (socket) => {
     socket.join(`poll-${code}`);
     socket.emit("poll:state", poll.stateOf(r.s, d && d.device !== undefined ? String(d.device) : undefined));
     if (r.fresh) broadcast(code);
+  });
+  socket.on("poll:typing", (d) => {
+    const code = String((d && d.code) || "");
+    if (!poll.CODE_RE.test(code) || !poll.type(code, d.device)) return;
+    broadcast(code);
+    watchTyping(code);
   });
   socket.on("poll:leave", (code) => {
     if (poll.CODE_RE.test(String(code || ""))) socket.leave(`poll-${code}`);

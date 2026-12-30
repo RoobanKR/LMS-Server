@@ -46,6 +46,7 @@ const Topic1 = require("../models/Courses/moduleStructure/topicModal");
 const SubTopic1 = require("../models/Courses/moduleStructure/subTopicModal");
 const ProgramCalendar = require("../models/Courses/ProgramCalendarModel");
 const SessionAllocation = require("../models/Courses/SessionAllocationModel");
+const ApprovalRequest = require("../models/Courses/ApprovalRequestModel");
 const CalendarSchedule = require("../models/Courses/CalendarScheduleModel");
 const StudentAttendance = require("../models/Courses/StudentAttendanceModel");
 const Feedback = require("../models/FeedbackModal");
@@ -66,6 +67,7 @@ const StudentQuestionActivity = require("../models/Courses/moduleStructure/Stude
 const StudentResponse = require("../models/Courses/moduleStructure/StudentResponseSchema");
 const QuestionDraft = require("../models/QuestionDraftModel");
 const OTP = require("../models/OTPModel");
+const PasswordReset = require("../models/PasswordResetModel");
 const NotificationCount = require("../models/NotificationCountModal");
 
 // Client-owned
@@ -196,6 +198,7 @@ function buildDeleteOperations(scope) {
   add("moduleStructures", ModuleStructureDemo, { courses: { $in: courseIds } }, courseIds);
   add("programCalendars", ProgramCalendar, { courseId: { $in: courseIds } }, courseIds);
   add("sessionAllocations", SessionAllocation, { courseId: { $in: courseIds } }, courseIds);
+  add("approvalRequests", ApprovalRequest, { courseId: { $in: courseIds } }, courseIds);
   add("calendarSchedules", CalendarSchedule, { courseId: { $in: courseIds } }, courseIds);
   add("participantGroups", CourseGroup, { course: { $in: courseIds } }, courseIds);
   add("glossaries", Glossary, { courseId: { $in: courseIds } }, courseIds);
@@ -241,6 +244,7 @@ function buildDeleteOperations(scope) {
   add("studentResponses", StudentResponse, { student: { $in: userIds } }, userIds);
   add("questionDrafts", QuestionDraft, { userId: { $in: userIds } }, userIds);
   add("otps", OTP, { userId: { $in: userIds } }, userIds);
+  add("passwordResets", PasswordReset, { userId: { $in: userIds } }, userIds);
   add("notifications", NotificationCount, { userId: { $in: userIds } }, userIds);
 
   // ── The client's own records, last ─────────────────────────────────────

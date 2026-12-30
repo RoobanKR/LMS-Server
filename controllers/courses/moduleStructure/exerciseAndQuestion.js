@@ -17,6 +17,7 @@ const QuestionBank = require("../../../models/Courses/QuestionbankModal");
 const {
   resolveCourseId,
   buildInitialApprovalWorkflow,
+  withCurrentRound,
   canUserActOnStep,
   isStudentRequester,
   isExerciseStudentVisible,
@@ -24,6 +25,8 @@ const {
   notifyApproversForStep,
   notifySingleUser,
 } = require("../../../utils/approvalWorkflow");
+const { exerciseNeedsApproval, anyHeld } = require("../../../utils/courseApproval");
+const { fetchWaitingExerciseNodes } = require("../../../utils/waitingExerciseNodes");
 // Resources by Batch. We Do assignments and You Do assessments live in the
 // same pedagogy maps as I Do resources, so they obey the same rule: a shared
 // element sits on the course-level `pedagogy`, a batch-wise one on that
@@ -698,6 +701,11 @@ exports.getExerciseById = async (req, res) => {
         }]
       });
     }
+    if (requesterIsStudent && await anyHeld([foundEntity?.id])) {
+      return res.status(403).json({
+        message: [{ key: "error", value: "This topic is awaiting approval and is not yet available." }]
+      });
+    }
 
     // Languages = the node's skills now, not the ones copied onto the test
     // when it was made (utils/nodeSkills.js). foundExercise is a plain copy.
@@ -1253,6 +1261,10 @@ exports.addExercise = async (req, res) => {
     const availabilityPeriodData = buildAvailabilityPeriod(availPeriod);
 
     // ── Build approvalWorkflow (snapshot from course hierarchy) ───────────
+    // Course Setup › Approvals can ask for it whatever the trainer chose.
+    if (await exerciseNeedsApproval(resolveCourseId(entity), tabType, subcategory)) {
+      availabilityPeriodData.requiresAdminApproval = true;
+    }
     let approvalWorkflowData = null;
     if (availabilityPeriodData.requiresAdminApproval) {
       const courseIdForWorkflow = resolveCourseId(entity);
@@ -1990,6 +2002,12 @@ exports.updateExercise = async (req, res) => {
         ap.requiresAdminApproval = parsedAvailPeriod.requiresAdminApproval !== undefined
           ? !!parsedAvailPeriod.requiresAdminApproval
           : !!existAvail.requiresAdminApproval;
+        // Can't be switched off where the course asks for it. An exercise that
+        // never had approval is left as it is.
+        if (existAvail.requiresAdminApproval && !ap.requiresAdminApproval
+          && await exerciseNeedsApproval(resolveCourseId(entity), tabType, subcategory)) {
+          ap.requiresAdminApproval = true;
+        }
         // Approval scope — locked once a workflow exists, otherwise editable.
         const incomingScope = parsedAvailPeriod.approvalScope === 'settings_and_questions'
           ? 'settings_and_questions'
@@ -2005,7 +2023,11 @@ exports.updateExercise = async (req, res) => {
         if (nextApproval && !prevApproval) {
           // off → on: snapshot a new workflow from the course hierarchy
           const courseIdForWorkflow = resolveCourseId(entity);
-          const wf = await buildInitialApprovalWorkflow(courseIdForWorkflow);
+          const wf = await buildInitialApprovalWorkflow(courseIdForWorkflow, {
+            userId: req.user?._id || req.user?.id || null,
+            name: [req.user?.firstName, req.user?.lastName].filter(Boolean).join(" ") || req.user?.email || "Trainer",
+            email: req.user?.email || "",
+          });
           if (!wf) {
             return res.status(400).json({
               message: [{
@@ -2364,6 +2386,12 @@ exports.getExercises = async (req, res) => {
     if (!entity) {
       return res.status(404).json({
         message: [{ key: "error", value: `${type} not found` }]
+      });
+    }
+    // The module / topic itself is still waiting for approval.
+    if (await isStudentRequester(req.user) && await anyHeld([id])) {
+      return res.status(403).json({
+        message: [{ key: "error", value: "This topic is awaiting approval and is not yet available." }]
       });
     }
     // ── Resources by Batch ───────────────────────────────────────────────
@@ -9802,6 +9830,10 @@ exports.addYouDoExercise = async (req, res) => {
     // ── Build approvalWorkflow (when staff turned on Requires Approval) ────
     // Snapshot the parent course's approvalHierarchy.steps so subsequent
     // changes to the course-level template don't disrupt this assessment.
+    // Course Setup › Approvals can ask for it whatever the trainer chose.
+    if (await exerciseNeedsApproval(resolveCourseId(entity), tabType, subcategory)) {
+      availabilityPeriodData.requiresAdminApproval = true;
+    }
     let approvalWorkflowData = null;
     if (availabilityPeriodData.requiresAdminApproval) {
       const courseIdForWorkflow = resolveCourseId(entity);
@@ -10521,6 +10553,12 @@ exports.updateYouDoExercise = async (req, res) => {
         ap.requiresAdminApproval = parsedAvailPeriod.requiresAdminApproval !== undefined
           ? !!parsedAvailPeriod.requiresAdminApproval
           : !!existAvail.requiresAdminApproval;
+        // Can't be switched off where the course asks for it. An exercise that
+        // never had approval is left as it is.
+        if (existAvail.requiresAdminApproval && !ap.requiresAdminApproval
+          && await exerciseNeedsApproval(resolveCourseId(entity), tabType, subcategory)) {
+          ap.requiresAdminApproval = true;
+        }
         const incomingScope = parsedAvailPeriod.approvalScope === 'settings_and_questions'
           ? 'settings_and_questions'
           : parsedAvailPeriod.approvalScope === 'settings'
@@ -10534,7 +10572,11 @@ exports.updateYouDoExercise = async (req, res) => {
         const nextApproval = !!ap.requiresAdminApproval;
         if (nextApproval && !prevApproval) {
           const courseIdForWorkflow = resolveCourseId(entity);
-          const wf = await buildInitialApprovalWorkflow(courseIdForWorkflow);
+          const wf = await buildInitialApprovalWorkflow(courseIdForWorkflow, {
+            userId: req.user?._id || req.user?.id || null,
+            name: [req.user?.firstName, req.user?.lastName].filter(Boolean).join(" ") || req.user?.email || "Trainer",
+            email: req.user?.email || "",
+          });
           if (!wf) {
             return res.status(400).json({
               message: [{
@@ -10744,6 +10786,12 @@ exports.getYouDoExercises = async (req, res) => {
     if (!entity) {
       return res.status(404).json({
         message: [{ key: "error", value: `${type} not found` }]
+      });
+    }
+    // The module / topic itself is still waiting for approval.
+    if (await isStudentRequester(req.user) && await anyHeld([id])) {
+      return res.status(403).json({
+        message: [{ key: "error", value: "This topic is awaiting approval and is not yet available." }]
       });
     }
     // ── Resources by Batch ───────────────────────────────────────────────
@@ -11116,10 +11164,7 @@ exports.listPendingApprovals = async (req, res) => {
     // stays modules → submodules → topics → subtopics.
     const docLists = await Promise.all(
       collections.map(({ Model }) =>
-        Model.find(
-          { institution: req.user.institution },
-          { _id: 1, name: 1, courses: 1, 'pedagogy.We_Do': 1, 'pedagogy.You_Do': 1, batchPedagogy: 1 },
-        ).lean()
+        fetchWaitingExerciseNodes(Model, req.user.institution)
       )
     );
 
@@ -11341,6 +11386,9 @@ exports.approveExerciseStep = async (req, res) => {
       }
     }
 
+    // Their own rejection stays on record next to this approval.
+    if (isOverridingReject) wf.pastRounds = withCurrentRound(wf);
+
     currentStep.status = 'approved';
     currentStep.decidedBy = req.user._id || req.user.id;
     currentStep.decidedAt = new Date();
@@ -11402,6 +11450,29 @@ exports.approveExerciseStep = async (req, res) => {
         exerciseName: exercise.exerciseInformation?.exerciseName,
         exerciseId: exercise._id,
       }).catch((e) => console.warn('notifyApproversForStep failed:', e.message));
+    } else {
+      // Final approval: tell the person who made it.
+      const itemName = exercise.exerciseInformation?.exerciseName || 'Your exercise';
+      const text = `${itemName} in ${courseDoc?.courseName || 'the course'} is approved. Students can see it now.`;
+      const query = new URLSearchParams({
+        courseId: String(courseIdForNotify), nodeId: String(entity._id), activeTab: tabKey,
+        activeSubcategory: subcategory, highlightExerciseId: String(exercise._id),
+      });
+      notifySingleUser({
+        userId: wf.initiatedByUserId || null,
+        email: wf.initiatedByEmail || exercise.createdBy,
+        title: 'Approved',
+        message: text,
+        type: 'success',
+        subject: `Approved: ${itemName}`,
+        body: `<p>${text.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]))}</p>`,
+        metadata: {
+          kind: 'approval_approved',
+          courseId: String(courseIdForNotify),
+          exerciseId: String(exercise._id),
+          redirectUrl: `/lms/pages/courses/uploadcourseresources?${query}`,
+        },
+      }).catch((e) => console.warn('notifySingleUser failed:', e.message));
     }
     // On final approval the students are told by the node model's save hook
     // (utils/assignmentStudentNotify.js) — We Do and You Do alike: the save
@@ -11482,6 +11553,8 @@ exports.rejectExerciseStep = async (req, res) => {
     if (!gate.ok) {
       return res.status(403).json({ message: [{ key: 'error', value: gate.reason }] });
     }
+
+    if (rejectedAndEdited) wf.pastRounds = withCurrentRound(wf);
 
     currentStep.status = 'rejected';
     currentStep.decidedBy = req.user._id || req.user.id;
@@ -11617,6 +11690,20 @@ exports.resubmitExerciseForApproval = async (req, res) => {
     if (!callerEmail || callerEmail !== exercise.createdBy) {
       return res.status(403).json({ message: [{ key: 'error', value: 'Only the exercise creator can resubmit for approval.' }] });
     }
+
+    // Only questions were rejected, not the step: on record it is the step's
+    // approver who sent it back.
+    const openStep = wf.steps?.[(wf.currentStep || 1) - 1];
+    if (wf.overallStatus !== 'rejected' && openStep) {
+      const rejectedQuestions = exercise.questions.filter((q) => q?.approval?.status === 'rejected');
+      const { decidedBy, decidedAt } = rejectedQuestions[rejectedQuestions.length - 1].approval;
+      Object.assign(openStep, {
+        status: 'rejected', decidedBy, decidedAt: decidedAt || new Date(),
+        comment: rejectedQuestions.map((q) => q.approval.rejectionMessage).filter(Boolean).join('; '),
+      });
+      wf.overallStatus = 'rejected';
+    }
+    wf.pastRounds = withCurrentRound(wf);
 
     // Reset every step so the chain runs fresh; step 1 = pending, rest = waiting.
     (wf.steps || []).forEach((s, i) => {

@@ -1445,12 +1445,13 @@ const normalizeResourceConfig = (cfg) => {
       aiSummary: Boolean(v.aiSummary),
       notes: Boolean(v.notes),
       whiteboard: (k === "ppt" || k === "pdf") && v.whiteboard === true,
+      privateHelp: v.privateHelp === true,
       allowedFormats: cleanStrArray(v.allowedFormats),
     };
   });
   SIMPLE_RESOURCE_KEYS.forEach((k) => {
     const v = src[k] && typeof src[k] === "object" ? src[k] : {};
-    out[k] = { enabled: Boolean(v.enabled) };
+    out[k] = { enabled: Boolean(v.enabled), ...(k === "url" ? { privateHelp: v.privateHelp === true } : {}) };
   });
   return out;
 };

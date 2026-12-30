@@ -19,6 +19,7 @@ const { roleNamesOf } = require("../utils/pocScope");
 const { isStudentUser } = require("../utils/batchResources");
 const { isTrainerRoleName } = require("../utils/courseVisibility");
 const socketIO = require("../utils/socket");
+const { FILE_TYPES, MAX_FILE_BYTES } = require("../utils/shareableFiles");
 const path = require("path");
 const crypto = require("crypto");
 const {
@@ -282,16 +283,6 @@ const canPostIn = (access) => !(access.group && access.scope.student && access.s
 // Reactions offered on a message (the composer's emoji picker is free text).
 const REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "🙏", "🎉", "✅"];
 const MAX_ATTACHMENTS = 10;
-const MAX_FILE_BYTES = 25 * 1024 * 1024;
-// Files served back from the API origin: no html/svg/xml, which a browser
-// would run there.
-const FILE_TYPES = new Set([
-  "jpg", "jpeg", "png", "gif", "webp", "bmp",
-  "pdf", "doc", "docx", "xls", "xlsx", "csv", "ppt", "pptx", "txt", "md", "rtf", "odt", "ods", "odp",
-  "zip", "rar", "7z",
-  "java", "py", "c", "cpp", "h", "hpp", "cs", "js", "jsx", "ts", "tsx", "json", "sql", "css", "ipynb", "go", "kt", "rb", "php",
-  "mp3", "mp4", "webm",
-]);
 const chatFolder = (conv) => `people-chat/${idOf(conv)}/`;
 const URL_RE = /https?:\/\/[^\s<>"'`)\]]+/g;
 

@@ -28,6 +28,8 @@ function isStudentLike(user) {
   // Unauth reader → treat as student. Better a stripped false-negative for a
   // trainer viewing via anon than leaking hidden fields to the public.
   if (!user) return true;
+  // Staff checking their work as a student see what the student gets.
+  if (require('../utils/studentView').isStudentView()) return true;
   const raw = user.role;
   if (!raw) return true;
   // userAuthOptional populates role, so we expect an object with roleValue.

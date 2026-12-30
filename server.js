@@ -1,5 +1,7 @@
 const express = require("express");
 const connectDB = require("./config/db");
+// Before the routes: it guards the storage and mail modules they load.
+const studentView = require("./utils/studentView");
 const cors = require("cors");
 const compression = require("compression");
 const app = express();
@@ -64,6 +66,7 @@ const strictModeRoutes = require('./routes/courses/strictModeRoutes');
 const livePollRoutes = require('./routes/courses/livePollRoutes');
 const slideToolRoutes = require('./routes/courses/slideToolRoutes');
 const { registerLivePollSocket } = require('./controllers/courses/livePollController');
+const { registerFileAnswersSocket } = require('./utils/fileAnswers');
 const { registerWhiteboardSocket } = require('./controllers/courses/whiteboardController');
 const testYourSkillsRoutes = require('./routes/courses/moduleStructure/testYourSkillsRoutes');
 const retestRoutes = require('./routes/courses/moduleStructure/retestRoutes');
@@ -77,6 +80,7 @@ const { startAttendanceMissingCron } = require("./cron/attendanceMissingNotify")
 
 const programCalendarRoutes = require("./routes/courses/programCalendarRoutes");
 const sessionAllocationRoutes = require("./routes/courses/sessionAllocationRoutes");
+const approvalRequestRoutes = require("./routes/courses/approvalRequestRoutes");
 const moduleAssessmentRoutes = require("./routes/courses/moduleAssessmentRoutes");
 const instituteHolidayCalendarRoutes = require("./routes/instituteHolidayCalendarRoutes");
 const degreeAndDepartmentRoutes = require("./routes/dynamicContent/degreeAndDepartmentRoutes");
@@ -154,6 +158,8 @@ app.use('/api/code-files', (req, res, next) => codeFilesJson(req, res, (err) => 
 // 64 KB, checked in exerciseAndQuestion.js) and the update call sends the
 // question twice (nested and top level), which can pass the 100 KB default.
 app.use(['/question-add', '/question-update', '/api/db'], express.json({ limit: '1mb' }));
+// A whiteboard drawing saved as a teacher note (boardNoteController.js)
+app.use('/board-notes', express.json({ limit: '16mb' }));
 app.use(express.json({ extended: false }));
 // Allowed browser origins. The built-in list is the Vercel deployments plus
 // local dev; CORS_ORIGINS adds any others (comma-separated) so a new host does
@@ -249,6 +255,8 @@ io.use((socket, next) => {
   }
 });
 
+studentView.attachSocket(io);
+
 io.on('connection', (socket) => {
   if (socket.userId) {
     console.log(`User connected: ${socket.userId}`);
@@ -269,6 +277,9 @@ io.on('connection', (socket) => {
 
   // ── Live poll: the vote page and the trainer's poll window (poll-<code>) ──
   registerLivePollSocket(socket);
+
+  // ── Live MCQ window: a student answered a question of this file ──────────
+  registerFileAnswersSocket(socket);
 
   // ── Whiteboard: the trainer's drawing on a slide / page, live to the class ──
   registerWhiteboardSocket(socket);
@@ -327,6 +338,9 @@ io.on('connection', (socket) => {
 });
 
 // ─── Routes ───────────────────────────────────────────────────────────────────
+// Staff checking their work as a student: the routes run, nothing is stored.
+app.use(studentView.studentViewRequests);
+
 app.get("/", (req, res) => res.send("API Running"));
 
 app.use("/", institutionRoutes);
@@ -378,6 +392,7 @@ app.use('/', feedbackRoutes);
 app.use('/', peopleChatRoutes);
 app.use("/", programCalendarRoutes);
 app.use("/", sessionAllocationRoutes);
+app.use("/", approvalRequestRoutes);
 app.use("/", moduleAssessmentRoutes);
 app.use("/", instituteHolidayCalendarRoutes);
 app.use("/", degreeAndDepartmentRoutes);

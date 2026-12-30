@@ -1,6 +1,8 @@
 const mongoose = require("mongoose");
 const SlidePoll = require("../../models/Courses/SlidePollModel");
 const { isStaffUser } = require("../../utils/staffAccess");
+const { answerFields, typeOf } = require("../../utils/mcqTypes");
+const { KINDS: PICKED } = require("../../utils/pollVotes");
 
 // "Create Poll" on a slide, page or moment of a video (see SlidePollModel.js).
 // Trainers and admins only, reading too: a student never gets a poll here.
@@ -9,23 +11,33 @@ const msg = (value, key = "error") => ({ message: [{ key, value }] });
 const str = (v) => (v == null ? "" : String(v));
 const FILE_TYPES = ["ppt", "pdf", "video", "word"];
 const MAX_QUESTIONS = 50;
-const MAX_OPTIONS = 10; // as many as the vote page takes (utils/livePoll.js)
+const MAX_OPTIONS = 26; // as many as the vote page takes (utils/pollVotes.js)
+const list = (v) => (Array.isArray(v) ? v : []).slice(0, MAX_OPTIONS);
 
-// One question in the shape of a file MCQ, or null when it can't be voted on.
-const cleanQuestion = (q) => {
+// Polls that only ask: nothing to choose from, no right answer
+const ASKS = { __proto__: null, cloud: "word cloud", qna: "Q&A" };
+
+// One question in the shape of a file MCQ → { question }, or { error } when it can't
+// be answered. Of the MCQ types a poll has the ones with options, and needs no right one.
+function cleanQuestion(q) {
   const inner = q?.mcqQuestion || {};
-  const options = (Array.isArray(inner.options) ? inner.options : [])
-    .map((o) => ({ text: str(o?.text).trim(), isCorrect: !!o?.isCorrect, ...(o?.imageUrl ? { imageUrl: str(o.imageUrl) } : {}) }))
-    .filter((o) => o.text || o.imageUrl)
-    .slice(0, MAX_OPTIONS);
-  const questionTitle = str(inner.questionTitle).slice(0, 20000);
-  if (!questionTitle.trim() || options.length < 2) return null;
+  const asks = ASKS[str(q?.kind)];
+  const image = str(inner.questionImageUrl);
+  const asked = { questionTitle: str(inner.questionTitle).slice(0, 20000), ...(/^https?:\/\//i.test(image) && image.length <= 2000 ? { questionImageUrl: image } : {}) };
+  if (!asked.questionTitle.trim()) return { error: `Every ${asks || "poll question"} needs its ${asks ? "question" : "text"}` };
   const id = str(q._id);
-  return {
-    _id: mongoose.Types.ObjectId.isValid(id) ? id : new mongoose.Types.ObjectId().toString(),
-    mcqQuestion: { questionTitle, explanation: str(inner.explanation).slice(0, 20000), options },
-  };
-};
+  const _id = mongoose.Types.ObjectId.isValid(id) ? id : new mongoose.Types.ObjectId().toString();
+  if (asks) return { question: { _id, kind: q.kind, mcqQuestion: { ...asked, options: [] } } };
+
+  const type = PICKED.has(typeOf(inner)) ? typeOf(inner) : "multiple_choice";
+  const { error, ...answers } = answerFields(type, {
+    ...inner,
+    mcqQuestionCorrectAnswers: [],
+    mcqQuestionOptions: list(inner.options || inner.mcqQuestionOptions).map((o) => ({ ...o, text: str(o?.text).trim() })).filter((o) => o.text || o.imageUrl),
+  }, true);
+  if (error) return { error: `A poll question is not complete: ${error}` };
+  return { question: { _id, mcqQuestion: { ...asked, explanation: str(inner.explanation).slice(0, 20000), ...answers } } };
+}
 
 // GET /slide-polls/:entityType/:entityId?fileId=   — every place of the file with a poll
 exports.listSlidePolls = async (req, res) => {
@@ -54,8 +66,10 @@ exports.saveSlidePoll = async (req, res) => {
       return res.status(400).json(msg("fileId and a slide, page or time are required"));
     }
     if (!Array.isArray(b.questions) || b.questions.length > MAX_QUESTIONS) return res.status(400).json(msg("Bad questions"));
-    const questions = b.questions.map(cleanQuestion);
-    if (questions.includes(null)) return res.status(400).json(msg("Every poll question needs its text and at least 2 options"));
+    const cleaned = b.questions.map(cleanQuestion);
+    const bad = cleaned.find((c) => c.error);
+    if (bad) return res.status(400).json(msg(bad.error));
+    const questions = cleaned.map((c) => c.question);
     const key = { entityId: str(req.params.entityId), fileId, position };
     if (!questions.length) {
       await SlidePoll.deleteOne(key);

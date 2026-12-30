@@ -302,7 +302,9 @@ const canUserActOnStep = async (step, callerUserId, callerRoleId) => {
  * Notify approvers of a step that's now pending: in-app notification + email.
  * Errors per-user are logged but don't abort the chain.
  */
-const notifyApproversForStep = async ({ courseId, courseName, step, exerciseName, exerciseId, isResubmit = false }) => {
+// `redirectUrl` is where the notification opens; without one it is the queue on
+// the Approvals page.
+const notifyApproversForStep = async ({ courseId, courseName, step, exerciseName, exerciseId, isResubmit = false, redirectUrl = "/lms/pages/approvals" }) => {
   if (!step) return;
   // Pass the whole step so findApproversForStep can honour a pinned userId.
   const approvers = await findApproversForStep(courseId, step);
@@ -315,13 +317,13 @@ const notifyApproversForStep = async ({ courseId, courseName, step, exerciseName
     <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
       <h2 style="color: #1f2937;">${headline}</h2>
       <p>Hello,</p>
-      <p>An exercise is ${isResubmit ? "back for your review — the trainer addressed the feedback and re-requested approval" : "awaiting your approval"} as <strong>${step.roleName}</strong> in <strong>${courseName || "the course"}</strong>.</p>
+      <p>This is ${isResubmit ? "back for your review — the feedback was addressed and approval was requested again" : "awaiting your approval"} as <strong>${step.roleName}</strong> in <strong>${courseName || "the course"}</strong>.</p>
       <div style="background:#f9fafb; border-left:4px solid #6366f1; padding:12px 16px; margin:16px 0;">
         <p style="margin:0;"><strong>${exerciseName || "Exercise"}</strong></p>
         <p style="margin:4px 0 0; color:#6b7280; font-size:13px;">Step ${step.order} of the approval chain${isResubmit ? " · Re-request" : ""}</p>
       </div>
-      <p>Open the LMS to review and approve this exercise.</p>
-      <p style="margin-top:20px;"><a href="${baseUrl}" style="background:#4f46e5;color:#fff;padding:10px 18px;border-radius:6px;text-decoration:none;">Open LMS</a></p>
+      <p>Open the LMS to review and approve it.</p>
+      <p style="margin-top:20px;"><a href="${baseUrl}${redirectUrl}" style="background:#4f46e5;color:#fff;padding:10px 18px;border-radius:6px;text-decoration:none;">Open LMS</a></p>
       <p style="color:#9ca3af; font-size:12px; margin-top:24px;">If you're not the right approver, you can ignore this message — another approver in your role will receive the same notification.</p>
     </div>
   `;
@@ -348,7 +350,7 @@ const notifyApproversForStep = async ({ courseId, courseName, step, exerciseName
               // Lets the notification list / bell filter and open it: the
               // approver's queue lives on the shared Approvals page.
               ["kind", "approval_request"],
-              ["redirectUrl", "/lms/pages/approvals"],
+              ["redirectUrl", redirectUrl],
             ]),
           });
         }
@@ -437,11 +439,35 @@ const notifySingleUser = async ({ userId, email, title, message, type = "info", 
   }
 };
 
+/**
+ * The past rounds of an approval with the current one added — to be stored
+ * just before its steps are started over, so the decisions made stay on
+ * record. A round nobody decided on is not worth keeping.
+ *
+ * Takes an Approval-Request or an exercise's approvalWorkflow; both are stored
+ * in the Approval-Request's field names.
+ */
+const withCurrentRound = (approval) => {
+  const past = Array.from(approval.pastRounds || []);
+  const steps = Array.from(approval.steps || [], (s) => (typeof s.toObject === "function" ? s.toObject() : { ...s }));
+  if (!steps.some((s) => s.decidedAt)) return past;
+  return [...past, {
+    steps,
+    currentStep: approval.currentStep,
+    overallStatus: approval.overallStatus,
+    submittedBy: approval.submittedBy || approval.initiatedByUserId || null,
+    submittedByName: approval.submittedByName || approval.initiatedByName || "",
+    submittedByEmail: approval.submittedByEmail || approval.initiatedByEmail || "",
+    submittedAt: approval.submittedAt || approval.initiatedAt || null,
+  }];
+};
+
 module.exports = {
   resolveCourseId,
   findDefaultApproverRole,
   getEffectiveHierarchySteps,
   buildInitialApprovalWorkflow,
+  withCurrentRound,
   findApproversForStep,
   canUserActOnStep,
   isStudentRequester,

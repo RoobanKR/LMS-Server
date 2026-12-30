@@ -3,6 +3,7 @@
  
  
 const Topic = require('../../../models/Courses/moduleStructure/topicModal');
+const { saveWithApproval, forgetRefs } = require('../../../utils/courseApproval');
  
 // Create Topic
 exports.createTopic = async (req, res) => {
@@ -17,7 +18,8 @@ exports.createTopic = async (req, res) => {
       duration,
       createdBy,
       level,
-      testConfiguration
+      testConfiguration,
+      isAssessment
     } = req.body;
  
     // Validation
@@ -37,17 +39,28 @@ exports.createTopic = async (req, res) => {
       description,
       duration,
       level,
+      // Course Structure's "Assessment" box.
+      isAssessment: isAssessment === true || isAssessment === "true",
       testConfiguration: testConfiguration || { coreProgram: [], frontend: [], database: [] },
       createdBy: createdBy || req.user.email
     });
  
-    const savedTopic = await newTopic.save();
+    const savedTopic = await saveWithApproval({
+      courseId: newTopic.courses,
+      kind: 'structure',
+      title: 'Course structure',
+      refs: [{ refId: String(newTopic._id), nodeType: 'topic', title: newTopic.title }],
+      user: req.user,
+    }, () => newTopic.save());
  
     return res.status(201).json({
       message: [{ key: 'success', value: 'Topic created successfully' }],
       topic: savedTopic
     });
   } catch (err) {
+    if (err.statusCode) {
+      return res.status(err.statusCode).json({ message: [{ key: 'error', value: err.message }] });
+    }
     console.error("Error creating topic:", err);
     return res.status(500).json({ message: [{ key: 'error', value: 'Internal server error' }] });
   }
@@ -127,6 +140,7 @@ exports.updateTopic = async (req, res) => {
 exports.deleteTopic = async (req, res) => {
   try {
     const deletedTopic = await Topic.findByIdAndDelete(req.params.id);
+    await forgetRefs([req.params.id]);
  
     if (!deletedTopic) {
       return res.status(404).json({ message: [{ key: 'error', value: 'Topic not found' }] });

@@ -142,6 +142,7 @@ const mappingFileResourceSchema = new mongoose.Schema(
     notes: { type: Boolean, default: false },
     // PPT / PDF only
     whiteboard: { type: Boolean, default: false },
+    privateHelp: { type: Boolean, default: false },
     allowedFormats: [{ type: String }],
   },
   { _id: false }
@@ -155,7 +156,7 @@ const mappingResourceConfigSchema = new mongoose.Schema(
     word: mappingFileResourceSchema,
     image: mappingFileResourceSchema,
     zip: mappingFileResourceSchema,
-    url: { enabled: { type: Boolean, default: false } },
+    url: { enabled: { type: Boolean, default: false }, privateHelp: { type: Boolean, default: false } },
     aiChat: { enabled: { type: Boolean, default: false } },
     aiSummary: { enabled: { type: Boolean, default: false } },
     notes: { enabled: { type: Boolean, default: false } },

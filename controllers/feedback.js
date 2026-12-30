@@ -3,6 +3,17 @@ const Feedback = require("../models/FeedbackModal");
 const CourseStructure = require("../models/Courses/courseStructureModal");
 const { isStudentUser } = require("../utils/batchResources");
 const { trialIdsByCourse } = require("../utils/trialUsers");
+const { saveWithApproval, markReady, forgetRefs, heldForCaller, anyHeld } = require("../utils/courseApproval");
+
+// A form can be judged once it has questions and is no longer a draft.
+const isFinished = (feedback) => feedback.isDraft !== true && (feedback.questions || []).length > 0;
+
+// Forms still waiting for approval (Course Setup › Approvals) are left out for
+// students. `user` is whoever userAuthOptional found.
+const withoutHeld = async (feedbacks, user) => {
+    const held = await heldForCaller(user, feedbacks.map((f) => f.courseId));
+    return held.size ? feedbacks.filter((f) => !held.has(String(f._id))) : feedbacks;
+};
 
 // Trial participants (utils/trialUsers) answer feedback like anyone else, but
 // their responses stay out of every feedback report, export, print and average.
@@ -209,7 +220,15 @@ exports.createFeedback = async (req, res) => {
         // Automatically set status based on dates before saving
         newFeedback.applyAutoStatus();
 
-        await newFeedback.save();
+        await saveWithApproval({
+            courseId,
+            kind: "feedback",
+            title: feedbackTitle,
+            refs: [{ refId: String(newFeedback._id) }],
+            user: req.user,
+            // Held from the start, but sent only when there is a form to read.
+            ready: isFinished(newFeedback)
+        }, () => newFeedback.save());
 
         return res.status(201).json({
             message: [{ key: "success", value: "Feedback created successfully" }],
@@ -217,7 +236,7 @@ exports.createFeedback = async (req, res) => {
         });
     } catch (error) {
         console.error("Error creating feedback:", error);
-        return res.status(500).json({ 
+        return res.status(error.statusCode || 500).json({ 
             message: [{ key: "error", value: error.message || "Internal server error" }] 
         });
     }
@@ -352,6 +371,9 @@ exports.updateFeedback = async (req, res) => {
         }
 
         await feedback.save();
+        if (isFinished(feedback)) {
+            markReady("feedback", feedback._id).catch((e) => console.warn("approval notify failed:", e.message));
+        }
 
         return res.status(200).json({
             message: [{ key: "success", value: "Feedback updated successfully" }],
@@ -387,7 +409,7 @@ exports.getAllFeedback = async (req, res) => {
 
         const query = Feedback.find(filter).sort({ createdAt: -1 });
         if (summary) query.select('-studentResponses -questions -statistics');
-        const feedbacks = await query;
+        const feedbacks = await withoutHeld(await query, req.user);
         if (!summary) await hideTrialResponses(feedbacks, req.user?._id);
 
         // A STUDENT sees only the forms written for their own cohort.
@@ -432,7 +454,7 @@ exports.getFeedbackById = async (req, res) => {
         }
 
         const feedback = await Feedback.findById(id);
-        if (!feedback) {
+        if (!feedback || !(await withoutHeld([feedback], req.user)).length) {
             return res.status(404).json({ 
                 message: [{ key: "error", value: "Feedback not found" }] 
             });
@@ -456,10 +478,10 @@ exports.getFeedbackByCourse = async (req, res) => {
     try {
         const { courseId } = req.params;
 
-        const feedbacks = await Feedback.find({ 
+        const feedbacks = await withoutHeld(await Feedback.find({ 
             courseId, 
             isActive: true 
-        }).sort({ createdAt: -1 });
+        }).sort({ createdAt: -1 }), req.user);
         await hideTrialResponses(feedbacks, req.user?._id);
 
         return res.status(200).json({
@@ -496,6 +518,7 @@ exports.deleteFeedback = async (req, res) => {
         }
 
         await Feedback.findByIdAndDelete(id);
+        await forgetRefs([id]);
 
         return res.status(200).json({ 
             message: [{ key: "success", value: "Feedback deleted successfully" }] 
@@ -591,6 +614,12 @@ exports.submitStudentResponse = async (req, res) => {
         if (!feedback) {
             return res.status(404).json({ 
                 message: [{ key: "error", value: "Feedback not found" }] 
+            });
+        }
+
+        if (await anyHeld([feedback._id])) {
+            return res.status(400).json({
+                message: [{ key: "error", value: "This feedback is waiting for approval" }]
             });
         }
 

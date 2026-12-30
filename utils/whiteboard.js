@@ -1,12 +1,16 @@
 // ─── Whiteboard: the trainer's drawing on a PPT / PDF ───────────────────────
 // Course Setup › Resource Type › PPT / PDF › Whiteboard. What a trainer writes
-// on a slide or page (pen, highlighter, shapes, text) and on blank boards,
-// kept for as long as the class lasts, so a student who joins late gets all of
-// it. Who may draw and who sees whose board: whiteboardController.js.
+// (pen, highlighter, shapes, text, photos, attached files) on the whiteboard beside
+// each slide or page, or on the slide itself, kept for as long as the class lasts, so a
+// student who joins late gets all of it. Who may draw and who sees whose board:
+// whiteboardController.js. Photos and files are uploads (boardFileController.js): the
+// drawing holds their address only.
 //
 // Kept in memory, like Strict mode (strictMode.js): there is one server
 // process, and an open viewer sends its drawing again after a restart. Nothing
-// is written to the database.
+// is written to the database here. A drawing the trainer saves as a note is
+// (boardNoteController.js); one only kept for the day stays in their own browser
+// until 8 that night (client whiteboard/localBoards.ts).
 
 // Closed (or silent) this long, the drawing is thrown away. Until then a
 // trainer who opens the file again goes on with it.
@@ -20,9 +24,20 @@ const MAX_NUMBERS = 1500000; // on the whole board
 const MAX_TEXT = 1000;
 const MAX_BOARDS = 30;
 
-const TYPES = ["pen", "hl", "line", "arrow", "rect", "oval", "text"];
-// p12 = slide / page 12, w2 = blank board 2
-const PAGE = /^[pw][1-9]\d{0,3}$/;
+// As in the client's whiteboard/boardStore.ts
+const SHAPES = [
+  "oval", "rect", "round", "tri", "diamond", "hex",
+  "line", "dash", "arc", "elbow", "larrow", "arrow", "arrow2", "carrow",
+  "cyl", "para", "trap", "doc", "bubble", "cloud", "star", "heart",
+];
+const FILES = ["img", "file"];
+const TYPES = new Set(["pen", "hl", "text", ...SHAPES, ...FILES]);
+// Where boardFileController.js puts them: no address of anywhere else gets on a board
+const FILE_PATH = /^board-files\/[a-f\d]{24}\/[\w-][\w.-]{0,180}$/i;
+const MAX_NAME = 200;
+// p12 = on slide / page 12 itself, b12-1 = the first whiteboard of it, w2 = a
+// board that belongs to no slide (Office Online, and before slides had their own)
+const PAGE = /^(?:[pw][1-9]\d{0,3}|b[1-9]\d{0,3}-[1-9]\d?)$/;
 const ID = /^[\w-]{1,32}$/;
 
 // `${courseId}:${fileId}` -> Map<trainer's user id, board>
@@ -35,9 +50,10 @@ const newBoard = (userId, groups) => ({
   rev: 0, // changes so far: a viewer that counted the same has everything
   pages: new Map(), // page -> Map<item id, item>
   numbers: 0,
-  shown: false, // the toolbar is open: the students see it
-  board: 0, // the blank board on show, 0 = the file
-  boards: 0, // how many blank boards there are
+  shown: false, // the whiteboard is open: the students see it
+  sheet: 0, // which of the slide's whiteboards is on show
+  board: 0, // instead of it, a board of no slide; 0 = none
+  boards: 0, // how many of those there are
   place: null, // the slide / page the trainer is on
   activeAt: Date.now(),
   sockets: new Set(),
@@ -57,7 +73,7 @@ const pointsOf = (list, room) => {
 
 // Only what a drawing is made of gets through to the students.
 const cleanItem = (raw) => {
-  if (!raw || !ID.test(raw.id) || !TYPES.includes(raw.t) || !/^#[0-9a-f]{6}$/i.test(raw.c)) return null;
+  if (!raw || !ID.test(raw.id) || !TYPES.has(raw.t) || !/^#[0-9a-f]{6}$/i.test(raw.c)) return null;
   const w = Number(raw.w), z = Number(raw.z);
   const p = pointsOf(raw.p, MAX_POINTS);
   if (!(w > 0 && w <= 200) || !Number.isFinite(z) || !p || p.length < 2) return null;
@@ -65,6 +81,11 @@ const cleanItem = (raw) => {
   if (raw.t === "text") {
     if (typeof raw.s !== "string" || !raw.s.trim()) return null;
     item.s = raw.s.slice(0, MAX_TEXT);
+    if (typeof raw.f === "string" && raw.f && /^b?i?u?$/.test(raw.f)) item.f = raw.f; // bold, italic, underlined
+  } else if (FILES.includes(raw.t)) {
+    if (p.length !== 4 || typeof raw.u !== "string" || !FILE_PATH.test(raw.u)) return null;
+    item.u = raw.u;
+    item.s = String(raw.s ?? "").replace(/\s+/g, " ").trim().slice(0, MAX_NAME) || "File";
   }
   return item;
 };
@@ -97,7 +118,7 @@ const put = (b, page, item) => {
 //   { a: "put",  page, items }           new or changed items
 //   { a: "more", page, id, p }           a stroke goes on
 //   { a: "del",  page, ids }
-//   { a: "view", shown, board, boards, place }
+//   { a: "view", shown, sheet, board, boards, place }
 //   { a: "reset" }                       the viewer sends everything again
 function apply(b, op, now = Date.now()) {
   b.rev += 1;
@@ -113,6 +134,7 @@ function apply(b, op, now = Date.now()) {
     b.shown = op.shown === true;
     b.boards = n(op.boards);
     b.board = Math.min(n(op.board), b.boards);
+    b.sheet = n(op.sheet);
     b.place = PAGE.test(op.place) ? op.place : null;
     return { a: "view", ...viewOf(b) };
   }
@@ -137,7 +159,7 @@ function apply(b, op, now = Date.now()) {
   return null;
 }
 
-const viewOf = (b) => ({ shown: b.shown, board: b.board, boards: b.boards, place: b.place });
+const viewOf = (b) => ({ shown: b.shown, sheet: b.sheet, board: b.board, boards: b.boards, place: b.place });
 
 const stateOf = (b) => ({
   epoch: b.epoch,
@@ -163,6 +185,15 @@ function close(b, socketId, now = Date.now()) {
   b.closedAt = now;
 }
 
+// The trainer closed the whiteboard (Save or Don't save): nothing is left here,
+// unless another of their tabs has it open.
+function forget(key, b) {
+  const boards = files.get(key);
+  if (b.sockets.size || boards?.get(b.userId) !== b) return;
+  boards.delete(b.userId);
+  if (!boards.size) files.delete(key);
+}
+
 // Whose board the students on `groups` (batch ids; none = any) see: a trainer
 // of their batch before an admin who has the file open too, and of two the one
 // who drew last. A board whose viewer is gone counts for `graceMs` more: a
@@ -181,4 +212,12 @@ function sweep(now = Date.now()) {
   }
 }
 
-module.exports = { open, close, apply, stateOf, boardFor, sweep, files, KEEP_MS };
+// A whole drawing to keep as a note (boardNoteController.js), cleaned the same way.
+function cleanDrawing(pages, boards) {
+  const b = newBoard("", null);
+  for (const [page, items] of Object.entries(pages && typeof pages === "object" ? pages : {})) apply(b, { a: "put", page, items });
+  apply(b, { a: "view", boards });
+  return { pages: stateOf(b).pages, boards: b.boards };
+}
+
+module.exports = { cleanDrawing, open, close, forget, apply, stateOf, boardFor, sweep, files, KEEP_MS };

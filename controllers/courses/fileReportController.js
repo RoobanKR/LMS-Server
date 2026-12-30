@@ -6,15 +6,17 @@ const { isStudentParticipant } = require("./moduleStructure/liveDashboard");
 const { isStaffUser } = require("../../utils/staffAccess");
 const { roleNamesOf, normalizeRoleName } = require("../../utils/pocScope");
 const { trialIdsOf } = require("../../utils/trialUsers");
+const { answerSide, readAnswer } = require("../../utils/mcqTypes");
 
 // The report inside a PPT / PDF / Word / video viewer: how the class did on the
 // MCQs and coding exercises of this one file.
 //
-//   GET /file-report/:nodeId?fileId=&tabType=
+//   GET /file-report/:nodeId?fileId=&tabType=&withTrial=
 //
 // It answers with the file's questions, the students they were for, and each
 // student's latest answer / runs; the page (file-report/reportModel.ts) does
-// the counting. Read only.
+// the counting. Read only. The Live MCQ window asks for the trial participants
+// too (`withTrial=1`, as the Live Dashboard does): marked, and never counted.
 //
 // Where things are kept:
 //   MCQ questions   on the file itself (mcqQuestions)
@@ -59,6 +61,12 @@ const inSection = (section, fileId) => {
   return null;
 };
 
+/** The module, sub module, topic or sub topic a file is in, with that tab's content. */
+const loadNode = async (nodeId, tab) =>
+  isId(nodeId) && TABS.includes(tab)
+    ? (await Promise.all(nodeModels().map((M) => M.findById(nodeId).select(`title courses pedagogy.${tab} batchPedagogy`).lean()))).find(Boolean) || null
+    : null;
+
 /** The file, and the batch whose own copy it is ("" = shared by all batches). */
 function findFile(node, tab, fileId) {
   const shared = inSection(node?.pedagogy?.[tab], fileId);
@@ -93,7 +101,8 @@ const mcqsOf = (file) =>
       kind: "mcq",
       position: placeOfMcq(q),
       title: str(q.mcqQuestion?.questionTitle),
-      options: (q.mcqQuestion?.options || []).map((o) => ({ text: optionText(o), correct: !!o?.isCorrect, ...(o?.imageUrl ? { image: o.imageUrl } : {}) })),
+      topic: str(q.mcqQuestion?.topic),
+      ...answerSide(q.mcqQuestion, (q.mcqQuestion?.options || []).map((o) => ({ text: optionText(o), correct: !!o?.isCorrect, ...(o?.imageUrl ? { image: o.imageUrl } : {}) }))),
     }));
 
 const textOf = (v) => {
@@ -117,10 +126,8 @@ const codingOf = (exercises) =>
         exerciseId: str(e._id),
       })));
 
-/** A student's records on the file → their latest answer per question.
- *  An answer is kept as the option's text. While that option is still on the
- *  question, the question as it is now says whether it is right, so an answer
- *  key put right after the class counts. */
+/** A student's records on the file → their latest answer per question, marked with
+ *  the question as it is now (utils/mcqTypes.js). `pick`: its option, -1 = none. */
 function latestAnswers(records, questions) {
   const byId = new Map(questions.map((q) => [q.id, q]));
   const latest = new Map();
@@ -133,26 +140,37 @@ function latestAnswers(records, questions) {
     latest.set(id, known && known.at > at ? { ...known, tries } : { at, r, tries });
   }
   return [...latest].map(([questionId, { at, r, tries }]) => {
-    const { options } = byId.get(questionId);
-    const said = str(r.selectedChoice).trim();
-    const same = options.map((o, i) => (o.text.trim() === said ? i : -1)).filter((i) => i >= 0);
-    const pick = same.find((i) => options[i].correct === !!r.isCorrect) ?? same[0] ?? -1;
+    const { picks, rows, correct } = readAnswer(byId.get(questionId), r);
     return {
       questionId,
-      pick,
+      pick: picks?.[0] ?? -1,
+      picks,
+      rows,
       text: str(r.selectedChoice),
-      correct: pick >= 0 ? options[pick].correct : !!r.isCorrect,
+      correct,
       tries,
       at: at ? new Date(at).toISOString() : null,
     };
   });
 }
 
+/** These people's latest answers to the MCQs of a file. */
+async function answersOf(userIds, courseId, tab, fileId, mcqs) {
+  if (!mcqs.length || !userIds.length || !TABS.includes(tab) || !isId(fileId)) return [];
+  const rows = await User.aggregate([
+    { $match: { _id: { $in: userIds } } },
+    { $project: { c: { $filter: { input: { $ifNull: ["$courses", []] }, as: "c", cond: { $eq: [{ $toString: "$$c.courseId" }, courseId] } } } } },
+    { $project: { records: { $map: { input: "$c", as: "c", in: `$$c.answers.${tab}.${fileId}.answers` } } } },
+  ]);
+  return rows.flatMap((row) =>
+    latestAnswers((row.records || []).filter(Array.isArray).flat(), mcqs).map((a) => ({ studentId: str(row._id), ...a })));
+}
+
 // ── The students ────────────────────────────────────────────────────────────
 // As in the Live Dashboard: a trainer sees the batches they teach, everyone
-// else the whole course; trial participants are left out. A batch's own copy
-// of a file is only for that batch.
-async function classOf(user, courseId, batchKey) {
+// else the whole course; trial participants are left out, or marked. A batch's
+// own copy of a file is only for that batch.
+async function classOf(user, courseId, batchKey, withTrial) {
   const course = await CourseStructure.findById(courseId)
     .select("courseName institution batchAndParticipants")
     .populate({
@@ -182,8 +200,9 @@ async function classOf(user, courseId, batchKey) {
     const id = str(b._id);
     for (const { user: u } of b.users || []) {
       const uid = str(u?._id);
-      if (!uid || trial.has(uid) || !isStudentParticipant(u)) continue;
-      any = true;
+      const isTrial = trial.has(uid);
+      if (!uid || (isTrial && !withTrial) || !isStudentParticipant(u)) continue;
+      if (!isTrial) any = true;
       if (!students.has(uid)) {
         students.set(uid, {
           id: uid,
@@ -191,6 +210,7 @@ async function classOf(user, courseId, batchKey) {
           regNo: str(u.rollNumber).trim() || str(u.userId).trim(),
           email: str(u.email),
           batchIds: [],
+          ...(isTrial ? { isTrial } : {}),
         });
       }
       const s = students.get(uid);
@@ -209,15 +229,13 @@ exports.fileReport = async (req, res) => {
     const tab = TABS.includes(req.query.tabType) ? req.query.tabType : "I_Do";
     if (!isId(nodeId) || !isId(fileId)) return res.status(400).json(msg("The file is not known"));
 
-    const nodes = await Promise.all(nodeModels().map((M) =>
-      M.findById(nodeId).select(`title courses pedagogy.${tab} batchPedagogy`).lean()));
-    const node = nodes.find(Boolean);
+    const node = await loadNode(nodeId, tab);
     const found = node && findFile(node, tab, fileId);
     if (!found) return res.status(404).json(msg("This file is no longer in the course"));
     const { file, batchKey } = found;
     const courseId = str(Array.isArray(node.courses) ? node.courses[0] : node.courses);
 
-    const who = await classOf(req.user, courseId, batchKey);
+    const who = await classOf(req.user, courseId, batchKey, req.query.withTrial === "1");
     if (who.error) return res.status(who.status).json(msg(who.error));
     const userIds = who.students.map((s) => new mongoose.Types.ObjectId(s.id));
 
@@ -225,14 +243,8 @@ exports.fileReport = async (req, res) => {
     const exercises = await SlideExercise.find({ entityId: nodeId, fileId, isActive: { $ne: false } }).sort({ position: 1 }).lean();
     const coding = codingOf(exercises);
 
-    const [answerRows, runRows] = await Promise.all([
-      mcqs.length && userIds.length
-        ? User.aggregate([
-            { $match: { _id: { $in: userIds } } },
-            { $project: { c: { $filter: { input: { $ifNull: ["$courses", []] }, as: "c", cond: { $eq: [{ $toString: "$$c.courseId" }, courseId] } } } } },
-            { $project: { records: { $map: { input: "$c", as: "c", in: `$$c.answers.${tab}.${fileId}.answers` } } } },
-          ])
-        : [],
+    const [answers, runRows] = await Promise.all([
+      answersOf(userIds, courseId, tab, fileId, mcqs),
       coding.length && userIds.length
         ? SlideExerciseAttempt.aggregate([
             { $match: { exerciseId: { $in: exercises.map((e) => e._id) }, userId: { $in: userIds } } },
@@ -250,8 +262,6 @@ exports.fileReport = async (req, res) => {
         : [],
     ]);
 
-    const answers = answerRows.flatMap((row) =>
-      latestAnswers((row.records || []).filter(Array.isArray).flat(), mcqs).map((a) => ({ studentId: str(row._id), ...a })));
     const codeKeys = new Set(coding.map((q) => `${q.exerciseId}:${q.id}`));
     const runs = runRows
       .filter((r) => codeKeys.has(`${str(r._id.e)}:${str(r._id.q)}`))
@@ -281,4 +291,4 @@ exports.fileReport = async (req, res) => {
   }
 };
 
-exports.helpers = { findFile, mcqsOf, codingOf, latestAnswers };
+exports.helpers = { findFile, loadNode, mcqsOf, codingOf, latestAnswers, answersOf };
