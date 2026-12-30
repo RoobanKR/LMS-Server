@@ -17,6 +17,11 @@
 // `assessmentModule: true`. The sidebar shows the module itself as that item
 // (no dropdown); merged cells inside such a module make no other slots.
 //
+// A sub-module, topic or sub-topic with that box ticked works the same way: key
+// "asmt-own-<node id>" ("asmt-<topic id>" is a merged cell's), `nodeType` its
+// level, and `moduleId` the node itself: always where the slot's assessments
+// are stored. One that has children stays a normal folder.
+//
 // Pure: no database access, so it is shared by the trainer and student
 // endpoints and testable on its own.
 
@@ -32,11 +37,13 @@ const idOf = (v) => String(v && v._id ? v._id : v);
  * @param {Array} pedagogies  pedagogy-view `pedagogies` entries
  * @param {Array} modules     [{ _id, index, phase?, title?, isAssessment? }]
  * @param {Array} topics      [{ _id, moduleId, index, title? }]
- * @returns {Array<{ key, moduleId, topicIds, anchorTopicId, hours, wholeModule, assessmentModule? }>}
+ * @param {Array} nodes       [{ _id, nodeType: 'submodule'|'topic'|'subtopic' }] ticked
+ *   "Assessment", without children, in course order
+ * @returns {Array<{ key, moduleId, topicIds, anchorTopicId, hours, wholeModule, assessmentModule?, nodeType? }>}
  *   in course order (module order, then the anchor topic's place; an
- *   assessment module's slot by its module's place).
+ *   assessment module's slot by its module's place), then the `nodes` slots.
  */
-function buildAssessmentGroups(pedagogies, modules, topics) {
+function buildAssessmentGroups(pedagogies, modules, topics, nodes = []) {
   const moduleOrder = new Map();
   [...(modules || [])]
     .sort((a, b) => (a.index ?? 0) - (b.index ?? 0))
@@ -112,8 +119,28 @@ function buildAssessmentGroups(pedagogies, modules, topics) {
   // Course order: the module's place, then the anchor topic's (an assessment
   // module has no topics, so its slot is the module's only one).
   const rankOf = (g) => (g.assessmentModule ? -1 : topicInfo.get(g.anchorTopicId).rank);
-  return all.sort((a, b) =>
+  all.sort((a, b) =>
     (moduleOrder.get(a.moduleId) - moduleOrder.get(b.moduleId)) || (rankOf(a) - rankOf(b)));
+
+  // Ticked sub-modules, topics and sub-topics: one slot each. Their hours: the
+  // cells on that node alone (a cell merged with others is not only its own).
+  const FIELD = { submodule: 'subModule', topic: 'topic', subtopic: 'subTopic' };
+  const own = nodes.map((n) => {
+    const id = idOf(n);
+    const hours = (pedagogies || [])
+      .filter((p) => {
+        const ids = (p[FIELD[n.nodeType]] || []).map(idOf);
+        return ids.length === 1 && ids[0] === id;
+      })
+      .reduce((sum, p) => sum + (p.youDo || [])
+        .filter((a) => isAssessmentActivity(a.type))
+        .reduce((s, a) => s + (Number(a.duration) || 0), 0), 0);
+    return {
+      key: `asmt-own-${id}`, moduleId: id, topicIds: [], anchorTopicId: '',
+      hours, wholeModule: true, nodeType: n.nodeType,
+    };
+  });
+  return [...all, ...own];
 }
 
 module.exports = { buildAssessmentGroups, isAssessmentActivity };

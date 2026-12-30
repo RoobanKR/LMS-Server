@@ -18,7 +18,8 @@ exports.createTopic = async (req, res) => {
       duration,
       createdBy,
       level,
-      testConfiguration
+      testConfiguration,
+      isAssessment
     } = req.body;
  
     // Validation
@@ -38,6 +39,8 @@ exports.createTopic = async (req, res) => {
       description,
       duration,
       level,
+      // Course Structure's "Assessment" box.
+      isAssessment: isAssessment === true || isAssessment === "true",
       testConfiguration: testConfiguration || { coreProgram: [], frontend: [], database: [] },
       createdBy: createdBy || req.user.email
     });
