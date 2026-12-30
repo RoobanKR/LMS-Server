@@ -65,6 +65,13 @@ const submitterOf = (user) => ({
   email: user?.email || "",
 });
 
+/** Changes of the same thing as one: from what it was first to what it is now. */
+const mergeChanges = (list) => {
+  const byKey = new Map();
+  for (const c of list) byKey.set(c.key, byKey.has(c.key) ? { ...c, from: byKey.get(c.key).from } : c);
+  return [...byKey.values()].filter((c) => c.removed || c.from !== c.to);
+};
+
 const REVIEW_PATH = "/lms/pages/approvals/review";
 const reviewUrl = (request) => `${REVIEW_PATH}?id=${request._id}`;
 
@@ -105,7 +112,8 @@ const openApproval = async ({ courseId, kind, refs, title, user, location, snaps
 
   if (kind === "structure") {
     const draft = await ApprovalRequest.findOneAndUpdate(
-      { courseId: course, kind, overallStatus: "in_progress", ready: false },
+      // One noted while no approver was set has no steps: the check below still applies.
+      { courseId: course, kind, overallStatus: "in_progress", ready: false, "steps.0": { $exists: true } },
       { $push: { refIds: { $each: refIds }, nodes: { $each: refs } }, $inc: { revision: 1 } },
       { new: true, sort: { createdAt: -1 } }
     );
@@ -275,7 +283,7 @@ const structureApprovals = async (courses) => {
     const isRunning = running.has(id);
     // A running course's old structure is in use: it is never pulled back.
     const old = isRunning ? [] : neverSent.get(id) || [];
-    const unsent = mine.filter(isDraft).reduce((n, r) => n + r.refIds.length, 0) + old.length;
+    const unsent = mine.filter(isDraft).reduce((n, r) => n + r.refIds.length + (r.changes?.length || 0), 0) + old.length;
     const step = waiting[0]?.steps[waiting[0].currentStep - 1];
     result.set(id, {
       status: rejected.length ? "rejected" : unsent ? "not_sent" : waiting.length ? "waiting" : approved || isRunning ? "approved" : "empty",
@@ -313,8 +321,11 @@ const finishStructure = async (course, user) => {
 
   const parts = [...rejected, ...requests.filter(isUntouched), ...drafts];
   const nodes = [...new Map([...parts.flatMap((r) => r.nodes), ...state.neverSent].map((n) => [n.refId, n])).values()];
+  const allChanges = mergeChanges([...parts].sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt)).flatMap((r) => r.changes || []));
+  // Everything was put back to how it was before: then the last step says so.
+  const changes = nodes.length || allChanges.length ? allChanges : parts[parts.length - 1]?.changes || [];
   const fields = {
-    title: "Course structure", nodes, refIds: nodes.map((n) => n.refId), ready: true,
+    title: "Course structure", changes, nodes, refIds: nodes.map((n) => n.refId), ready: true,
     steps: workflow.steps, currentStep: 1, overallStatus: "in_progress", completedAt: null,
     submittedBy: who.userId, submittedByName: who.name, submittedByEmail: who.email, submittedAt: new Date(),
     pastRounds: parts.flatMap(withCurrentRound).sort((a, b) => new Date(a.submittedAt) - new Date(b.submittedAt)),
@@ -351,7 +362,7 @@ const forgetRefs = async (refIds) => {
     { $pull: { refIds: { $in: ids }, nodes: { refId: { $in: ids } } }, $inc: { revision: 1 } }
   );
   // A deleted node takes the files that were waiting inside it along.
-  await ApprovalRequest.deleteMany({ $or: [{ refIds: { $size: 0 } }, { "location.nodeId": { $in: ids } }] });
+  await ApprovalRequest.deleteMany({ $or: [{ refIds: { $size: 0 }, "changes.0": { $exists: false } }, { "location.nodeId": { $in: ids } }] });
 };
 
 /** Every id of these courses that students must not see yet. */
@@ -451,6 +462,8 @@ module.exports = {
   structureApprovals,
   finishStructure,
   releaseUnsentStructure,
+  mergeChanges,
+  submitterOf,
   forgetRefs,
   folderRefs,
   heldRefs,

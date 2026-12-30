@@ -270,7 +270,8 @@ const contentOf = async (request) => {
         description: typeof doc.description === "string" ? doc.description : "",
       });
     }
-    return nodes.length ? { nodes } : null;
+    const changes = (request.changes || []).map(({ key, label, title, under, from, to, removed }) => ({ key, label, title, under, from, to, removed }));
+    return nodes.length || changes.length ? { nodes, changes } : null;
   }
   if (request.kind === "calendar") {
     const c = await ProgramCalendar.findById(refId).lean();
@@ -364,12 +365,15 @@ const commit = async (request) => {
 };
 const CHANGED = "This request changed since you opened it. Reload the page and check it again.";
 
+/** Approved: new things open for students; changes were already in the course. */
+const nowVisible = (request) => (request.refIds.length ? " Students can see it now." : "");
+
 const tellSubmitter = async (request, { approved, by, comment }) => {
   const course = await CourseStructure.findById(request.courseId).select("courseName").lean();
   const courseName = course?.courseName || "the course";
   const title = approved ? "Approved" : "Approval rejected";
   const message = approved
-    ? `${request.title} in ${courseName} is approved. Students can see it now.`
+    ? `${request.title} in ${courseName} is approved.${nowVisible(request)}`
     : `${request.title} in ${courseName} was rejected by ${by}: ${comment}`;
   await notifySingleUser({
     userId: request.submittedBy,
@@ -434,7 +438,7 @@ const decide = (approved) => async (req, res) => {
     return res.json({
       success: true,
       message: !approved ? "Rejected. The person who sent it has been told."
-        : next ? `Approved. ${next.userName || next.roleName} is next.` : "Approved. Students can see it now.",
+        : next ? `Approved. ${next.userName || next.roleName} is next.` : `Approved.${nowVisible(saved)}`,
     });
   } catch (err) {
     console.error("decide approval request:", err);
