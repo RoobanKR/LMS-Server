@@ -9,10 +9,9 @@ const poll = require("../../utils/livePoll");
 const msg = (value, key = "error") => ({ message: [{ key, value }] });
 
 // Everyone on the poll's page hears a change; with many votes coming in, at
-// most every 300 ms. Ideas and questions go to every phone whole: once a second.
+// most every 300 ms. Questions go to every phone whole: once a second.
 const SEND_GAP_MS = 300;
 const LIST_GAP_MS = 1000;
-const LISTS = new Set(["ideas", "qna"]);
 const sentAt = new Map();
 const waiting = new Map();
 function broadcast(code) {
@@ -23,7 +22,7 @@ function broadcast(code) {
     const s = poll.get(code);
     if (s) global.io.to(`poll-${code}`).emit("poll:state", poll.stateOf(s));
   };
-  const wait = (LISTS.has(poll.kindOn(poll.get(code))) ? LIST_GAP_MS : SEND_GAP_MS) - (Date.now() - (sentAt.get(code) || 0));
+  const wait = (poll.kindOn(poll.get(code)) === "qna" ? LIST_GAP_MS : SEND_GAP_MS) - (Date.now() - (sentAt.get(code) || 0));
   if (wait <= 0) send();
   else waiting.set(code, setTimeout(send, wait));
 }
@@ -145,7 +144,7 @@ const fromPhone = (take, whyNot) => (req, res) => {
 // What was picked: an option, or a list of them (utils/pollVotes.js).
 exports.vote = fromPhone((code, b) => poll.vote(code, b.device, b.key, b.option), (kind) => ({
   closed: "Voting is closed",
-  option: { multiple_select: "Pick at least one option", ordering: "Put all of them in order first", matching: "Match all of them first" }[kind] || "Pick one of the options",
+  option: kind === "multiple_select" ? "Pick at least one option" : "Pick one of the options",
   full: "This poll has no room for more votes",
 }));
 
@@ -153,7 +152,6 @@ exports.vote = fromPhone((code, b) => poll.vote(code, b.device, b.key, b.option)
 // What was typed (utils/pollTexts.js).
 exports.word = fromPhone((code, b) => poll.say(code, b.device, b.key, { text: b.text, name: b.name }), (kind) => ({
   closed: "Answers are closed",
-  number: "Type a number",
   ...(kind === "cloud"
     ? {
         empty: "Type a word first",
@@ -161,14 +159,14 @@ exports.word = fromPhone((code, b) => poll.say(code, b.device, b.key, { text: b.
         full: "This word cloud has no room for more words",
       }
     : {
-        empty: "Type your answer first",
+        empty: "Type your question first",
         removed: "Your trainer took this one off the screen. Try another one",
-        full: "This poll has no room for more answers",
+        full: "This poll has no room for more questions",
       }),
 }));
 
 // POST /live-poll/:code/like  { device, key, id, on }  (no sign-in)
-// An idea or a question of the others.
+// A question of the others.
 exports.like = fromPhone((code, b) => poll.like(code, b.device, b.key, b.id, b.on !== false), () => ({
   closed: "Answers are closed",
   own: "This one is yours",

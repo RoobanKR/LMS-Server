@@ -1,5 +1,5 @@
 // The question types of a file's MCQs (Create MCQ in the PPT, PDF, Word and video
-// viewers) and of its polls (Create Poll): the nine of an MCQ exercise. What each is
+// viewers), the nine of an MCQ exercise; its polls have the ones with options. What each is
 // stored with, and when an answer to it is right. A student's browser marks by the
 // same rules as they answer (client quiz/mcqTypes.ts): what changes here changes there.
 
@@ -19,7 +19,7 @@ const typeOf = (mcq) => {
 
 /** The answer side of a question, as its type stores it, out of what the trainer's
  *  form sent. What another type had stored goes. → { error } when something is missing.
- *  `poll`: it may ask for an opinion, so it needs no right answer. */
+ *  `poll`: it may ask for an opinion, so its options need no right one. */
 function answerFields(type, d, poll = false) {
   const fields = {
     mcqQuestionType: type, options: [], correctAnswers: [], trueFalseAnswer: null, shortAnswer: "", essayAnswer: "",
@@ -57,8 +57,8 @@ function answerFields(type, d, poll = false) {
   }
   if (type === "numeric") {
     const answer = number(d.numericAnswer);
-    if (answer === null && !poll) return { error: "Enter a numeric answer" };
-    return { ...fields, numericAnswer: answer, numericTolerance: Math.abs(number(d.numericTolerance) || 0) || null, correctAnswers: answer === null ? [] : [String(answer)] };
+    if (answer === null) return { error: "Enter a numeric answer" };
+    return { ...fields, numericAnswer: answer, numericTolerance: Math.abs(number(d.numericTolerance) || 0) || null, correctAnswers: [String(answer)] };
   }
   // Short answer, essay. Without an expected answer nobody marks it: the trainer reads what was written
   const expected = str(d.shortAnswer || d.essayAnswer).trim();
@@ -142,4 +142,4 @@ function readAnswer(q, r) {
   return { correct: q.expected ? textRight(r.selectedChoice, q.expected) : null };
 }
 
-module.exports = { typeOf, answerFields, answerSide, givenOf, readAnswer, textRight, near };
+module.exports = { typeOf, answerFields, answerSide, givenOf, readAnswer };

@@ -2,6 +2,7 @@ const mongoose = require("mongoose");
 const SlidePoll = require("../../models/Courses/SlidePollModel");
 const { isStaffUser } = require("../../utils/staffAccess");
 const { answerFields, typeOf } = require("../../utils/mcqTypes");
+const { KINDS: PICKED } = require("../../utils/pollVotes");
 
 // "Create Poll" on a slide, page or moment of a video (see SlidePollModel.js).
 // Trainers and admins only, reading too: a student never gets a poll here.
@@ -10,14 +11,14 @@ const msg = (value, key = "error") => ({ message: [{ key, value }] });
 const str = (v) => (v == null ? "" : String(v));
 const FILE_TYPES = ["ppt", "pdf", "video", "word"];
 const MAX_QUESTIONS = 50;
-const MAX_ROWS = 26; // options, items, pairs: as many as the vote page takes (utils/pollVotes.js)
-const rows = (v) => (Array.isArray(v) ? v : []).slice(0, MAX_ROWS);
+const MAX_OPTIONS = 26; // as many as the vote page takes (utils/pollVotes.js)
+const list = (v) => (Array.isArray(v) ? v : []).slice(0, MAX_OPTIONS);
 
 // Polls that only ask: nothing to choose from, no right answer
-const ASKS = { __proto__: null, cloud: "word cloud", ideas: "ideas poll", qna: "Q&A" };
+const ASKS = { __proto__: null, cloud: "word cloud", qna: "Q&A" };
 
 // One question in the shape of a file MCQ → { question }, or { error } when it can't
-// be answered. Of the MCQ types' answers a poll needs no right one.
+// be answered. Of the MCQ types a poll has the ones with options, and needs no right one.
 function cleanQuestion(q) {
   const inner = q?.mcqQuestion || {};
   const asks = ASKS[str(q?.kind)];
@@ -28,17 +29,13 @@ function cleanQuestion(q) {
   const _id = mongoose.Types.ObjectId.isValid(id) ? id : new mongoose.Types.ObjectId().toString();
   if (asks) return { question: { _id, kind: q.kind, mcqQuestion: { ...asked, options: [] } } };
 
-  const type = typeOf(inner);
+  const type = PICKED.has(typeOf(inner)) ? typeOf(inner) : "multiple_choice";
   const { error, ...answers } = answerFields(type, {
     ...inner,
     mcqQuestionCorrectAnswers: [],
-    mcqQuestionOptions: rows(inner.options || inner.mcqQuestionOptions).map((o) => ({ ...o, text: str(o?.text).trim() })).filter((o) => o.text || o.imageUrl),
-    matchingPairs: rows(inner.matchingPairs),
-    orderingItems: rows(inner.orderingItems),
+    mcqQuestionOptions: list(inner.options || inner.mcqQuestionOptions).map((o) => ({ ...o, text: str(o?.text).trim() })).filter((o) => o.text || o.imageUrl),
   }, true);
   if (error) return { error: `A poll question is not complete: ${error}` };
-  // Whether the order the trainer typed is the right one, or the class only ranks
-  if (type === "ordering") answers.rightOrder = !!inner.rightOrder;
   return { question: { _id, mcqQuestion: { ...asked, explanation: str(inner.explanation).slice(0, 20000), ...answers } } };
 }
 

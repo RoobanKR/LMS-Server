@@ -6,7 +6,7 @@
 // is kept: only how many have the page open and what they answered.
 //
 // A question is of one kind: answered by picking (pollVotes.js: multiple choice,
-// ranking, matching…) or by typing (pollTexts.js: word cloud, short answer, ideas…).
+// true / false…) or by typing (pollTexts.js: word cloud, students' questions).
 //
 // One code per trainer, so a phone that has the page open gets every next
 // question of the class. Kept in memory like strict mode (one server process):
@@ -71,11 +71,7 @@ function liveOf(s, now = Date.now()) {
 // { kind, key, fileId, label, number, total, title, image, why } and what its kind has:
 //   options: [{ text, image }], correct: [i]    multiple_choice (also when kind is left
 //                                               out), multiple_select, true_false, dropdown
-//   items: [text], rightOrder                   ordering
-//   pairs: [{ left, right }]                    matching
-//   answer, tolerance                           numeric
-//   expected                                    short_answer, essay
-//   nothing more                                cloud, ideas, qna
+//   nothing more                                cloud, qna
 function show(s, q, now = Date.now()) {
   if (!q) {
     s.current = null;
@@ -83,18 +79,17 @@ function show(s, q, now = Date.now()) {
   }
   const key = text(q.key, 300);
   const kind = isTyped(q.kind) || picked.KINDS.has(q.kind) ? q.kind : "multiple_choice";
-  const engine = engineOf(kind);
   const title = text(q.title, 4000);
-  const offered = engine.offer(kind, q, key);
+  const offered = isTyped(kind) ? {} : picked.offer(q);
   if (!key || !offered || (isTyped(kind) && !title)) {
     const err = new Error(isTyped(kind) ? "This poll needs a key and its question" : "A question needs a key and at least two options");
     err.status = 400;
     throw err;
   }
   // The same thing to choose from: its answers stay, also when its text is a new one
-  const shape = JSON.stringify([kind, (offered.options || []).map((o) => o.text), offered.lefts]);
+  const shape = JSON.stringify([kind, (offered.options || []).map((o) => o.text)]);
   let e = s.questions.get(key);
-  if (!e || e.shape !== shape) e = { key, shape, ...engine.create(kind) };
+  if (!e || e.shape !== shape) e = { key, shape, ...engineOf(kind).create(kind) };
   Object.assign(e, offered, {
     fileId: text(q.fileId, 64),
     label: text(q.label, 60),
@@ -181,7 +176,7 @@ const say = (code, device, key, said, now = Date.now()) =>
     return error;
   }, now);
 
-// It likes an idea or a question of the others (on: false, no longer).
+// It likes a question of the others (on: false, no longer).
 const like = (code, device, key, id, on, now = Date.now()) => answer(code, device, key, typed, (e, d) => typed.like(e, d, id, on), now);
 
 // A phone is typing an answer. True when the others don't know that yet.
@@ -217,7 +212,6 @@ function questionOf(s, e, device, now) {
     title: e.title,
     ...(e.image ? { image: e.image } : {}),
     options: e.options || [],
-    ...(e.lefts ? { lefts: e.lefts } : {}),
     open: e.open,
     revealed: e.revealed,
     correct: [],
@@ -225,7 +219,7 @@ function questionOf(s, e, device, now) {
     voted: sum.people,
     ...sum,
     ...(isTyped(e.kind) ? { typing: typingIn(s, now), rev: e.rev } : {}),
-    ...(e.revealed ? { ...engine.solution(e), ...(e.why ? { why: e.why } : {}) } : {}),
+    ...(e.revealed ? { ...(isTyped(e.kind) ? {} : picked.solution(e)), ...(e.why ? { why: e.why } : {}) } : {}),
     ...(device !== undefined ? { mine: engine.mineOf(e, String(device)) } : {}),
   };
 }
