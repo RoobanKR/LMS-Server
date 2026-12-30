@@ -120,6 +120,9 @@ const EVENTS = {
   tab_returned:         { category: "security", client: true },
   violation:            { category: "security" },
   fullscreen_entered:   { category: "security", client: true },
+  // The camera face check is on for the test but is not running on this
+  // student's system (no camera picture, its files blocked). 30 Dec 2026.
+  face_check_off:       { category: "security", client: true },
   // Network and connection.
   offline:              { category: "connection", client: true },
   online:               { category: "connection", client: true },
@@ -242,6 +245,46 @@ async function record(entry) {
 }
 
 /**
+ * What the trust report needs beside the counts on the attempt, per student:
+ * time out of the test tab, systems used, tries from another system, and a
+ * face check that did not run. `startOf`: studentId -> when their attempt
+ * began, so an earlier attempt (before an Unlock) is left out.
+ */
+async function trustSignals(assessmentId, startOf) {
+  const out = new Map();
+  const at = (id) => {
+    if (!out.has(id)) out.set(id, { awaySeconds: 0, systems: 0, blockedSystems: 0, faceCheckOff: "" });
+    return out.get(id);
+  };
+  const started = (id) => { const d = startOf.get(id); return d ? new Date(d).getTime() : null; };
+  try {
+    const [systems, rows] = await Promise.all([
+      Log().aggregate([
+        { $match: { assessmentId: String(assessmentId), systemId: { $ne: null } } },
+        { $group: { _id: { s: "$studentId", k: "$systemId" }, last: { $max: "$at" } } },
+      ]),
+      Log().find({ assessmentId: String(assessmentId), type: { $in: ["tab_returned", "blocked_other_system", "face_check_off"] } })
+        .select("studentId type seconds detail at").sort({ at: 1 }).lean(),
+    ]);
+    for (const { _id, last } of systems) {
+      const from = started(_id.s);
+      if (from != null && new Date(last).getTime() >= from) at(_id.s).systems += 1;
+    }
+    for (const r of rows) {
+      const from = started(r.studentId);
+      if (from == null || new Date(r.at).getTime() < from) continue;
+      const t = at(r.studentId);
+      if (r.type === "tab_returned") t.awaySeconds += Number(r.seconds) || 0;
+      else if (r.type === "blocked_other_system") t.blockedSystems += 1;
+      else t.faceCheckOff = r.detail || "The face check did not run";
+    }
+  } catch (e) {
+    console.error("[activity-log] trustSignals failed:", e && e.message ? e.message : e);
+  }
+  return out;
+}
+
+/**
  * Store what a test page sent: up to 50 entries of the client types, each
  * with its own id and time. `sentAt` is the page's clock when it sent them:
  * the difference to ours corrects every time (an entry queued while offline
@@ -334,6 +377,6 @@ async function readSystems({ assessmentId, studentId }) {
 }
 
 module.exports = {
-  EVENTS, SECURITY_KINDS, record, recordClientBatch, readLog, readSystems, serialise,
+  EVENTS, SECURITY_KINDS, record, recordClientBatch, readLog, readSystems, trustSignals, serialise,
   systemKey, systemOf, labelFromUserAgent, ipOf,
 };

@@ -44,7 +44,10 @@ const { notifyGradersOfSubmission } = require('../../../utils/submissionNotify')
 // LeetCode-style bare-function auto-driver, and questionResolver.js for the
 // authoritative testCases lookup.
 const { judge: judgeCode, versionFor, isRunnableLanguage, runOnce } = require('../../../services/codeJudge');
-const { loadForJudge } = require('../../../services/questionResolver');
+const { loadForJudge, resolveQuestionWithExercise } = require('../../../services/questionResolver');
+const { isStaffUser } = require('../../../utils/staffAccess');
+const { markMcq, isMcqQuestion } = require('../../../utils/mcqMarking');
+const { mcqMarksHidden, isMcqAnswer } = require('../../../utils/mcqMarksHidden');
 const dbCompiler = require('../../../services/dbCompiler');
 const dbChain = require('../../../services/dbChain');
 
@@ -68,6 +71,16 @@ const shouldServerJudge = (evaluationMethod, category) => {
   if (method === 'manual' || method === 'ai') return false;
   return String(category) === 'You_Do';
 };
+
+// A student's own browser may set a mark only where the marking runs in it: AI
+// evaluation, and a Test Case question that has no test cases. Manual marks are
+// the trainer's, and a question that can't be found has no marks to give.
+// (The test-case judge and the MCQ marking set theirs after this.)
+async function browserMarkRefused({ user, found, category }) {
+  const method = found && found.exercise && found.exercise.evaluationMethod;
+  if (found && (shouldServerJudge(method, category) || (method && method.method === 'ai'))) return false;
+  return !(await isStaffUser(user));
+}
 
 // Database questions (SQL / MongoDB): the submitted script and the trainer's
 // solution each run on a fresh real database (services/dbCompiler.js), and
@@ -818,6 +831,24 @@ exports.submitAnswer = async (req, res) => {
     let score = clientScore;
     let status = clientStatus;
 
+    // ─── MCQ: marked here, against the stored question ───────────────────
+    // The score and status the browser sends are not used. A question that
+    // can't be found any more gets no marks rather than the browser's.
+    let markedMcq = false;
+    const found = await resolveQuestionWithExercise({ nodeType, nodeId, category, subcategory, exerciseId, questionId });
+    {
+      if (found ? isMcqQuestion(found.question) : MCQ_PICK_KINDS.has(String(nodeType))) {
+        markedMcq = true;
+        ({ score, status } = found
+          ? markMcq({ ...found, code, status: clientStatus })
+          : { score: 0, status: clientStatus === 'solved' ? 'attempted' : clientStatus });
+        if (!found) console.warn(`[mcq] question ${questionId} of ${exerciseId} not found — saved without marks`);
+        evaluationBreakdown = null;
+      } else if (await browserMarkRefused({ user, found, category })) {
+        score = 0;
+      }
+    }
+
     // ─── Server-authoritative judge (Phase 1 P0) ─────────────────────────
     // For any submission that carries programming code, re-run the code
     // against the trainer's stored testCases and OVERWRITE the score,
@@ -838,6 +869,7 @@ exports.submitAnswer = async (req, res) => {
     // back to it whenever it names a language Piston can run.
     const judgeLanguage = selectedProgrammingLanguage || (isRunnableLanguage(language) ? language : '');
     const canJudge =
+      !markedMcq &&
       !!code &&
       typeof code === 'string' &&
       !notionPages &&
@@ -1024,7 +1056,7 @@ exports.submitAnswer = async (req, res) => {
         // stands, so a changed pick replaces the earlier one, mark included.
         // 14 Dec 2026: picks changed from the right option to a wrong one kept
         // the mark (Janatics TA02 / TA03).
-        const isMcqPick = MCQ_PICK_KINDS.has(String(nodeType));
+        const isMcqPick = markedMcq || MCQ_PICK_KINDS.has(String(nodeType));
         const isNavSave = !isMcqPick && (status === 'attempted' || status === 'skipped');
         const preservedScore = isNavSave
           ? Math.max(Number(existingQuestion.score) || 0, Number(score) || 0)
@@ -1148,13 +1180,14 @@ exports.submitAnswer = async (req, res) => {
         subcategory: (category === 'We_Do' || category === 'You_Do')
           ? subcategory
           : undefined,
-        status,
-        score,
+        // An MCQ's mark is not told while the test runs: trying each option
+        // would show the right one.
+        ...(markedMcq ? { status: 'saved', score: null } : { status, score }),
         // Echo the server-authored breakdown so the single-file editor
         // terminal can render per-case results after Submit without
         // running any code client-side.
         evaluationBreakdown,
-        isCorrect: questionAnswer.isCorrect,
+        isCorrect: markedMcq ? null : questionAnswer.isCorrect,
         user: {
           id: user._id,
           name: `${user.firstName} ${user.lastName || ''}`,
@@ -2080,8 +2113,9 @@ exports.getAnswerByQuestionId = async (req, res) => {
         success: true,
         data: questionAnswer.codeAnswer,
         language: questionAnswer.language,
-        status: questionAnswer.status,
-        score: questionAnswer.score,
+        ...(isMcqAnswer(questionAnswer) && (await mcqMarksHidden({ user, exerciseId }))
+          ? { status: 'saved', score: null }
+          : { status: questionAnswer.status, score: questionAnswer.score }),
         // Last submission's per-case / AI breakdown, so the editor can rebuild
         // the Test Result when the student revisits a submitted question.
         evaluationBreakdown: questionAnswer.evaluationBreakdown || null,
@@ -2204,6 +2238,14 @@ exports.submitMultipleFiles = async (req, res) => {
     let score = clientScore;
     let status = clientStatus;
     let nonGraded = false;
+    {
+      const found = await resolveQuestionWithExercise({ nodeType, nodeId, category, subcategory, exerciseId, questionId });
+      // An MCQ is answered through /courses/answers/submit, which marks it.
+      if ((found && isMcqQuestion(found.question)) || (await browserMarkRefused({ user: req.user, found, category }))) {
+        score = 0;
+        if (found && isMcqQuestion(found.question) && status === 'solved') status = 'attempted';
+      }
+    }
 
     let dbRunOutput = null; // database questions: the submitted script's real output
     // ─── Server-authoritative judge (Phase 1 P0, multi-file path) ────────
@@ -2846,6 +2888,10 @@ exports.submitMultipleFiles = async (req, res) => {
         folderCount: foundQuestion.folders?.length || 0
       }
     };
+
+    if (isMcqAnswer(foundQuestion) && (await mcqMarksHidden({ user, exerciseId }))) {
+      Object.assign(responseData.data, { isCorrect: null, score: null, status: 'saved' });
+    }
 
     // Log for debugging
     console.log("Previous submission found:", {

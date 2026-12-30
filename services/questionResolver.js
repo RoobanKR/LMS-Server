@@ -15,7 +15,7 @@
 // legitimate "question was deleted" cases.
 
 const mongoose = require('mongoose');
-const { locateExerciseContainer } = require('../utils/pedagogyScope');
+const { locateExerciseContainer, mergeSectionAcrossBatches } = require('../utils/pedagogyScope');
 
 const MODEL_MAP_LAZY = () => ({
   module:    mongoose.model('Module1'),
@@ -46,7 +46,71 @@ const subcategoryKeysFor = (subcategory) => {
  *                         solutions.functionName, score/points, questionType),
  *                         or null if any lookup step fails.
  */
-async function resolveQuestionWithExercise({
+async function resolveQuestionWithExercise(args) {
+  return (await resolveAtNode(args)) || (await resolveAnywhere(args));
+}
+
+// The page names where the exercise is; a name that is missing or wrong must
+// not leave the judge without the question (the browser's own score was kept
+// then). The MCQ pages send the question's kind as nodeType ("mcq"), so for
+// them this is the normal way. The node by its id in any collection, then any
+// node that holds the exercise. That last one reads every node, so where an
+// exercise was found is remembered.
+const NODE_MODELS = ['Module1', 'SubModule1', 'Topic1', 'SubTopic1'];
+const CATEGORIES = ['We_Do', 'You_Do', 'I_Do'];
+const foundAt = new Map(); // exerciseId -> { model, id, at }; model null = nowhere
+const FOUND_MS = 10 * 60 * 1000, NOWHERE_MS = 60 * 1000;
+
+function questionIn(doc, { category, exerciseId, questionId }) {
+  let anywhere = null;
+  for (const cat of [category, ...CATEGORIES.filter((c) => c !== category)]) {
+    if (!cat) continue;
+    for (const [, list] of mergeSectionAcrossBatches(doc, cat)) {
+      for (const exercise of Array.isArray(list) ? list : []) {
+        if (!exercise || String(exercise._id) !== String(exerciseId)) continue;
+        anywhere = exercise;
+        const question = (exercise.questions || []).find((q) => q && String(q._id) === String(questionId));
+        if (question) return { question, exercise };
+      }
+    }
+  }
+  return anywhere ? { question: null, exercise: anywhere } : null;
+}
+
+async function resolveAnywhere(args) {
+  const { nodeId, exerciseId, questionId } = args;
+  if (!exerciseId || !questionId) return null;
+  const answer = (hit) => (hit && hit.question ? hit : null);
+  const read = (name, id) => mongoose.model(name).findById(id).select('pedagogy batchPedagogy').lean();
+  const key = String(exerciseId);
+  const known = foundAt.get(key);
+  if (known && Date.now() - known.at < (known.model ? FOUND_MS : NOWHERE_MS)) {
+    if (!known.model) return null;
+    const hit = questionIn(await read(known.model, known.id), args);
+    if (hit) return answer(hit);
+  }
+  if (foundAt.size > 5000) foundAt.clear();
+  if (nodeId && mongoose.isValidObjectId(String(nodeId))) {
+    const docs = await Promise.all(NODE_MODELS.map((name) => read(name, nodeId)));
+    for (let i = 0; i < docs.length; i += 1) {
+      const hit = docs[i] && questionIn(docs[i], args);
+      if (hit) { foundAt.set(key, { model: NODE_MODELS[i], id: docs[i]._id, at: Date.now() }); return answer(hit); }
+    }
+  }
+  for (const name of NODE_MODELS) {
+    const cursor = mongoose.model(name)
+      .find({ $or: [{ pedagogy: { $exists: true, $ne: null } }, { batchPedagogy: { $exists: true, $ne: null } }] })
+      .select('pedagogy batchPedagogy').lean().cursor();
+    for await (const doc of cursor) {
+      const hit = questionIn(doc, args);
+      if (hit) { foundAt.set(key, { model: name, id: doc._id, at: Date.now() }); return answer(hit); }
+    }
+  }
+  foundAt.set(key, { model: null, at: Date.now() });
+  return null;
+}
+
+async function resolveAtNode({
   nodeType,
   nodeId,
   category,

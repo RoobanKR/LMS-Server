@@ -28,6 +28,7 @@ const {
   listExamDeviceLocks,
 } = require("../../../controllers/courses/moduleStructure/examDeviceLockController");
 const { userAuth } = require("../../../middlewares/userAuth");
+const { requireStaff } = require("../../../middlewares/requireStaff");
 const { refuseClosedCourse } = require("../../../utils/courseAccess");
 
 const {
@@ -52,17 +53,17 @@ router.post("/courses/attempt/submit", userAuth, finaliseAttempt);
 router.post("/courses/attempt/restart-mock", userAuth, restartMockAttempt);
 // Permission gate — student requests, trainer approves/rejects
 router.post("/courses/attempt/request-resume", userAuth, requestResume);
-router.post("/courses/attempt/approve-resume", userAuth, approveResume);
-router.post("/courses/attempt/reject-resume", userAuth, rejectResume);
+router.post("/courses/attempt/approve-resume", userAuth, requireStaff, approveResume);
+router.post("/courses/attempt/reject-resume", userAuth, requireStaff, rejectResume);
 // One system per test (We Do and You Do): the open test page claims it, any
 // other system the student logs in on is refused. See utils/examDeviceLock.js.
 router.post("/courses/attempt/device-claim", userAuth, claimExamDevice);
 router.post("/courses/attempt/device-release", userAuth, releaseExamDevice);
 router.get("/courses/attempt/device-locks", userAuth, listExamDeviceLocks);
 
-router.get("/users/answer/:courseId", userAuth, getAllUsers);
+router.get("/users/answer/:courseId", userAuth, requireStaff, getAllUsers);
 
-router.post("/users/update/submission-score", userAuth, evaluateStudentAnswer);
+router.post("/users/update/submission-score", userAuth, requireStaff, evaluateStudentAnswer);
 
 router.get("/courses/answers/single", userAuth, getAnswerByQuestionId);
 
@@ -88,13 +89,13 @@ router.post(
 // prompt. Actual code execution + AI eval runs in the teacher's browser; this
 // endpoint just persists the batch of results and pushes previous scores to
 // scoreHistory[]. See answer.js:rerunSubmissions for the full contract.
-router.post("/courses/answers/rerun", userAuth, rerunSubmissions);
+router.post("/courses/answers/rerun", userAuth, requireStaff, rerunSubmissions);
 
 // Rerun context — questions eligible for rerun (with recently-edited flag)
 // plus every student's stored code, for the client-side batch runner.
 router.get(
   "/courses/exercises/:exerciseId/rerun-context",
-  userAuth,
+  userAuth, requireStaff,
   getRerunContext,
 );
 

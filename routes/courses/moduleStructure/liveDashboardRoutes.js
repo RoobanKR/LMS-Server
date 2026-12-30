@@ -1,6 +1,7 @@
 const express = require("express");
 const router = express.Router();
 const { userAuth } = require("../../../middlewares/userAuth");
+const { requireStaff } = require("../../../middlewares/requireStaff");
 const { attachPocScope } = require("../../../middlewares/pocScope");
 const {
   getLiveDashboard,
@@ -15,12 +16,12 @@ const {
 const { getActivityLog, postActivityLog } = require("../../../controllers/courses/moduleStructure/assessmentActivityLogController");
 const { getStudentFilesSummary, downloadStudentFiles } = require("../../../controllers/courses/moduleStructure/studentFiles");
 
-router.get("/api/assessment/live-dashboard", userAuth, getLiveDashboard);
+router.get("/api/assessment/live-dashboard", userAuth, requireStaff, getLiveDashboard);
 // Timer + Present/Absent refresh (the page asks every 20 s).
-router.get("/api/assessment/live-dashboard/timers", userAuth, getLiveDashboardTimers);
+router.get("/api/assessment/live-dashboard/timers", userAuth, requireStaff, getLiveDashboardTimers);
 // The student ticked "I've read the instructions" (You Do instructions page).
 router.post("/api/assessment/acknowledge", userAuth, acknowledgeAssessment);
-router.get("/api/assessment/student-details", userAuth, getStudentDetails);
+router.get("/api/assessment/student-details", userAuth, requireStaff, getStudentDetails);
 router.get("/api/assessment/messages", userAuth, getMessages);
 // Staff → one student: the dashboard's Send Message and Request for Retest.
 router.post("/api/assessment/messages", userAuth, sendMessage);
@@ -38,6 +39,6 @@ router.get("/api/assessment/student-files/download", userAuth, downloadStudentFi
 // the caller can see. POC scoping is required here because the endpoint spans
 // courses (the per-assessment routes above already ride on a courseId/nodeId
 // the guard middlewares check individually).
-router.get("/api/live-dashboard/sessions", userAuth, attachPocScope, getLiveSessionsList);
+router.get("/api/live-dashboard/sessions", userAuth, requireStaff, attachPocScope, getLiveSessionsList);
 
 module.exports = router;

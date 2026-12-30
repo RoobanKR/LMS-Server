@@ -59,6 +59,7 @@ const attemptClock = require('../../../utils/attemptClock');
 const securityEnd = require('../../../utils/attemptSecurityEnd');
 const { misuseEndOf, recordReason } = require('../../../utils/misuseEnd');
 const { timerSnapshot } = require('../../../utils/liveDashboardTiming');
+const { isMcqAnswer } = require('../../../utils/mcqMarksHidden');
 const { attemptsAllowedOf } = require('../../../utils/attemptLimit');
 
 const Module1 = mongoose.model('Module1');
@@ -180,13 +181,16 @@ async function loadPersistedAnswers({ userId, courseId, exerciseId, category, su
   if (!exProgress || !Array.isArray(exProgress.questions)) return [];
   return exProgress.questions.map((q) => ({
     questionId: String(q.questionId),
-    code: q.code || '',
+    code: q.codeAnswer || q.code || '',
     language: q.language || '',
     othersFiles: Array.isArray(q.othersFiles) ? q.othersFiles : undefined,
     notionPages: Array.isArray(q.notionPages) ? q.notionPages : undefined,
     selectedProgrammingLanguage: q.selectedProgrammingLanguage || undefined,
-    score: typeof q.score === 'number' ? q.score : undefined,
-    status: q.status || 'attempted',
+    // An MCQ's mark is not told while the test runs (utils/mcqMarksHidden.js).
+    ...(isMcqAnswer(q) ? { status: 'saved' } : {
+      score: typeof q.score === 'number' ? q.score : undefined,
+      status: q.status || 'attempted',
+    }),
     submittedAt: q.submittedAt || null,
     attempts: q.attempts || 0,
   }));
