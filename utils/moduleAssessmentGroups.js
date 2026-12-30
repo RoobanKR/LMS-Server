@@ -3,12 +3,9 @@
 // Course Structure's hours grid (the `pedagogy-view` collection) can give You Do
 // "Assessment" hours to several rows at once: a merged cell, one `pedagogies[]`
 // entry naming every sub-module, topic and sub-topic it spans. Each such cell is
-// one assessment slot, and its "Assessment" item sits at the bottom of what was
-// merged:
-//   - every topic of a sub-module (or sub-topic of a topic): last inside it;
-//   - some of them: right after the last one merged;
-//   - several whole sub-modules (or topics): right after the last of them;
-//   - the whole module: last in the module.
+// one assessment slot, and its "Assessment" item sits right after the last row
+// merged, so inside the last sub-module (or topic) of a merge across several;
+// after the module's last row when the whole module is merged.
 //
 // Not slots: a cell on a single row (that row's own You Do › Assessment tab
 // covers it), and an entry naming only modules (the grid draws no merged cell
@@ -100,14 +97,6 @@ function buildAssessmentGroups(pedagogies, modules, topics, nodes = [], below = 
       .filter((n) => !n.children.length || !named.some((x) => isUnder(x, n)))
       .flatMap((n) => n.leaves));
   };
-  /** The node the item sits after: the last row, or its whole parent when the merge goes beyond it. */
-  const anchorOf = (rows) => {
-    let node = rows[rows.length - 1];
-    while (node.parent && node.parent.type !== 'module'
-      && node.parent.leaves.every((l) => rows.includes(l))
-      && rows.some((r) => !isUnder(r, node.parent))) node = node.parent;
-    return node;
-  };
   const topicOf = (row) => (row.type === 'subtopic' ? row.parent : row);
 
   const merged = [];
@@ -119,7 +108,7 @@ function buildAssessmentGroups(pedagogies, modules, topics, nodes = [], below = 
 
     const rows = rowsOf(p);
     if (rows.length < 2) continue; // one row: its own You Do tab has it
-    const anchor = anchorOf(rows);
+    const anchor = rows[rows.length - 1];
     // One item per place: two assessment columns ("Assessment" and
     // "Assesments") merged down to the same place share it.
     const same = merged.find((g) => g.anchor === anchor);
@@ -129,30 +118,23 @@ function buildAssessmentGroups(pedagogies, modules, topics, nodes = [], below = 
     } else merged.push({ anchor, rows, hours });
   }
 
+  merged.sort((a, b) => a.anchor.rank - b.anchor.rank);
   const groups = merged.map(({ anchor, rows, hours }) => {
-    const last = rows[rows.length - 1];
     const covered = inOrder(rows.map((r) => {
       const t = topicOf(r);
       return t.leaves.every((l) => rows.includes(l)) ? t : r;
     }));
     return {
-      group: {
-        key: `asmt-${anchor.id}`,
-        moduleId: anchor.moduleId,
-        topicIds: covered.map((n) => n.id),
-        anchorId: anchor.id,
-        // For pages loaded before `anchorId` existed: the last topic covered.
-        anchorTopicId: topicOf(last).type === 'topic' ? topicOf(last).id : '',
-        hours,
-        wholeModule: tree.get(anchor.moduleId).leaves.every((l) => rows.includes(l)),
-      },
-      rank: last.rank,
-      size: rows.length,
+      key: `asmt-${anchor.id}`,
+      moduleId: anchor.moduleId,
+      topicIds: covered.map((n) => n.id),
+      anchorId: anchor.id,
+      // For pages loaded before `anchorId` existed: the last topic covered.
+      anchorTopicId: topicOf(anchor).type === 'topic' ? topicOf(anchor).id : '',
+      hours,
+      wholeModule: tree.get(anchor.moduleId).leaves.every((l) => rows.includes(l)),
     };
-  })
-    // Same last row: the item inside comes before the one after its parent.
-    .sort((a, b) => (a.rank - b.rank) || (a.size - b.size))
-    .map((g) => g.group);
+  });
 
   // Assessment modules: one slot each (their hours: the You Do assessment
   // hours of the grid rows naming the module), and no merged-cell slots.
