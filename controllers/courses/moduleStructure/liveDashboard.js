@@ -443,6 +443,11 @@ exports.getLiveDashboard = async (req, res) => {
       if (!durationByStudent.has(sid)) durationByStudent.set(sid, log.details?.duration);
     }
 
+    // For the trust report (the client's utils/trustRisk.ts).
+    const trustByStudent = await activityLog.trustSignals(
+      assessmentId, new Map(sessions.map((s) => [String(s.studentId), s.startedAt || s.joinedAt])),
+    );
+
     // Ended by a security rule, and which one (utils/misuseEnd.js).
     const misuseByStudent = await misuseEnds({
       assessmentId,
@@ -536,6 +541,7 @@ exports.getLiveDashboard = async (req, res) => {
       securityViolations: session.securityViolations || {},
       lastViolationAt: session.lastViolationAt || null,
       lastViolationType: session.lastViolationType || null,
+      trust: trustByStudent.get(id) || null,
 
       // Timer column: started time + the student's own clock right now.
       ...timerSnapshot(session, nowMs),

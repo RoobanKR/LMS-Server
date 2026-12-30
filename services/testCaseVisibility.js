@@ -24,6 +24,8 @@ const AUTHOR_LIKE = new Set([
   'admin', 'superadmin', 'staff', 'trainer', 'ld', 'l&d', 'coordinator', 'poc',
 ]);
 
+const { shieldExercise, readsAsStudent } = require('../utils/studentQuestions');
+
 function isStudentLike(user) {
   // Unauth reader → treat as student. Better a stripped false-negative for a
   // trainer viewing via anon than leaking hidden fields to the public.
@@ -69,11 +71,15 @@ function stripHiddenOnQuestion(q) {
   }
 }
 
+// Two rules, two readers: hidden test cases are kept from everyone outside
+// AUTHOR_LIKE; MCQ answers only from students (a Head or Manager reviews them).
+const readerOf = (user) => ({ hidden: isStudentLike(user), student: readsAsStudent(user) });
+
 // Walk one pedagogy container ({ I_Do, We_Do, You_Do }) and hit every
 // question. Handles both Map and plain-object containers (Mongoose Map fields
 // come out as Map after .lean() only if leanVirtuals is off — the codebase
 // mostly uses .lean() and gets plain objects).
-function stripPedagogyContainer(container) {
+function stripPedagogyContainer(container, who) {
   if (!container) return;
   for (const section of ['I_Do', 'We_Do', 'You_Do']) {
     const map = container[section];
@@ -85,7 +91,9 @@ function stripPedagogyContainer(container) {
       if (!Array.isArray(list)) continue;
       for (const ex of list) {
         if (!ex || !Array.isArray(ex.questions)) continue;
-        for (const q of ex.questions) stripHiddenOnQuestion(q);
+        if (who.hidden) for (const q of ex.questions) stripHiddenOnQuestion(q);
+        // MCQ answers, and a test's questions before it opens.
+        if (who.student) shieldExercise(ex, { youDo: section === 'You_Do' });
       }
     }
   }
@@ -97,14 +105,15 @@ function stripPedagogyContainer(container) {
  * bucket. Mutates in place.
  */
 function stripHiddenForStudent(node, user) {
-  if (!node || !isStudentLike(user)) return;
-  stripPedagogyContainer(node.pedagogy);
+  const who = readerOf(user);
+  if (!node || !(who.hidden || who.student)) return;
+  stripPedagogyContainer(node.pedagogy, who);
   const bp = node.batchPedagogy;
   if (bp) {
     const buckets = typeof bp.entries === 'function'
       ? Array.from(bp.entries()).map(([, v]) => v)
       : Object.values(bp);
-    for (const bucket of buckets) stripPedagogyContainer(bucket);
+    for (const bucket of buckets) stripPedagogyContainer(bucket, who);
   }
 }
 
@@ -113,16 +122,17 @@ function stripHiddenForStudent(node, user) {
 // via the arrays that Mongoose emits at each level. Cheap because it only
 // dives into arrays whose names match the well-known child buckets.
 function stripHiddenForStudentDeep(root, user) {
-  if (!root || !isStudentLike(user)) return;
+  const who = readerOf(user);
+  if (!root || !(who.hidden || who.student)) return;
   const visit = (node) => {
     if (!node || typeof node !== 'object') return;
-    if (node.pedagogy) stripPedagogyContainer(node.pedagogy);
+    if (node.pedagogy) stripPedagogyContainer(node.pedagogy, who);
     if (node.batchPedagogy) {
       const bp = node.batchPedagogy;
       const buckets = typeof bp.entries === 'function'
         ? Array.from(bp.entries()).map(([, v]) => v)
         : Object.values(bp);
-      for (const b of buckets) stripPedagogyContainer(b);
+      for (const b of buckets) stripPedagogyContainer(b, who);
     }
     // Standard child buckets used across the pedagogy tree.
     for (const key of ['modules', 'subModules', 'topics', 'subTopics']) {

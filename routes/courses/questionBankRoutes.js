@@ -1,6 +1,7 @@
 const express = require("express");
 const router = express.Router();
 const { userAuth } = require("../../middlewares/userAuth");
+const { requireStaff } = require("../../middlewares/requireStaff");
 const { userRole } = require("../../middlewares/userRole");
 const {
   getAllQuestionsbank,
@@ -16,45 +17,45 @@ const {
   toggleOtherPlatformQuestionStatus,
 } = require("../../controllers/courses/questionBank");
 
-router.get("/getAll/question-bank", userAuth, getAllQuestionsbank);
+router.get("/getAll/question-bank", userAuth, requireStaff, getAllQuestionsbank);
 
 // Other Platform bank — GLOBAL (shared by every institution). Read is open to
 // any authenticated user (the picker consumes it); writes are gated to admin
 // / super_admin because a bad edit here affects every tenant.
-router.get("/getAll/other-platform-bank", userAuth, getAllOtherPlatformQuestions);
+router.get("/getAll/other-platform-bank", userAuth, requireStaff, getAllOtherPlatformQuestions);
 router.post(
   "/create/other-platform-bank",
-  userAuth,
+  userAuth, requireStaff,
   userRole(["admin", "super_admin"]),
   createOtherPlatformQuestion,
 );
 router.put(
   "/update/other-platform-bank/:id",
-  userAuth,
+  userAuth, requireStaff,
   userRole(["admin", "super_admin"]),
   updateOtherPlatformQuestion,
 );
 router.delete(
   "/deletes/other-platform-bank/:id",
-  userAuth,
+  userAuth, requireStaff,
   userRole(["admin", "super_admin"]),
   deleteOtherPlatformQuestion,
 );
 router.put(
   "/toggle-status/other-platform-bank/:id",
-  userAuth,
+  userAuth, requireStaff,
   userRole(["admin", "super_admin"]),
   toggleOtherPlatformQuestionStatus,
 );
 
-router.get("/getById/question-bank/:id", userAuth, getQuestionBankById);
+router.get("/getById/question-bank/:id", userAuth, requireStaff, getQuestionBankById);
 
-router.post("/create/question-bank", userAuth, createQuestionBank);
+router.post("/create/question-bank", userAuth, requireStaff, createQuestionBank);
 
-router.put("/update/question-bank/:id", userAuth, updateQuestionBank);
+router.put("/update/question-bank/:id", userAuth, requireStaff, updateQuestionBank);
 
-router.delete("/deletes/question-bank/:id", userAuth, deleteQuestionBank);
+router.delete("/deletes/question-bank/:id", userAuth, requireStaff, deleteQuestionBank);
 
-router.put('/toggle-status/question-bank/:questionId',userAuth, toggleQuestionStatus);
+router.put('/toggle-status/question-bank/:questionId',userAuth, requireStaff, toggleQuestionStatus);
 
 module.exports = router;
