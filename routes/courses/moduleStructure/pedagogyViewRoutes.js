@@ -10,6 +10,7 @@ const router = express.Router();
 // controller): no student screen uses them.
 const { userAuth, userAuthOptional, requireUser, refuseStudents } = require("../../../middlewares/userAuth");
 const { refuseClosedCourse } = require("../../../utils/courseAccess");
+const { trackStructureChange, fromBody, fromDelete, fromHoursItem } = require("../../../utils/structureChanges");
 const {
 
   createPedagogyView,
@@ -52,19 +53,20 @@ getCourseStudents
 } = require("../../../controllers/courses/moduleStructure/pedagogyView");
 
 // Routes
-router.post("/pedagogy-view/create", userAuth, createPedagogyView);
+router.post("/pedagogy-view/create", userAuth, trackStructureChange(fromBody), createPedagogyView);
 router.get("/pedagogy-view/getAll", userAuth, getAllPedagogyViews);
 router.get("/pedagogy-view/getByid/:id", userAuth, getPedagogyViewById);
-router.put("/pedagogy-view/update/:id", userAuth, updatePedagogyView);
+router.put("/pedagogy-view/update/:id", userAuth, trackStructureChange(fromBody), updatePedagogyView);
 // Both deletes had no auth at all, so anyone could remove modules, topics and
 // pedagogy items by id (2026-12-14). Their only callers (lib/http) send the token.
 router.delete(
   "/pedagogy-view/delete/:activityType/:itemId",
   userAuth,
+  trackStructureChange(fromHoursItem),
   deletePedagogyView
 );
 
-router.delete("/delete/:model/:id", userAuth, deleteDocument);
+router.delete("/delete/:model/:id", userAuth, trackStructureChange(fromDelete), deleteDocument);
 
 // common data fetch for course related data
 //

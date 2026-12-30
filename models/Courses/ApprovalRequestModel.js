@@ -49,6 +49,19 @@ const approvalRequestSchema = new mongoose.Schema({
     nodeType: { type: String, enum: ["module", "submodule", "topic", "subtopic"] },
     title: String,
   }],
+  // Structure only: what was changed in what was already there. Not held back:
+  // it works at once (utils/structureChanges.js).
+  changes: [{
+    _id: false,
+    key: String,
+    label: String,
+    title: String,
+    under: { type: String, default: "" },
+    from: { type: String, default: "" },
+    to: { type: String, default: "" },
+    removed: { type: Boolean, default: false },
+    refs: { type: [String], default: [] },
+  }],
   // Resource only: where it sits.
   location: {
     nodeType: { type: String, default: "" },
