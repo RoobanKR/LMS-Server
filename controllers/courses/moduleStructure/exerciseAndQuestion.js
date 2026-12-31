@@ -3781,7 +3781,7 @@ exports.addQuestion = async (req, res) => {
           maxFileSizeMB: questionData.fileUploadSettings?.maxFileSizeMB || 10,
           allowedTypes: Array.isArray(questionData.fileUploadSettings?.allowedTypes)
             ? questionData.fileUploadSettings.allowedTypes
-            : ["pdf", "docx"],
+            : ["pdf", "docx", "zip"],
           requiredFormats: Array.isArray(questionData.fileUploadSettings?.requiredFormats)
             ? questionData.fileUploadSettings.requiredFormats
             : [],
