@@ -19,7 +19,7 @@ const SubTopic1 = require("../models/Courses/moduleStructure/subTopicModal");
 const PedagogyView = require("../models/Courses/moduleStructure/pedagogyViewModal");
 const LevelView = require("../models/Courses/moduleStructure/levelModel");
 const { buildInitialApprovalWorkflow } = require("./approvalWorkflow");
-const { structureApprovals, mergeChanges, submitterOf } = require("./courseApproval");
+const { structureApprovals, mergeChanges, submitterOf, isCourseApprover, keepOpen } = require("./courseApproval");
 
 const idOf = (v) => String((Array.isArray(v) ? v[0] : v)?._id || (Array.isArray(v) ? v[0] : v) || "");
 const plain = (v) => String(v ?? "").replace(/<[^>]*>/g, " ").replace(/&nbsp;/g, " ").replace(/\s+/g, " ").trim().slice(0, 2000);
@@ -134,19 +134,27 @@ const compare = (before, after, { unsent, held }) => {
   return { changes, removed };
 };
 
-/** Add them to the course's unsent structure request, or start one. */
+/**
+ * Add them to the course's unsent structure request, or start one. What an
+ * approver of the course changes needs no approval: it only replaces what was
+ * noted about the same thing.
+ */
 const record = async (course, user, { changes, removed }) => {
   if (!changes.length && !removed.length) return;
   const courseId = String(course._id);
   const gone = new Set(removed);
+  const own = await isCourseApprover(courseId, user);
+  const keys = new Set(changes.map((c) => c.key));
   // Again when somebody else changed the request in between.
   for (let attempt = 0; attempt < 5; attempt += 1) {
     const draft = await ApprovalRequest.findOne({ courseId, kind: "structure", overallStatus: "in_progress", ready: false })
       .sort({ createdAt: -1 }).lean();
-    const all = mergeChanges([...(draft?.changes || []), ...changes])
+    if (own && !draft) return;
+    const all = (own ? draft.changes.filter((c) => !keys.has(c.key)) : mergeChanges([...(draft?.changes || []), ...changes]))
       .filter((c) => c.removed || !c.refs.length || !c.refs.every((id) => gone.has(id)));
     if (!draft) {
       if (!all.length) return;
+      await keepOpen(courseId);
       const who = submitterOf(user);
       // Without an approver it is still noted; Finish says that one is missing.
       const workflow = await buildInitialApprovalWorkflow(courseId, who);
