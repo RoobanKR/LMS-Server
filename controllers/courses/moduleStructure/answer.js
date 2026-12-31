@@ -2357,6 +2357,9 @@ exports.submitMultipleFiles = async (req, res) => {
  
     // Validate each file
     for (const file of files) {
+      // An emptied file (a cleared App.css) is still part of the project. The
+      // student record needs some text in it, so it is kept as one empty line.
+      if (file.content === '') file.content = '\n';
       if (!file.filename || !file.content || !file.language) {
         return res.status(400).json({
           success: false,
@@ -2369,11 +2372,11 @@ exports.submitMultipleFiles = async (req, res) => {
       const langExtMap = {
         'html': ['html', 'htm'],
         'css': ['css'],
-        'javascript': ['js', 'javascript'],
+        'javascript': ['js', 'javascript', 'jsx'],
         'json': ['json'],
         'text': ['txt', 'md'],
         'markdown': ['md', 'markdown'],
-        'xml': ['xml'],
+        'xml': ['xml', 'svg'],
         'sql': ['sql']
       };
      

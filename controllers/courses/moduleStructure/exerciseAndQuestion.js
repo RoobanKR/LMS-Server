@@ -57,20 +57,43 @@ const { trialIdsOf } = require('../../../utils/trialUsers');
 const { othersDescriptionFields } = require('../../../utils/othersDescription');
 
 // Code Setup (Starter/Solution) — Programming and Database questions store a
-// single code string; Frontend stores { html, css, javascript }. Accept
+// single code string; Frontend stores { html, css, javascript }, React adds its files. Accept
 // either shape from the client, sanitize sub-fields to strings, and return
 // undefined for anything else so the "remove undefined fields" pass below
 // drops it rather than persisting garbage.
 function normalizeCodeSetupValue(v) {
   if (typeof v === 'string') return v;
   if (v && typeof v === 'object') {
-    return {
+    const web = {
       html: typeof v.html === 'string' ? v.html : '',
       css: typeof v.css === 'string' ? v.css : '',
       javascript: typeof v.javascript === 'string' ? v.javascript : '',
     };
+    return v.framework === 'react' ? { framework: 'react', ...web, ...reactProjectOf(v) } : web;
   }
   return undefined;
+}
+
+// React questions — the code is a project: files with a path, and the empty
+// folders. `framework: 'react'` is what makes it a React question (client
+// src/lib/react/reactProject.ts); every other web question has no such mark.
+const REACT_MAX_FILES = 60;
+const REACT_MAX_BYTES = 200 * 1024; // it lives inside the course document; the form checks the same limit
+
+function reactProjectOf(v) {
+  const clean = (p) => `/${String(p || '').replace(/\\/g, '/').split('/').filter((s) => s && s !== '.' && s !== '..').join('/')}`;
+  const files = new Map();
+  let bytes = 0;
+  for (const f of Array.isArray(v.files) ? v.files : []) {
+    const path = clean(f && f.path);
+    if (path === '/' || files.size >= REACT_MAX_FILES) continue;
+    const content = typeof f.content === 'string' ? f.content : '';
+    bytes += Buffer.byteLength(content);
+    if (bytes > REACT_MAX_BYTES) break;
+    files.set(path, { path, content });
+  }
+  const folders = (Array.isArray(v.folders) ? v.folders : []).slice(0, REACT_MAX_FILES).map(clean).filter((p) => p !== '/');
+  return { files: [...files.values()], folders: [...new Set(folders)] };
 }
 
 // Database questions — what every run starts from (services/dbCompiler.js):

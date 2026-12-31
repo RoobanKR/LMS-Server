@@ -157,7 +157,9 @@ app.use('/api/code-files', (req, res, next) => codeFilesJson(req, res, (err) => 
 // Question add / update: a database question carries its setup script (up to
 // 64 KB, checked in exerciseAndQuestion.js) and the update call sends the
 // question twice (nested and top level), which can pass the 100 KB default.
-app.use(['/question-add', '/question-update', '/api/db'], express.json({ limit: '1mb' }));
+// A React question carries two projects of files (up to 200 KB each), and a
+// student submits one.
+app.use(['/question-add', '/question-update', '/api/db', '/courses/answers/submit-multiple-files'], express.json({ limit: '1mb' }));
 // A whiteboard drawing saved as a teacher note (boardNoteController.js)
 app.use('/board-notes', express.json({ limit: '16mb' }));
 app.use(express.json({ extended: false }));
