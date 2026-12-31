@@ -3,16 +3,36 @@ const Feedback = require("../models/FeedbackModal");
 const CourseStructure = require("../models/Courses/courseStructureModal");
 const { isStudentUser } = require("../utils/batchResources");
 const { trialIdsByCourse } = require("../utils/trialUsers");
+const ApprovalRequest = require("../models/Courses/ApprovalRequestModel");
 const { saveWithApproval, markReady, forgetRefs, heldForCaller, anyHeld } = require("../utils/courseApproval");
 
 // A form can be judged once it has questions and is no longer a draft.
 const isFinished = (feedback) => feedback.isDraft !== true && (feedback.questions || []).length > 0;
 
-// Forms still waiting for approval (Course Setup › Approvals) are left out for
-// students. `user` is whoever userAuthOptional found.
+// Forms still waiting for approval (their "Approval needed" tick) are left out
+// for students. `user` is whoever userAuthOptional found.
 const withoutHeld = async (feedbacks, user) => {
     const held = await heldForCaller(user, feedbacks.map((f) => f.courseId));
     return held.size ? feedbacks.filter((f) => !held.has(String(f._id))) : feedbacks;
+};
+
+/** Where the approval of one request stands, in one word. */
+const approvalStatusOf = (request) => {
+    if (!request) return null;
+    if (request.overallStatus !== "in_progress") return request.overallStatus;
+    return request.ready === false ? "not_sent" : "waiting";
+};
+
+/** The forms with `needsApproval` and `approvalStatus`, for the staff's form. */
+const withApprovalState = async (feedbacks) => {
+    if (!feedbacks.length) return feedbacks;
+    const requests = await ApprovalRequest.find({ kind: "feedback", refIds: { $in: feedbacks.map((f) => String(f._id)) } })
+        .select("refIds overallStatus ready").lean();
+    const byForm = new Map(requests.map((r) => [r.refIds[0], r]));
+    return feedbacks.map((f) => {
+        const request = byForm.get(String(f._id));
+        return { ...f.toJSON(), needsApproval: f.needsApproval ?? !!request, approvalStatus: approvalStatusOf(request) };
+    });
 };
 
 // Trial participants (utils/trialUsers) answer feedback like anyone else, but
@@ -136,6 +156,7 @@ exports.createFeedback = async (req, res) => {
             endDate,
             isAnonymousAllowed,
             maxAttempts,
+            needsApproval,
             phase,
             batchId,
             batchName,
@@ -204,6 +225,7 @@ exports.createFeedback = async (req, res) => {
             endDate: endDate || null,
             isAnonymousAllowed: isAnonymousAllowed !== undefined ? isAnonymousAllowed : true,
             maxAttempts: maxAttempts || 1,
+            needsApproval: needsApproval === true,
             // "" for an unphased course. Deliberately not validated as
             // required: only the client knows whether THIS course's mapping
             // configures phases, and a course with none must still be able to
@@ -226,6 +248,7 @@ exports.createFeedback = async (req, res) => {
             title: feedbackTitle,
             refs: [{ refId: String(newFeedback._id) }],
             user: req.user,
+            needed: newFeedback.needsApproval,
             // Held from the start, but sent only when there is a form to read.
             ready: isFinished(newFeedback)
         }, () => newFeedback.save());
@@ -258,6 +281,7 @@ exports.updateFeedback = async (req, res) => {
             endDate,
             isAnonymousAllowed,
             maxAttempts,
+            needsApproval,
             phase,
             batchId,
             batchName,
@@ -281,6 +305,21 @@ exports.updateFeedback = async (req, res) => {
             return res.status(404).json({ 
                 message: [{ key: "error", value: "Feedback not found" }] 
             });
+        }
+
+        // The approval tick, when this request changes it.
+        let approvalTurned = null;
+        if (typeof needsApproval === "boolean") {
+            const request = await ApprovalRequest.findOne({ kind: "feedback", refIds: String(feedback._id) }).lean();
+            if (needsApproval !== (feedback.needsApproval ?? !!request)) {
+                if (!needsApproval && ["waiting", "rejected"].includes(approvalStatusOf(request))) {
+                    return res.status(400).json({
+                        message: [{ key: "error", value: "This form was already sent for approval, so it can't be switched off now" }]
+                    });
+                }
+                approvalTurned = needsApproval ? "on" : "off";
+            }
+            feedback.needsApproval = needsApproval;
         }
 
         // Update fields
@@ -370,8 +409,18 @@ exports.updateFeedback = async (req, res) => {
             }));
         }
 
-        await feedback.save();
-        if (isFinished(feedback)) {
+        await saveWithApproval({
+            courseId: feedback.courseId,
+            kind: "feedback",
+            title: feedback.feedbackTitle,
+            refs: [{ refId: String(feedback._id) }],
+            user: req.user,
+            needed: approvalTurned === "on",
+            ready: isFinished(feedback)
+        }, () => feedback.save());
+        // Only one that was never sent gets here with a request.
+        if (approvalTurned === "off" && await anyHeld([feedback._id])) await forgetRefs([feedback._id]);
+        if (approvalTurned !== "on" && isFinished(feedback)) {
             markReady("feedback", feedback._id).catch((e) => console.warn("approval notify failed:", e.message));
         }
 
@@ -382,8 +431,8 @@ exports.updateFeedback = async (req, res) => {
         });
     } catch (error) {
         console.error("Error updating feedback:", error);
-        return res.status(500).json({ 
-            message: [{ key: "error", value: "Internal server error" }] 
+        return res.status(error.statusCode || 500).json({ 
+            message: [{ key: "error", value: error.statusCode ? error.message : "Internal server error" }] 
         });
     }
 };
@@ -431,7 +480,7 @@ exports.getAllFeedback = async (req, res) => {
         // feedback answers, serialised to stdout on every single request.
         return res.status(200).json({
             message: [{ key: "success", value: "Feedback retrieved successfully" }],
-            getAllFeedback: visible
+            getAllFeedback: summary || !req.user || isStudentUser(req.user) ? visible : await withApprovalState(visible)
         });
     } catch (error) {
         console.error("Error getting all feedback:", error);

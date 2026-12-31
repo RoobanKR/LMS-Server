@@ -25,7 +25,7 @@ const {
   notifyApproversForStep,
   notifySingleUser,
 } = require("../../../utils/approvalWorkflow");
-const { exerciseNeedsApproval, anyHeld } = require("../../../utils/courseApproval");
+const { anyHeld } = require("../../../utils/courseApproval");
 const { fetchWaitingExerciseNodes } = require("../../../utils/waitingExerciseNodes");
 // Resources by Batch. We Do assignments and You Do assessments live in the
 // same pedagogy maps as I Do resources, so they obey the same rule: a shared
@@ -1261,10 +1261,6 @@ exports.addExercise = async (req, res) => {
     const availabilityPeriodData = buildAvailabilityPeriod(availPeriod);
 
     // ── Build approvalWorkflow (snapshot from course hierarchy) ───────────
-    // Course Setup › Approvals can ask for it whatever the trainer chose.
-    if (await exerciseNeedsApproval(resolveCourseId(entity), tabType, subcategory)) {
-      availabilityPeriodData.requiresAdminApproval = true;
-    }
     let approvalWorkflowData = null;
     if (availabilityPeriodData.requiresAdminApproval) {
       const courseIdForWorkflow = resolveCourseId(entity);
@@ -2002,12 +1998,6 @@ exports.updateExercise = async (req, res) => {
         ap.requiresAdminApproval = parsedAvailPeriod.requiresAdminApproval !== undefined
           ? !!parsedAvailPeriod.requiresAdminApproval
           : !!existAvail.requiresAdminApproval;
-        // Can't be switched off where the course asks for it. An exercise that
-        // never had approval is left as it is.
-        if (existAvail.requiresAdminApproval && !ap.requiresAdminApproval
-          && await exerciseNeedsApproval(resolveCourseId(entity), tabType, subcategory)) {
-          ap.requiresAdminApproval = true;
-        }
         // Approval scope — locked once a workflow exists, otherwise editable.
         const incomingScope = parsedAvailPeriod.approvalScope === 'settings_and_questions'
           ? 'settings_and_questions'
@@ -9830,10 +9820,6 @@ exports.addYouDoExercise = async (req, res) => {
     // ── Build approvalWorkflow (when staff turned on Requires Approval) ────
     // Snapshot the parent course's approvalHierarchy.steps so subsequent
     // changes to the course-level template don't disrupt this assessment.
-    // Course Setup › Approvals can ask for it whatever the trainer chose.
-    if (await exerciseNeedsApproval(resolveCourseId(entity), tabType, subcategory)) {
-      availabilityPeriodData.requiresAdminApproval = true;
-    }
     let approvalWorkflowData = null;
     if (availabilityPeriodData.requiresAdminApproval) {
       const courseIdForWorkflow = resolveCourseId(entity);
@@ -10553,12 +10539,6 @@ exports.updateYouDoExercise = async (req, res) => {
         ap.requiresAdminApproval = parsedAvailPeriod.requiresAdminApproval !== undefined
           ? !!parsedAvailPeriod.requiresAdminApproval
           : !!existAvail.requiresAdminApproval;
-        // Can't be switched off where the course asks for it. An exercise that
-        // never had approval is left as it is.
-        if (existAvail.requiresAdminApproval && !ap.requiresAdminApproval
-          && await exerciseNeedsApproval(resolveCourseId(entity), tabType, subcategory)) {
-          ap.requiresAdminApproval = true;
-        }
         const incomingScope = parsedAvailPeriod.approvalScope === 'settings_and_questions'
           ? 'settings_and_questions'
           : parsedAvailPeriod.approvalScope === 'settings'

@@ -263,6 +263,11 @@ const feedbackSchema = new mongoose.Schema({
         type: Number,
         default: 1
     },
+    // Students get it only after the course's approvers approve it. Not set on
+    // forms from before 31 Dec 2026: those have it when they have a request.
+    needsApproval: {
+        type: Boolean
+    },
     // The batch this feedback belongs to. Every course splits into batches
     // (batchAndParticipants on the course) and a feedback form is created FOR
     // one batch — the list page groups forms under their batch. Older
