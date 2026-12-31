@@ -85,6 +85,11 @@ const approvalRequestSchema = new mongoose.Schema({
   resubmissionCount: { type: Number, default: 0 },
   // Bumped on every change, so a decision made on an older view is refused.
   revision: { type: Number, default: 1 },
+  // Structure only: what the course's approvers added themselves. Approved from
+  // the start and never sent, so it has no steps and is in nobody's list.
+  // `partial`: other structure was still not approved when it was added.
+  direct: { type: Boolean, default: false },
+  partial: { type: Boolean, default: false },
 
   submittedBy: { type: mongoose.Schema.Types.ObjectId, ref: "LMS-User", default: null },
   submittedByName: { type: String, default: "" },

@@ -11,8 +11,8 @@ const Module1 = require("../../models/Courses/moduleStructure/moduleModal");
 const SubModule1 = require("../../models/Courses/moduleStructure/subModuleModal");
 const Topic1 = require("../../models/Courses/moduleStructure/topicModal");
 const SubTopic1 = require("../../models/Courses/moduleStructure/subTopicModal");
-const { canUserActOnStep, notifySingleUser, withCurrentRound } = require("../../utils/approvalWorkflow");
-const { TABS, notifyCurrentStep, reviewUrl, structureApprovals, finishStructure } = require("../../utils/courseApproval");
+const { buildInitialApprovalWorkflow, canUserActOnStep, notifySingleUser, withCurrentRound } = require("../../utils/approvalWorkflow");
+const { TABS, notifyCurrentStep, reviewUrl, structureApprovals, finishStructure, canAct } = require("../../utils/courseApproval");
 const { mergeSectionAcrossBatches } = require("../../utils/pedagogyScope");
 const { isExerciseFullyConfigured } = require("../../utils/exerciseReadiness");
 
@@ -216,7 +216,10 @@ exports.getStructureApproval = async (req, res) => {
     const course = await courseForStructure(req, res);
     if (!course) return undefined;
     const { neverSent, ...state } = (await structureApprovals([course])).get(String(course._id)) || {};
-    return res.json({ success: true, data: state.status ? state : null });
+    if (!state.status) return res.json({ success: true, data: null });
+    // `approver`: this caller's Finish approves the first level itself.
+    const first = (await buildInitialApprovalWorkflow(course._id))?.steps[0];
+    return res.json({ success: true, data: { ...state, approver: !!first && await canAct(first, req.user) } });
   } catch (err) {
     console.error("getStructureApproval:", err);
     return fail(res, 500, "Could not load the approval status");
@@ -229,7 +232,11 @@ exports.finishCourseStructure = async (req, res) => {
     const course = await courseForStructure(req, res);
     if (!course) return undefined;
     const request = await finishStructure(course, req.user);
-    const step = request.steps[0];
+    if (request.overallStatus === "approved") {
+      afterApproval(request).catch((e) => console.warn("approval follow-up failed:", e.message));
+      return res.json({ success: true, message: "Course structure approved." });
+    }
+    const step = request.steps[request.currentStep - 1];
     return res.json({ success: true, message: `Sent to ${step.userName || step.roleName} for approval.` });
   } catch (err) {
     if (err.statusCode) return fail(res, err.statusCode, err.message);
