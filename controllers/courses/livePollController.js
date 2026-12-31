@@ -3,15 +3,16 @@ const { isPocUser } = require("../../utils/pocScope");
 const poll = require("../../utils/livePoll");
 
 // Live poll (see utils/livePoll.js). The trainer's poll window says what it
-// shows (PUT, signed in); phones read and vote, or send a word to a word cloud,
-// without signing in (GET / POST /live-poll/:code) and hear every change on the
-// socket room poll-<code>.
+// shows (PUT, signed in); phones read and answer without signing in (GET / POST
+// /live-poll/:code) and hear every change on the socket room poll-<code>.
 
 const msg = (value, key = "error") => ({ message: [{ key, value }] });
 
 // Everyone on the poll's page hears a change; with many votes coming in, at
-// most every 300 ms.
+// most every 300 ms. Ideas and questions go to every phone whole: once a second.
 const SEND_GAP_MS = 300;
+const LIST_GAP_MS = 1000;
+const LISTS = new Set(["ideas", "qna"]);
 const sentAt = new Map();
 const waiting = new Map();
 function broadcast(code) {
@@ -22,7 +23,7 @@ function broadcast(code) {
     const s = poll.get(code);
     if (s) global.io.to(`poll-${code}`).emit("poll:state", poll.stateOf(s));
   };
-  const wait = SEND_GAP_MS - (Date.now() - (sentAt.get(code) || 0));
+  const wait = (LISTS.has(poll.kindOn(poll.get(code))) ? LIST_GAP_MS : SEND_GAP_MS) - (Date.now() - (sentAt.get(code) || 0));
   if (wait <= 0) send();
   else waiting.set(code, setTimeout(send, wait));
 }
@@ -80,8 +81,8 @@ const mayRun = async (user) => {
 
 // PUT /live-poll  { code, question | null, open, reveal, hide: { word, off } }
 // The trainer's poll window: the question it shows (null: only the QR code),
-// whether its voting is open and its answer shown, and a word to take off the
-// word cloud (off: false puts it back).
+// whether its voting is open and its answer shown, and a typed answer to take off
+// the screen (off: false puts it back).
 exports.present = async (req, res) => {
   try {
     if (!(await mayRun(req.user))) return res.status(403).json(msg("Only trainers and admins can run a poll"));
@@ -99,8 +100,8 @@ exports.present = async (req, res) => {
   }
 };
 
-// GET /live-poll — the trainer's own: every answer to the word cloud on show, with
-// the names that were given and the words taken off the screen.
+// GET /live-poll — the trainer's own: every typed answer to the question on show, with
+// the names that were given and the ones taken off the screen.
 exports.answers = async (req, res) => {
   res.set("Cache-Control", "no-store");
   try {
@@ -123,10 +124,7 @@ exports.read = (req, res) => {
   return res.json({ data: poll.stateOf(r.s, String(req.query.device || "")) });
 };
 
-const WHY_NOT = {
-  device: "Open the poll page again",
-  moved: "That question is over. Here is the one on screen now",
-};
+// `whyNot`: what the phone says when it didn't go through, by the kind of question
 const fromPhone = (take, whyNot) => (req, res) => {
   res.set("Cache-Control", "no-store");
   if (tooMany(req)) return res.status(429).json(msg("Too many requests, try again in a moment"));
@@ -135,26 +133,48 @@ const fromPhone = (take, whyNot) => (req, res) => {
   const r = poll.CODE_RE.test(code) ? take(code, b) : { error: "gone" };
   if (r.error === "gone") return res.status(404).json(msg("No live poll has this code"));
   const data = poll.stateOf(r.s, String(b.device || ""));
-  if (r.error) return res.status(409).json({ ...msg({ ...WHY_NOT, ...whyNot }[r.error]), data });
+  if (r.error) {
+    const why = { device: "Open the poll page again", moved: "That question is over. Here is the one on screen now", answered: "You have answered", ...whyNot(poll.kindOn(r.s)) };
+    return res.status(409).json({ ...msg(why[r.error]), data });
+  }
   broadcast(code);
   return res.json({ data });
 };
 
-// POST /live-poll/:code/vote  { device, key, option }  (no sign-in)
-exports.vote = fromPhone((code, b) => poll.vote(code, b.device, b.key, b.option), {
+// POST /live-poll/:code/vote  { device, key, option: i | [i] }  (no sign-in)
+// What was picked: an option, or a list of them (utils/pollVotes.js).
+exports.vote = fromPhone((code, b) => poll.vote(code, b.device, b.key, b.option), (kind) => ({
   closed: "Voting is closed",
-  option: "Pick one of the options",
+  option: { multiple_select: "Pick at least one option", ordering: "Put all of them in order first", matching: "Match all of them first" }[kind] || "Pick one of the options",
   full: "This poll has no room for more votes",
-});
+}));
 
 // POST /live-poll/:code/word  { device, key, text, name }  (no sign-in)
-exports.word = fromPhone((code, b) => poll.say(code, b.device, b.key, { text: b.text, name: b.name }), {
+// What was typed (utils/pollTexts.js).
+exports.word = fromPhone((code, b) => poll.say(code, b.device, b.key, { text: b.text, name: b.name }), (kind) => ({
   closed: "Answers are closed",
-  empty: "Type a word first",
-  removed: "Your trainer took this word off the screen. Try another one",
-  enough: "This phone has sent all the words it can",
-  full: "This word cloud has no room for more words",
-});
+  number: "Type a number",
+  ...(kind === "cloud"
+    ? {
+        empty: "Type a word first",
+        removed: "Your trainer took this word off the screen. Try another one",
+        full: "This word cloud has no room for more words",
+      }
+    : {
+        empty: "Type your answer first",
+        removed: "Your trainer took this one off the screen. Try another one",
+        full: "This poll has no room for more answers",
+      }),
+}));
+
+// POST /live-poll/:code/like  { device, key, id, on }  (no sign-in)
+// An idea or a question of the others.
+exports.like = fromPhone((code, b) => poll.like(code, b.device, b.key, b.id, b.on !== false), () => ({
+  closed: "Answers are closed",
+  own: "This one is yours",
+  removed: "Your trainer took this one off the screen",
+  full: "This one can't get more likes",
+}));
 
 // Socket: a phone (or the trainer's window) on the poll's page joins its room.
 // Phones say so again every 30 s to stay counted.
