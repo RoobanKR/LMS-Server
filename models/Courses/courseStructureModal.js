@@ -525,19 +525,10 @@ const courseStructureSchema = new mongoose.Schema({
     updatedAt: { type: Date, default: null },
   },
 
-  // Course Setup › Approvals: what of this course goes through the chain above
-  // before students see it (utils/courseApproval.js). Resources are the names
-  // of the I Do / We Do / You Do activities that need it.
+  // Course Setup › Approvals: whether this course's structure goes through the
+  // chain above before the course goes on (utils/courseApproval.js).
   approvalSettings: {
     enabled: { type: Boolean, default: false },
-    courseStructure: { type: Boolean, default: true },
-    feedback: { type: Boolean, default: true },
-    programCalendar: { type: Boolean, default: false },
-    resources: {
-      I_Do: { type: [String], default: [] },
-      We_Do: { type: [String], default: [] },
-      You_Do: { type: [String], default: [] },
-    },
   },
  
   createdAt: {

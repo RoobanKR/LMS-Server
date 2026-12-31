@@ -3,10 +3,9 @@
 // them back from students until the chain is through.
 //
 // The chain itself (role → person, in order) is the course's
-// `approvalHierarchy`, the one Approvals › Approval Setup edits. Exercises
-// keep their own workflow (exerciseAndQuestion.js); this file only decides
-// whether an activity's exercises MUST have one. Everything else goes through
-// Approval-Request documents.
+// `approvalHierarchy`. Exercises keep their own workflow
+// (exerciseAndQuestion.js). Everything else goes through Approval-Request
+// documents.
 const mongoose = require("mongoose");
 const ApprovalRequest = require("../models/Courses/ApprovalRequestModel");
 const CourseStructure = require("../models/Courses/courseStructureModal");
@@ -17,47 +16,26 @@ const { buildInitialApprovalWorkflow, withCurrentRound, notifyApproversForStep, 
 
 const TABS = ["I_Do", "We_Do", "You_Do"];
 
-// The same activity is written "Assessments", "assesment" or "assessment"
-// depending on where it was saved from, and "letcure" is a stored legacy key.
-const activityKey = (name) => {
-  const key = String(name || "").trim().toLowerCase().replace(/[\s-]+/g, "_");
-  if (/^assess?ments?$/.test(key)) return "assessment";
-  return key === "letcure" ? "lecture" : key;
-};
-
 const asId = (v) => String((Array.isArray(v) ? v[0] : v)?._id || (Array.isArray(v) ? v[0] : v) || "");
 
 /** Course Setup's answer, cleaned. A course saved before this has none: off. */
 const cleanApprovalSettings = (raw) => {
-  const s = raw || {};
-  const list = (v) => [...new Set((Array.isArray(v) ? v : []).map((x) => String(x || "").trim()).filter(Boolean))];
-  return {
-    enabled: s.enabled === true,
-    courseStructure: s.courseStructure !== false,
-    feedback: s.feedback !== false,
-    programCalendar: s.programCalendar === true,
-    resources: Object.fromEntries(TABS.map((t) => [t, list(s.resources?.[t])])),
-  };
+  return { enabled: raw?.enabled === true };
 };
 
-const settingsAskFor = (settings, kind, tabType, subcategory) => {
-  if (!settings?.enabled) return false;
-  if (kind === "structure") return settings.courseStructure;
-  if (kind === "calendar") return settings.programCalendar;
-  if (kind === "feedback") return settings.feedback;
-  const wanted = activityKey(subcategory);
-  return (settings.resources[tabType] || []).some((name) => activityKey(name) === wanted);
-};
+/**
+ * Switched on, a course asks for its structure (31 Dec 2026; there were ticks
+ * for the calendar, feedback and each resource activity before). Feedback forms
+ * and exercises carry their own "needs approval" tick. Calendars and resources
+ * ask for none; what was sent before still goes through its chain.
+ */
+const settingsAskFor = (settings, kind) => settings?.enabled === true && kind === "structure";
 
-const approvalNeeded = async (courseId, kind, tabType, subcategory) => {
+const approvalNeeded = async (courseId, kind) => {
   if (!mongoose.Types.ObjectId.isValid(asId(courseId))) return false;
   const course = await CourseStructure.findById(asId(courseId)).select("approvalSettings").lean();
-  return settingsAskFor(cleanApprovalSettings(course?.approvalSettings), kind, tabType, subcategory);
+  return settingsAskFor(cleanApprovalSettings(course?.approvalSettings), kind);
 };
-
-/** Must an exercise of this activity go through approval? */
-const exerciseNeedsApproval = (courseId, tabType, subcategory) =>
-  approvalNeeded(courseId, "resource", tabType, subcategory);
 
 const submitterOf = (user) => ({
   userId: user?._id || user?.id || null,
@@ -92,7 +70,8 @@ const notifyCurrentStep = async (request) => {
 const NOTHING = { request: null, sent: async () => {}, undo: async () => {} };
 
 /**
- * Hold something back and send it for approval, when the course asks for it.
+ * Hold something back and send it for approval, when the course asks for it
+ * (or `needed` says so: a feedback form decides for itself).
  *
  * Call it BEFORE saving the thing itself, so there is no moment in which a
  * student can see it; then `sent()` once the save is through (notifies the
@@ -103,9 +82,9 @@ const NOTHING = { request: null, sent: async () => {}, undo: async () => {} };
  * request: it can take days to build, and goes to the approver when somebody
  * clicks Finish (finishStructure).
  */
-const openApproval = async ({ courseId, kind, refs, title, user, location, snapshot = null, ready = true }) => {
+const openApproval = async ({ courseId, kind, refs, title, user, location, snapshot = null, ready = true, needed }) => {
   const course = asId(courseId);
-  if (!(await approvalNeeded(course, kind, location?.tabType, location?.subcategory))) return NOTHING;
+  if (!(needed ?? await approvalNeeded(course, kind))) return NOTHING;
 
   const refIds = refs.map((r) => String(r.refId));
   const who = submitterOf(user);
@@ -454,10 +433,7 @@ const studentCalendars = async (calendars) => {
 
 module.exports = {
   TABS,
-  activityKey,
   cleanApprovalSettings,
-  approvalNeeded,
-  exerciseNeedsApproval,
   openApproval,
   openApprovals,
   saveWithApproval,
